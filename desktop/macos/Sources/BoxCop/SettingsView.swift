@@ -9,11 +9,9 @@ struct SettingsView: View {
 
     /// What BoxCop does not do. Short and honest.
     static let limits: [(String, String)] = [
-        ("Agent checks are cooperative.", "They rely on hooks in Claude Code, Codex and Cursor. Other agents, cloud agents and anything an agent does outside its hooks are not checked."),
         ("Cached packages skip the install gate.", "A package already in the npm or pip cache, or installed before BoxCop was turned on, is not checked again."),
         ("The threat list matches exact hosts only.", "A host that is not on the list, a connection to a bare IP address and traffic inside a VPN or proxy are recorded but not blocked."),
         ("Encrypted traffic is not inspected.", "BoxCop sees which app connects to which host. It never reads what is sent."),
-        ("The local model is advisory.", "Its explanations can be wrong. It can ask for a closer look but can never allow something a rule blocked."),
         ("Machine health reads versions.", "A finding means an installed version has a known issue. It is not proof of an attack, and no finding is not proof of safety.")
     ]
 
@@ -32,8 +30,8 @@ struct SettingsView: View {
             }
             section("Protection") {
                 actionRow(model.paused ? "Protection is paused" : "Pause protection",
-                          model.paused ? "Package checks, containment, threat blocking and credential protection are off. Agent hooks stay connected."
-                                       : "Turns off package checks, containment, threat blocking and credential protection until you resume. Agent hooks stay connected.") {
+                          model.paused ? "Package checks, containment, threat blocking and credential protection are off."
+                                       : "Turns off package checks, containment, threat blocking and credential protection until you resume.") {
                     Button(model.paused ? "Resume" : "Pause") { if model.paused { model.resume() } else { model.pause() } }.buttonStyle(model.paused ? AnyButtonStyle(.primary) : AnyButtonStyle(.quiet))
                 }
                 RowDivider()

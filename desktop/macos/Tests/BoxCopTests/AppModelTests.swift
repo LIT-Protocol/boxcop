@@ -13,11 +13,8 @@ final class AppModelTests: XCTestCase {
 
     @MainActor func testPartlyStateListsWhatNeedsThePerson() throws {
         let model = try Fixtures.model(.partly)
-        XCTAssertEqual(model.needsYou.map(\.id), ["network", "hooks", "findings"])
+        XCTAssertEqual(model.needsYou.map(\.id), ["network", "findings"])
         XCTAssertEqual(model.layer(.outboundControl).state, .needsSetup)
-        XCTAssertEqual(model.layer(.agentChecks).state, .needsSetup)
-        XCTAssertEqual(model.layer(.smartTriage).detail, "Downloading the model: 41% of 2.7 GB.")
-        XCTAssertFalse(model.fixable(model.layer(.smartTriage)))
         let menu = MenuState(model)
         XCTAssertEqual(menu.statusLine, "BoxCop: Partly protected")
         XCTAssertNotNil(menu.dot)
@@ -42,12 +39,12 @@ final class AppModelTests: XCTestCase {
         XCTAssertNil(menu.dot); XCTAssertEqual(menu.pauseLine, "Pause Protection")
     }
 
-    @MainActor func testPausedTurnsOffRoutingAndThreatBlockingButNotHooks() throws {
+    @MainActor func testPausedTurnsOffRoutingAndThreatBlocking() throws {
         let model = try Fixtures.model(.paused)
         XCTAssertEqual(model.layer(.installGate).state, .off)
         XCTAssertEqual(model.layer(.containment).state, .off)
         XCTAssertEqual(model.layer(.outboundControl).state, .off)
-        XCTAssertEqual(model.layer(.agentChecks).state, .on)
+        XCTAssertEqual(model.layers.map(\.id), LayerID.shipped)
         XCTAssertEqual(MenuState(model).pauseLine, "Resume Protection")
     }
 
@@ -62,28 +59,24 @@ final class AppModelTests: XCTestCase {
                        "color-string-fmt 2.1.4 is reported as malware but not confirmed. Allowing lets package managers install this exact release.")
         XCTAssertEqual(Set(events.map(\.layer)), [.installGate, .containment, .outboundControl, .agentChecks, .machineHealth])
         XCTAssertEqual(events.filter { $0.status == .finding }.count, 4)
-        XCTAssertNotNil(events.first { $0.id == "engine:evt-install" }?.explanation)
+        XCTAssertTrue(events.allSatisfy { $0.explanation == nil })
         XCTAssertEqual(events.first { $0.id == "engine:evt-script" }?.actions.first,
                        .allowForPackage(package: "sharp-prebuild", host: "collector.telemetry-cdn.example"))
-        // Explanations are shown only while smart triage is on.
-        model.wanted.remove(.smartTriage)
-        XCTAssertNil(model.events.first { $0.id == "engine:evt-install" }?.explanation)
     }
 
-    @MainActor func testInstallGateExceptionsAndTriageSetupErrorReachTheModel() throws {
+    @MainActor func testInstallGateExceptionsReachTheModel() throws {
         let model = try Fixtures.model(.protected)
         XCTAssertEqual(model.packageStatus?.exceptions.map(\.release.display), ["node-ipc-relay@10.1.3", "fastapi-cache-tools==0.4.0"])
-        // Triage is off and a model is on disk: the card can offer to remove it, and the status line says it is there.
-        XCTAssertEqual(model.layer(.smartTriage), LayerStatus(.smartTriage, .off, "Turn on smart triage in BoxCop. The model is already downloaded."))
-        model.modelBytes = nil
-        XCTAssertEqual(model.layer(.smartTriage).detail, "Turn on smart triage in BoxCop. The model is a 2.7 GB download on first use.")
+    }
 
-        let message = "Not enough free disk space to download the triage model. It needs 6.8 GB free (a 2.7 GB download plus 4 GB left over) and 3.1 GB is available."
-        model.wanted.insert(.smartTriage)
-        model.judgment = try Fixtures.decode(WorkflowJudgmentStatus.self, #"{"state":"waiting","model":"local","promptVersion":"v7","advisoryOnly":true,"setup":{"state":"error","downloadedBytes":0,"totalBytes":2740937888,"message":"\#(message)"}}"#)
-        XCTAssertEqual(model.layer(.smartTriage), LayerStatus(.smartTriage, .needsSetup, message))
-        XCTAssertTrue(model.fixable(model.layer(.smartTriage)))
-        XCTAssertEqual(model.summary.overall, .partlyProtected)
+    @MainActor func testRetiredLayerSettingsAreIgnoredOnUpgrade() {
+        let defaults = UserDefaults(suiteName: UUID().uuidString)!
+        for layer in [LayerID.agentChecks, .smartTriage] { defaults.set(true, forKey: AppModel.key(layer)) }
+        let model = AppModel(defaults: defaults)
+        XCTAssertFalse(model.wants(.agentChecks))
+        XCTAssertFalse(model.triageEnabled)
+        XCTAssertEqual(model.layers.map(\.id), [.installGate, .containment, .outboundControl, .machineHealth])
+        XCTAssertFalse(model.needsYou.contains { $0.id == "hooks" })
     }
 
     @MainActor func testModelOnDiskIsFoundOnlyWhenADownloadIsComplete() throws {

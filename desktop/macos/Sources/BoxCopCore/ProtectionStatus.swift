@@ -1,6 +1,6 @@
 import Foundation
 
-/// The six protection layers, in the order they are shown everywhere.
+/// Stable identifiers, including layers found in older settings and event history.
 public enum LayerID: String, CaseIterable, Codable, Sendable, Identifiable {
     case installGate = "install_gate"
     case containment
@@ -8,6 +8,8 @@ public enum LayerID: String, CaseIterable, Codable, Sendable, Identifiable {
     case agentChecks = "agent_checks"
     case machineHealth = "machine_health"
     case smartTriage = "smart_triage"
+
+    public static let shipped: [LayerID] = [.installGate, .containment, .outboundControl, .machineHealth]
 
     public var id: String { rawValue }
     public var name: String {
@@ -229,7 +231,7 @@ public struct ProtectionSummary: Equatable, Sendable {
         } else if enforcingOn.count == enforcing.count && !layers.contains(where: { $0.state == .needsSetup }) {
             // Layers 1 to 4 are all enforcing and nothing that was turned on is waiting.
             overall = .protected
-            sentence = "Installs, scripts, connections and agent actions are being checked."
+            sentence = "Installs, scripts and connections are being checked."
         } else {
             overall = .partlyProtected
             sentence = Self.gaps(layers)
@@ -249,7 +251,7 @@ public struct ProtectionSummary: Equatable, Sendable {
         if off > 0 { parts.append("\(off) \(off == 1 ? "is" : "are") off") }
         if unavailable > 0 { parts.append("\(unavailable) \(unavailable == 1 ? "is" : "are") unavailable") }
         guard !parts.isEmpty else { return "Some layers are not enforcing." }
-        return "Of 6 layers, " + LayerRules.list(parts) + "."
+        return "Of \(layers.count) layers, " + LayerRules.list(parts) + "."
     }
 }
 

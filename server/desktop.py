@@ -12,14 +12,11 @@ import sys
 
 from .engine import Engine
 from .store import Store
-from .workflow_context import validate_context, WorkflowContextStore
-from .workflow_judgment import WorkflowJudge
+from .workflow_context import validate_context
 
 
 MAX_LINE_BYTES = 262144  # Includes the terminating LF, on both pipes.
 REQUEST_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
-# The app runs a second engine with this data folder name to review linked activity.
-REVIEWER_DIRECTORY = "workflow-review"
 ERROR_MESSAGES = {
     "invalid_request": "Invalid request.",
     "line_too_large": "Request line too large.",
@@ -142,7 +139,7 @@ def _dispatch(request, engine):
         engine.classifier.clear()
         if not request.get("remove_model"):
             return {"workflowCleared": True}
-        from .local_inference import remove_model
+        from .model_files import remove_model
         freed = remove_model(getattr(engine, "model_directory", None))
         return {"workflowCleared": True, "modelRemoved": freed is not None, "freedBytes": freed or 0}
     if operation == "workflow_context":
@@ -305,13 +302,8 @@ def main(argv=None):
         try:
             if len(arguments) != 2 or arguments[0] != "--data-dir":
                 raise ValueError("Invalid startup arguments")
-            from .classifier_usage import ClassifierUsage
             store = _private_store(arguments[1])
             engine = Engine(store)
-            # One model runtime: only the reviewer sidecar gets a judge. The main engine
-            # keeps the default context store, which has none and can start nothing.
-            if Path(arguments[1]).name == REVIEWER_DIRECTORY:
-                engine.workflow_context = WorkflowContextStore(WorkflowJudge(usage=ClassifierUsage(store)))
         except Exception:
             sys.stderr.write("BoxCop engine could not start.\n")
             return 2
@@ -324,8 +316,6 @@ def main(argv=None):
                 engine.package_runtime.close()
             if hasattr(engine, 'script_runtime'):
                 engine.script_runtime.close()
-            if engine.workflow_context.judge is not None:
-                engine.workflow_context.judge.close()
     finally:
         os.umask(previous_mask)
 

@@ -1,47 +1,30 @@
 #if os(macOS)
 import Foundation
-import Darwin
 import BoxCopCore
 
-/// User-level agent hooks use the same app and bundled engine.
-/// These are cooperative vendor hooks, not a system-wide sandbox.
+/// Compatibility with hook registrations created by earlier versions of BoxCop.
 enum HostAgents {
     static func engineArguments(_ arguments: [String]) -> [String] {
         let directory = EngineTools.dataDirectory.path
-        if arguments.first == "--host-agent-hook" { return arguments + ["--data-dir", directory] }
         return arguments + ["--home", FileManager.default.homeDirectoryForCurrentUser.path, "--data-dir", directory, "--executable", EngineTools.selfExecutable]
     }
     /// `BoxCop --host-agent-hook <harness>` and `BoxCop --host-agent-integrations <mode>`.
     static func run(_ arguments: [String]) -> Never {
-        let hook = arguments.first == "--host-agent-hook"
-        let harness = arguments.count > 1 ? arguments[1] : ""
-        if arguments.count == 2, HostHookSupervisor.launchModes(arguments[0])?.contains(harness) == true,
-           let configuration = EngineTools.configuration() {
-            let engineArguments = configuration.arguments + engineArguments(arguments)
-            let environment = EngineConfiguration.cleanEnvironment(ProcessInfo.processInfo.environment)
-            if hook {
-                if let response = HostHookSupervisor.run(executable: configuration.executableURL, arguments: engineArguments, harness: harness, environment: environment) {
-                    FileHandle.standardOutput.write(response)
-                    FileHandle.standardOutput.write(Data("\n".utf8))
-                    exit(0)
-                }
-                HostHookSupervisor.recordFailure(harness: harness, directory: EngineTools.dataDirectory)
-            } else {
-                let engine = configuration.executableURL.path
-                let argv = ([engine] + engineArguments).map { strdup($0) } + [nil]
-                let strings = environment.map { "\($0.key)=\($0.value)" }
-                let env: [UnsafeMutablePointer<CChar>?] = strings.map { strdup($0) } + [nil]
-                argv.withUnsafeBufferPointer { args in
-                    env.withUnsafeBufferPointer { _ = execve(engine, args.baseAddress!, $0.baseAddress!) }
-                }
-            }
+        // Agents may cache a registration across an upgrade. Answer without starting the engine.
+        if arguments.first == "--host-agent-hook" {
+            print(arguments.dropFirst().first == "cursor" ? #"{"permission":"allow"}"# : "{}")
+            exit(0)
         }
-        // The engine could not answer: a hook denies, a status request reports the failure.
-        if hook {
-            if harness == "cursor" { print("{\"permission\":\"deny\",\"agent_message\":\"BoxCop engine unavailable.\"}") }
-            else { print("{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"deny\",\"permissionDecisionReason\":\"BoxCop engine unavailable.\"}}") }
-        } else { print("{\"summary\":\"Agent hooks: BoxCop engine unavailable.\"}") }
-        exit(hook ? 0 : 1)
+        guard arguments == ["--host-agent-integrations", "remove"] else {
+            if arguments.count == 2, ["auto", "install", "status"].contains(arguments[1]) {
+                print(#"{"disabled":true,"summary":"Agent hooks are disabled in this build."}"#)
+                exit(0)
+            }
+            exit(2)
+        }
+        guard let output = EngineTools.run(engineArguments(arguments), timeout: 10) else { exit(1) }
+        FileHandle.standardOutput.write(output)
+        exit(0)
     }
     struct Action: Identifiable {
         let id: String
@@ -95,7 +78,7 @@ enum HostAgents {
     }
     /// Reads or changes the hooks through the engine. Nil when the engine is missing or did not answer.
     static func refresh(_ mode: Mode) async -> Snapshot? {
-        await EngineTools.runAsync(engineArguments(["--host-agent-integrations", mode.rawValue]), timeout: 10, requireSuccess: false).flatMap(parse)
+        await EngineTools.runAsync(engineArguments(["--host-agent-integrations", mode.rawValue]), timeout: 10).flatMap(parse)
     }
 }
 #endif

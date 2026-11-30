@@ -19,7 +19,7 @@ struct Capabilities {
         let inApplications = Bundle.main.bundleURL.deletingLastPathComponent().path == "/Applications"
         return Capabilities(engine: EngineTools.available, networkExtension: bundled,
                             networkPlacementIssue: bundled && !inApplications ? "Move BoxCop to Applications, then open it there to set up outbound control." : nil,
-                            triageRuntime: EngineTools.inferenceAvailable,
+                            triageRuntime: false,
                             version: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "development")
     }
 }
@@ -34,7 +34,7 @@ struct NeedsYouItem: Identifiable {
     let action: Action
 }
 
-/// The whole app state: six layers, one event list, and the few settings around them.
+/// The whole app state: protection layers, one event list, and the few settings around them.
 @MainActor final class AppModel: ObservableObject {
     enum Page: String, CaseIterable, Identifiable {
         case overview, events, protections, health, settings
@@ -122,7 +122,7 @@ struct NeedsYouItem: Identifiable {
     private var announcedNetworkBlocks: Set<String>?
     private let scriptNotice = InterventionNotice()
     private let settingsHelper = SystemSettingsHelper()
-    private let reviewer = WorkflowReviewClient()
+    private lazy var reviewer = WorkflowReviewClient()
     private var timeline = WorkflowTimeline(capacity: 1000)
     /// Timeline observation id to Events row id, for findings that cite an observation.
     private var timelineIDs: [String: String] = [:]
@@ -136,7 +136,7 @@ struct NeedsYouItem: Identifiable {
         self.preview = preview
         self.capabilities = capabilities ?? .current
         paused = defaults.bool(forKey: "boxcop.paused")
-        wanted = Set(LayerID.allCases.filter { defaults.bool(forKey: Self.key($0)) })
+        wanted = Set(LayerID.shipped.filter { defaults.bool(forKey: Self.key($0)) })
         notificationsEnabled = defaults.object(forKey: "boxcop.notifications") as? Bool ?? true
         ignoredFindings = IgnoredSoftwareFindings.load(from: defaults)
         findingFirstSeen = (defaults.dictionary(forKey: "boxcop.inventory.firstSeen") as? [String: Double] ?? [:]).mapValues(Date.init(timeIntervalSince1970:))
@@ -151,7 +151,7 @@ struct NeedsYouItem: Identifiable {
         if value { wanted.insert(layer) } else { wanted.remove(layer) }
         defaults.set(value, forKey: Self.key(layer))
     }
-    var triageEnabled: Bool { wants(.smartTriage) }
+    var triageEnabled: Bool { capabilities.triageRuntime && wants(.smartTriage) }
 
     // MARK: Status
 
@@ -166,10 +166,6 @@ struct NeedsYouItem: Identifiable {
         case .missing: extensionState = .missing
         default: extensionState = network.setupPhase == .extensionApproval ? .awaitingApproval : .unknown
         }
-        let agentLayer: LayerStatus = agentsLoaded || !capabilities.engine
-            ? LayerRules.agentChecks(engineAvailable: capabilities.engine, wanted: wants(.agentChecks), agents: agents.map { ($0.id, $0.health) })
-            : LayerStatus(.agentChecks, wants(.agentChecks) ? .needsSetup : .off, "Checking agent hooks.")
-        let setup = judgment?.setup
         let all = [
             LayerRules.installGate(engineAvailable: capabilities.engine, engineRunning: running, wanted: wants(.installGate),
                                    configured: packageStatus?.configured, routed: packageStatus?.routed ?? false, listening: packageStatus?.active ?? false,
@@ -180,14 +176,10 @@ struct NeedsYouItem: Identifiable {
             LayerRules.outboundControl(bundled: capabilities.networkExtension, placementIssue: capabilities.networkPlacementIssue,
                                        wanted: wants(.outboundControl), extensionState: extensionState, filterEnabled: network.filterEnabled,
                                        reachable: network.setupReady, threatBlocking: threat?.enabled ?? false, threatError: threat?.error, hosts: threat?.domainCount),
-            agentLayer,
-            LayerRules.machineHealth(engineAvailable: capabilities.engine, wanted: wants(.machineHealth), hasReport: inventory != nil, findings: activeFindings.count),
-            LayerRules.smartTriage(engineAvailable: capabilities.engine, runtimeAvailable: capabilities.triageRuntime, wanted: triageEnabled,
-                                   setupState: setup?.state ?? (judgment == nil ? nil : "ready"), fraction: setup?.fraction ?? 0,
-                                   setupMessage: setup?.message, modelDownloaded: modelBytes.map { _ in true })
+            LayerRules.machineHealth(engineAvailable: capabilities.engine, wanted: wants(.machineHealth), hasReport: inventory != nil, findings: activeFindings.count)
         ]
         guard paused else { return all }
-        // Pausing unroutes installs and scripts and stops threat blocking. Agent hooks stay connected.
+        // Pausing unroutes installs and scripts and stops threat blocking.
         return all.map { layer in
             [.installGate, .containment, .outboundControl].contains(layer.id) && layer.state != .unavailable
                 ? LayerStatus(layer.id, .off, "Paused. Resume protection to turn this back on.") : layer
@@ -269,7 +261,14 @@ struct NeedsYouItem: Identifiable {
         onboardingPresented = !setupComplete
         refreshLogin()
         inventory = SoftwareInventory.cached()
-        refreshModel()
+        // Also clean up users who installed hooks from the CLI before completing onboarding.
+        if capabilities.engine, !defaults.bool(forKey: "boxcop.legacyHooksRemoved") {
+            Task {
+                if await HostAgents.refresh(.remove) != nil {
+                    defaults.set(true, forKey: "boxcop.legacyHooksRemoved")
+                }
+            }
+        }
         if setupComplete { startEngine() }
         Task { await network.upgradeInstalledExtension() }
         timer = Task { [weak self] in
@@ -282,7 +281,7 @@ struct NeedsYouItem: Identifiable {
     }
 
     /// One timer drives every poll: engine status and events every 3 s, the network extension every 6 s,
-    /// agent hooks every 15 s and the software check every 300 s.
+    /// and the software check every 300 s.
     private func tick() async {
         guard !ticking else { return }
         ticking = true; defer { ticking = false; tickCount += 1 }
@@ -292,18 +291,14 @@ struct NeedsYouItem: Identifiable {
             announceNetworkBlocks()
             updateSettingsHelper()
         }
-        if tickCount % 5 == 0, capabilities.engine { await refreshAgents() }
-        if tickCount % 10 == 0 { refreshModel() }
         if tickCount % 100 == 0, setupComplete, wants(.machineHealth) { await refreshInventory() }
-        await runTriage()
     }
 
     func stopAndWait() async {
         timer?.cancel(); settingsHelper.stop()
         epoch &+= 1
         let engine = client; client = nil
-        // The reviewer engine owns the model runtime; quitting waits until both have exited.
-        await reviewer.stopAndWait()
+        if capabilities.triageRuntime { await reviewer.stopAndWait() }
         await engine?.stop()
         await journal?.flush()
     }
@@ -405,7 +400,7 @@ struct NeedsYouItem: Identifiable {
     // MARK: Layer switches
 
     func setLayer(_ id: LayerID, on: Bool) {
-        guard !preview else { return }
+        guard !preview, LayerID.shipped.contains(id) else { return }
         setWanted(id, on)
         layerMessages[id] = nil
         if on { requestNotificationsOnce() }
@@ -432,7 +427,7 @@ struct NeedsYouItem: Identifiable {
         }
     }
     func fixLayer(_ id: LayerID) {
-        guard !preview else { return }
+        guard LayerID.shipped.contains(id), !preview else { return }
         switch id {
         case .installGate:
             setWanted(.installGate, true)
@@ -454,8 +449,7 @@ struct NeedsYouItem: Identifiable {
         guard !paused else { return }
         paused = true; defaults.set(true, forKey: "boxcop.paused")
         packageEnable?.cancel()
-        // Nothing is reviewed while paused, so the model does not stay in memory.
-        stopTriage()
+        if capabilities.triageRuntime { stopTriage() }
         Task {
             if case let .packageProtection(status)? = await request(.packageProtection(.disable)) { packageStatus = status }
             if case let .scriptProtection(status)? = await request(.scriptProtection(.disable)) { scriptStatus = status }
@@ -874,7 +868,7 @@ struct NeedsYouItem: Identifiable {
         onboardingPresented = false
         page = .overview
         guard !preview else { return }
-        for layer in LayerID.allCases where chosen.contains(layer) { setLayer(layer, on: true) }
+        for layer in LayerID.shipped where chosen.contains(layer) { setLayer(layer, on: true) }
         if chosen.contains(.installGate) || chosen.contains(.containment) || chosen.isEmpty { startEngine() }
         setLoginEnabled(true)
     }

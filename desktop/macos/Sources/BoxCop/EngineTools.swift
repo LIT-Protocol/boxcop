@@ -28,13 +28,6 @@ enum EngineTools {
     static var available: Bool {
         configuration().map { FileManager.default.isExecutableFile(atPath: $0.executableURL.path) } ?? false
     }
-    /// The local model runtime sits next to the frozen engine. Source runs find their own copy.
-    static var inferenceAvailable: Bool {
-        guard let configuration = configuration() else { return false }
-        guard packaged else { return true }
-        let runtime = configuration.executableURL.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("inference/llama-server")
-        return FileManager.default.isExecutableFile(atPath: runtime.path)
-    }
     static var selfExecutable: String { Bundle.main.executablePath ?? CommandLine.arguments[0] }
     /// Where the engine keeps the downloaded triage model. It is always under the home folder, whatever the data directory is.
     static var modelDirectory: URL {

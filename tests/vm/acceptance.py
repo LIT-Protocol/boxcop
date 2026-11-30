@@ -94,8 +94,6 @@ def run(args):
         flags += f' --listed-npm {args.listed_npm}'
     if args.reported_npm:
         flags += f' --reported-npm {args.reported_npm}'
-    if args.live_claude:
-        flags += ' --live-claude'
     stdin = None
     if args.sudo:
         flags += ' --sudo-stdin'
@@ -125,7 +123,6 @@ def main():
     r.add_argument('--layers', default='1,2,3,4,5')
     r.add_argument('--listed-npm', default='', help='a published name@version the feed marks confirmed malware')
     r.add_argument('--reported-npm', default='', help='a published name@version the feed marks reported, not confirmed')
-    r.add_argument('--live-claude', action='store_true', help='also drive a real Claude Code turn in the guest')
     r.add_argument('--sudo', action='store_true', help='allow the scoped test resolver needed for the outbound checks')
     a = p.parse_args()
     resolve_host(a)

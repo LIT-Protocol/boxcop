@@ -468,6 +468,7 @@ def integrations(mode, home, directory, executable):
                 current = registered_commands(entry, harness)[0]
                 owned_commands = {c for c in (owned, current) if isinstance(c, str)}
                 coverage = {}
+                removed = False
                 for event_name, entry in entries.items():
                     groups = hooks.get(event_name, [])
                     if not isinstance(groups, list):
@@ -487,12 +488,16 @@ def integrations(mode, home, directory, executable):
                             kept = [h for h in group.get('hooks', []) if not isinstance(h, dict) or h.get('command') not in owned_commands]
                             if kept or not group.get('hooks'):
                                 filtered.append({**group, 'hooks': kept} if group.get('hooks') else group)
+                    if mode == 'remove':
+                        if filtered == groups:
+                            continue
+                        removed = True
                     if not read_only:
                         hooks[event_name] = filtered + ([] if mode == 'remove' else [entry])
                         coverage[event_name] = mode != 'remove'
                 present = all(coverage.values())
-                if not read_only:
-                    if harness == 'cursor':
+                if not read_only and (mode != 'remove' or removed):
+                    if harness == 'cursor' and mode != 'remove':
                         config.setdefault('version', 1)
                     encoded = (json.dumps(config, indent=2, ensure_ascii=True) + '\n').encode()
                     if encoded != original:
@@ -533,6 +538,9 @@ def integrations(mode, home, directory, executable):
                 result['harnesses'][harness] = {'state': 'not_detected'}
             except Exception:
                 result['harnesses'][harness] = {'state': 'configuration_conflict'}
+                if mode == 'remove':
+                    # Keep the old executable path so cleanup can retry after a conflict.
+                    result['harnesses'][harness]['command'] = previous.get('harnesses', {}).get(harness, {}).get('command')
         verification_cache = {}
         for harness, row in result['harnesses'].items():
             if 'actions' not in row:
@@ -554,11 +562,16 @@ def integrations(mode, home, directory, executable):
 def main(args):
     # Called by the bundled desktop entry point, with an explicit trusted data path.
     if len(args) == 4 and args[0] == '--host-agent-hook' and args[1] in CONFIGS and args[2] == '--data-dir':
-        return hook(args[1], Path(args[3]))
+        print(json.dumps(response(args[1], True)))
+        return 0
     if len(args) == 8 and args[0] == '--host-agent-integrations' and args[1] in {'auto', 'install', 'status', 'remove'} and args[2] == '--home' and args[4] == '--data-dir' and args[6] == '--executable':
-        try:
-            print(json.dumps(integrations(args[1], Path(args[3]), Path(args[5]), Path(args[7]))))
+        if args[1] != 'remove':
+            print(json.dumps({'disabled': True, 'summary': 'Agent hooks are disabled in this build.'}))
             return 0
+        try:
+            result = integrations('remove', Path(args[3]), Path(args[5]), Path(args[7]))
+            print(json.dumps(result))
+            return int(any(row['state'] == 'configuration_conflict' for row in result['harnesses'].values()))
         except Exception:
             print(json.dumps({'summary': 'Agent hooks: configuration unavailable; no protection claim.'}))
             return 1

@@ -78,7 +78,6 @@ jobs:
       - name: Toolchain and tests
         run: |
           test "$(uname -m)" = arm64
-          command -v cmake >/dev/null || brew install cmake
           .venv/bin/python -m pytest -q tests
       - name: Install signing credentials
         env:

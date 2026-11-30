@@ -201,7 +201,7 @@ def engine_freeze_options(root=None, mac=MAC):
     if missing:
         raise BuildError("The engine imports modules that are not pinned in requirements-build.txt or "
                          "requirements-packages.txt: " + ", ".join(missing))
-    options = ["--add-data", str(root / "server/assets") + ":server/assets"]
+    options = ["--add-data", str(root / "server/assets/package-intelligence") + ":server/assets/package-intelligence"]
     files = {name for name in local if _module_file(root, name).is_file()}
     for module in sorted(files | required | {name for name in optional if distribution(name) in pinned}):
         options += ["--hidden-import", module]
@@ -499,8 +499,6 @@ def build(output, *, host_system=None, signing_identity="-", profile="distributi
     shutil.copy2(MAC / "Resources" / "BoxCop.icns", contents / "Resources" / "BoxCop.icns")
     shutil.copy2(MAC / "Resources" / "BoxCopMark.svg", contents / "Resources" / "BoxCopMark.svg")
     shutil.copytree(work / "frozen" / "boxcop-engine", contents / "Resources" / "engine", symlinks=True)
-    from bundle_inference import bundle_runtime, REVISION as inference_revision
-    bundle_runtime(contents / "Resources" / "inference", work, run)
     native, engine = validate_bundle_layout(staged)
     for binary in (native, engine):
         # lipo's -verify_arch takes a variadic arch list, so the input file must come first.
@@ -521,8 +519,6 @@ def build(output, *, host_system=None, signing_identity="-", profile="distributi
             actual = plistlib.loads(result.stdout)
             if any(actual.get(key) != value for key, value in expected.items()) or actual.get("com.apple.developer.endpoint-security.client") != expected.get("com.apple.developer.endpoint-security.client") or actual.get("com.apple.security.get-task-allow"):
                 raise BuildError("Signed entitlements do not match the network-extension distribution contract")
-    # Exercise the signed inference runtime without downloading/loading any weights.
-    run([contents / "Resources/inference/llama-server", "--version"], cwd=work, env=env, timeout=30)
     # Exercise the actual hardened/signed engine, not just its unsigned predecessor.
     run([python, MAC / "scripts" / "smoke_engine.py", "--engine", engine, "--scratch", work / "signed-smoke"], cwd=work, env=env, timeout=60)
     # Ask the signed engine whether it carries the feed pin. A scratch home keeps the
@@ -583,7 +579,7 @@ def build(output, *, host_system=None, signing_identity="-", profile="distributi
         "notarized_package": bool(notary_profile), "notary_submission_id": notary_id,
         "dmg_notary_submission_id": dmg_notary_id,
         "engine_self_test": "passed_before_and_after_signing", "engine_subprocess_smoke": "passed",
-        "bundled_inference": f"llama.cpp {inference_revision}; signed runtime smoke passed; weights downloaded on demand",
+        "bundled_inference": False,
         "swift_tests": "passed", "native_interactive_acceptance": "NOT_RUN"}
     (output / "build-evidence.json").write_text(json.dumps(evidence, indent=2) + "\n")
     print(json.dumps(evidence, indent=2))

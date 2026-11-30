@@ -1,5 +1,7 @@
 # Smart triage: the local model
 
+Current builds omit the local model runtime and disable smart triage. This page describes the previous implementation.
+
 BoxCop includes a local language model with one job: reviewing linked activity.
 The model reads a bounded packet of recent events: network connections and
 blocks, software findings, and the engine's own events from the install gate,

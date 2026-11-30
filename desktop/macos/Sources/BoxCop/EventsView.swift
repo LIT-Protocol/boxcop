@@ -9,12 +9,13 @@ struct EventsView: View {
 
     var body: some View {
         let all = model.events
+        let eventLayers = Set(all.map(\.layer)).union(LayerID.shipped)
         let rows = EventFeed.filter(all, model.eventFilter)
         let selected = rows.first { $0.id == model.selectedEventID }
         VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 12) {
                 Text("Events").font(.system(size: 20, weight: .semibold))
-                controls
+                controls(layers: LayerID.allCases.filter(eventLayers.contains))
             }
             .padding(.horizontal, 24).padding(.top, 22).padding(.bottom, 12)
             if all.isEmpty {
@@ -44,7 +45,7 @@ struct EventsView: View {
         }
     }
 
-    private var controls: some View {
+    private func controls(layers: [LayerID]) -> some View {
         HStack(spacing: 10) {
             HStack(spacing: 6) {
                 Image(systemName: "magnifyingglass").font(.system(size: 11)).foregroundStyle(Palette.quiet)
@@ -72,7 +73,7 @@ struct EventsView: View {
             Menu {
                 Button("All layers") { model.eventFilter.layer = nil }
                 Divider()
-                ForEach(LayerID.allCases.filter { $0 != .smartTriage }) { layer in
+                ForEach(layers) { layer in
                     Button(layer.name) { model.eventFilter.layer = layer }
                 }
             } label: {
@@ -148,7 +149,7 @@ struct EventDetail: View {
                             }
                         }
                     }
-                    if let note = event.retryNote {
+                    if LayerID.shipped.contains(.agentChecks), let note = event.retryNote {
                         fact(event.command == nil ? "Command" : "Retry") { Text(note).font(.system(size: 12)) }
                     }
                     if !event.reason.isEmpty { fact("Why") { Text(event.reason).font(.system(size: 12.5)) } }
@@ -181,7 +182,7 @@ struct EventDetail: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
             HStack(spacing: 8) {
-                if let id = event.approvalEventID {
+                if LayerID.shipped.contains(.agentChecks), let id = event.approvalEventID {
                     Button("Allow one retry") { confirmRetry = true }.buttonStyle(.quiet)
                         .alert("Allow this command once?", isPresented: $confirmRetry) {
                             Button("Cancel", role: .cancel) {}

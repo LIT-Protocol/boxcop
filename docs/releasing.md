@@ -10,11 +10,10 @@ and never overwrite an existing build.
 | Limited development | `python3.12 desktop/macos/scripts/build_app.py --profile limited-development --output DIR` | Ad-hoc | Not included |
 | Release | the **Release BoxCop** workflow | Developer ID, notarized | Included |
 
-Every build needs macOS 14 or later, Xcode Command Line Tools, CMake and
+Every build needs macOS 14 or later, Xcode Command Line Tools and
 Python 3.12. The build creates its own virtual environment from hash-locked
 requirement files, freezes the Python engine with PyInstaller, runs the Swift
-tests, builds the llama.cpp runtime from a checksum-pinned source archive, signs
-everything, and then exercises the signed result: the engine self-test, the
+tests, signs the bundle and checks the engine self-test, the
 packaged release profile and channel, and the updater startup check.
 
 ## Local distribution build
@@ -175,8 +174,8 @@ overwrite a published version.
 `build-evidence.json` records the source commit, profile, channel, signing and
 notarization result, the package and update feeds, and the checks that ran. A
 passing build proves packaging, signatures, the engine self-test and first launch.
-It does not prove that a layer protects anything: the network extension, package
-routing and agent hooks are accepted interactively in the
+It does not prove that a layer protects anything: the network extension and package
+routing are accepted interactively in the
 [VM lab](vm-lab.md).
 
 To run the updater regression against a freshly built executable:

@@ -5,13 +5,17 @@ behaviour. BoxCop checks them offline with original checks informed by the threa
 categories in [NVIDIA SkillSpector](https://github.com/NVIDIA/SkillSpector). It
 does not install, invoke or vendor SkillSpector, and does not claim its coverage.
 
-Four default-enabled policies hold agent file reads/writes whose supplied content
+Current builds offer the offline scanner described below. Agent hooks are disabled.
+
+## Previous hook behavior
+
+Four policies held agent file reads/writes whose supplied content
 matches instruction overrides, concealed actions, credential-store exfiltration,
 or fetch/decode-to-execution and download-then-execute patterns. A hold appears
 in the app's Events list and in the decision audit. Reasons are fixed text; scanned
 content is not retained in the audit.
 
-## Where the checks run
+### Where the hooks ran
 
 - Cursor's registered file-read hooks inspect the content supplied by the harness.
 - Claude's registered Read hook reads a bounded snapshot for `SKILL.md`, `AGENTS.md`,

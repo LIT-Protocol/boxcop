@@ -57,8 +57,6 @@ jobs:
           xcodebuild -version
           swift --version
           python3.12 --version
-          command -v cmake >/dev/null || brew install cmake
-          cmake --version
       - name: Swift tests (streamed, 120 s deadline per run)
         run: bash desktop/macos/scripts/ci_swift_tests.sh 120 "$RUNNER_TEMP/out/swift-diagnostics"
       - name: Build limited-development app (ad-hoc signed, no network extension)

@@ -1,5 +1,7 @@
 # Agent action checks
 
+Current builds disable agent hooks and remove earlier BoxCop registrations on launch. This page describes the previous implementation.
+
 BoxCop registers **pre-action hooks** in the user configuration of Claude Code,
 Codex and Cursor. Before the agent runs a shell command or, where the agent
 supports it, reads or writes a file, the hook asks BoxCop whether to allow it.

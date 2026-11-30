@@ -201,7 +201,7 @@ def test_freeze_options_derive_from_engine_imports(tmp_path):
         "server/models.py": "from pydantic import BaseModel\n",
     }, pins=("pydantic==2.0.0 \\", "PyYAML==6.0 \\"))
     options = builder.engine_freeze_options(root, mac)
-    assert options[:2] == ["--add-data", str(root / "server/assets") + ":server/assets"]
+    assert options[:2] == ["--add-data", str(root / "server/assets/package-intelligence") + ":server/assets/package-intelligence"]
     hidden = [options[index + 1] for index, value in enumerate(options) if value == "--hidden-import"]
     assert hidden == ["pydantic", "server", "server.desktop", "server.models", "yaml"]
 
@@ -219,6 +219,7 @@ def test_checked_in_engine_freezes_from_pinned_requirements_only():
     options = builder.engine_freeze_options()
     hidden = {options[index + 1] for index, value in enumerate(options) if value == "--hidden-import"}
     assert "server.desktop" in hidden
+    assert not hidden & {"server.local_inference", "server.workflow_judgment"}
     # Removed with the clipboard classifier; they must not return to the bundle.
     assert not hidden & {"onnxruntime", "tokenizers", "numpy", "huggingface_hub", "fastapi", "uvicorn"}
     assert not any("models/minilm" in str(option) for option in options)
@@ -502,7 +503,6 @@ def test_distribution_wrapper_requires_signing_and_notarization(tmp_path, case):
     feed_capture = tmp_path / 'feed.json'
     scripts = {
         'date': '#!/bin/sh\nprintf "1793748000\\n"\n',
-        'cmake': '#!/bin/sh\nexit 0\n',
         'uname': '#!/bin/sh\nprintf "Darwin\\n"\n',
         'security': '#!/bin/sh\ncat <<\'IDENTITIES\'\n' + identity_output + 'IDENTITIES\n',
         'xcrun': '#!/bin/sh\nexit ' + ('1' if case == 'notary_failure' else '0') + '\n',

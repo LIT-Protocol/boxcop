@@ -14,6 +14,8 @@ from threading import Event, Lock
 import time
 import urllib.request
 
+from .model_files import _lock, INSTALL_LOCK, RUNTIME_LOCK, SERVER_LOCK, model_directory, remove_model
+
 MODEL = 'Qwen3.5-4B-Q4_K_M'
 MODEL_REVISION = 'e87f176479d0855a907a41277aca2f8ee7a09523'
 MODEL_SHA256 = '00fe7986ff5f6b463e62455821146049db6f9313603938a70800d1fb69ef11a4'
@@ -21,10 +23,6 @@ MODEL_BYTES = 2740937888
 MODEL_URL = f'https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/resolve/{MODEL_REVISION}/{MODEL}.gguf'
 # Free space that must remain after the model is downloaded.
 DISK_RESERVE_BYTES = 4 * 1000 ** 3
-# One model runtime per user, whichever BoxCop process asks. RUNTIME_LOCK is held by
-# the engine that owns the runtime. SERVER_LOCK is inherited by llama-server itself,
-# so a runtime that outlives its engine is still seen, and is stopped before another starts.
-RUNTIME_LOCK, SERVER_LOCK, INSTALL_LOCK = 'runtime.lock', 'server.lock', 'install.lock'
 BUSY = 'Another copy of BoxCop is already running the triage model. Quit the other copy and try again.'
 MISSING = 'The triage model runtime is missing from this copy of BoxCop.'
 DOWNLOAD_FAILED = 'The triage model download failed or did not verify. BoxCop will try again in a few minutes.'
@@ -35,52 +33,8 @@ class SetupError(RuntimeError):
     """A setup failure whose message is safe and useful to show."""
 
 
-def model_directory():
-    return Path.home() / 'Library/Application Support/BoxCop/models/workflow'
-
-
 def _gigabytes(count):
     return f'{count / 1000 ** 3:.1f} GB'
-
-
-def _lock(path):
-    """An exclusive lock on `path` without waiting: the open descriptor, or None when held elsewhere."""
-    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        os.close(fd)
-        return None
-    return fd
-
-
-def remove_model(directory=None, *, patience=3):
-    """Delete the downloaded model. Returns the bytes freed, or None when it is in use.
-
-    Nothing is deleted while any process runs the model or is installing it. A
-    runtime this process has just stopped gets `patience` seconds to let go.
-    """
-    directory = Path(directory) if directory else model_directory()
-    if directory.is_symlink() or not directory.is_dir():
-        return 0
-    held, deadline = [], time.monotonic() + patience
-    try:
-        for name in (RUNTIME_LOCK, SERVER_LOCK, INSTALL_LOCK):
-            while (fd := _lock(directory / name)) is None:
-                if time.monotonic() >= deadline:
-                    return None
-                time.sleep(.05)
-            held.append(fd)
-        freed = 0
-        for path in directory.iterdir():
-            if (path.suffix in ('.gguf', '.part')) and not path.is_dir():
-                size = path.lstat().st_size
-                path.unlink()
-                freed += size
-        return freed
-    finally:
-        for fd in held:
-            os.close(fd)
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):

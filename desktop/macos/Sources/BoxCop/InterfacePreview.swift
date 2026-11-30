@@ -35,19 +35,12 @@ import BoxCopCore
         try window("events-empty") { let model = try Fixtures.model(.notProtected); model.page = .events; return model }
         try window("protections") { let model = try Fixtures.model(.protected); model.page = .protections; return model }
         try window("protections-all", height: 1500) { let model = try Fixtures.model(.partly); model.page = .protections; return model }
-        try window("protections-model", height: 1500) { let model = try Fixtures.model(.protected); model.page = .protections; return model }
-        try window("protections-triage-error", height: 1500) {
-            let model = try Fixtures.model(.partly); model.page = .protections
-            model.judgment = try Fixtures.decode(WorkflowJudgmentStatus.self, #"{"state":"waiting","model":"local","promptVersion":"v7","advisoryOnly":true,"setup":{"state":"error","downloadedBytes":0,"totalBytes":2740937888,"message":"Not enough free disk space to download the triage model. It needs 6.8 GB free (a 2.7 GB download plus 4 GB left over) and 3.1 GB is available."}}"#)
-            return model
-        }
         try window("health") { let model = try Fixtures.model(.active); model.page = .health; return model }
         try window("health-clear") { let model = try Fixtures.model(.protected); model.page = .health; return model }
         try window("settings") { let model = try Fixtures.model(.protected); model.page = .settings; return model }
         try window("settings-help", height: 900) { let model = try Fixtures.model(.protected); model.page = .settings; return model }
         let model = try Fixtures.model(.partly)
         try render(LayerTestSheet(layer: .installGate, model: model), name: "test-sheet-install-gate", destination: destination)
-        try render(LayerTestSheet(layer: .agentChecks, model: model), name: "test-sheet-agent-checks", destination: destination)
         try render(LayerTestSheet(layer: .outboundControl, model: try Fixtures.model(.protected)), name: "test-sheet-outbound-control", destination: destination)
         try render(MenuPreview(states: [MenuState(try Fixtures.model(.protected)), MenuState(model), MenuState(try Fixtures.model(.paused))]),
                    name: "menu-bar", destination: destination)
@@ -148,7 +141,7 @@ private struct TrafficLights: View {
     static func model(_ kind: Kind, now: Date = Date()) throws -> AppModel {
         let defaults = UserDefaults(suiteName: "boxcop.preview.\(UUID().uuidString)") ?? .standard
         let model = AppModel(defaults: defaults, preview: true,
-                             capabilities: Capabilities(engine: true, networkExtension: true, networkPlacementIssue: nil, triageRuntime: true, version: "0.1.0"))
+                             capabilities: Capabilities(engine: true, networkExtension: true, networkPlacementIssue: nil, triageRuntime: false, version: "0.1.0"))
         model.agentsLoaded = true
         model.loginEnabled = true
         model.inventoryCheckedAt = now.addingTimeInterval(-140)
@@ -166,7 +159,7 @@ private struct TrafficLights: View {
             return model
         }
         model.engineState = .running
-        model.wanted = [.installGate, .containment, .outboundControl, .agentChecks, .machineHealth]
+        model.wanted = Set(LayerID.shipped)
         model.packageStatus = try package(routed: true, now: now)
         model.scriptStatus = try scripts(routed: true)
         model.securityEvents = securityEvents(now)

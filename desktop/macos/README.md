@@ -56,8 +56,8 @@ swift run --package-path desktop/macos BoxCop
 
 A source run has no network extension, because macOS only loads one from a
 Developer ID signed app, so outbound control shows "Unavailable". Turning on the
-install gate, containment or agent checks from a source run still edits your
-real `~/.npmrc` and agent settings. Do that in the [lab VM](../../docs/vm-lab.md).
+install gate or containment from a source run still edits your
+real `~/.npmrc`. Do that in the [lab VM](../../docs/vm-lab.md).
 
 ## Command-line modes
 
@@ -67,8 +67,7 @@ BoxCop --status --json     # the same as boxcop.status.v1 JSON
 BoxCop --release-profile   # development, limited-development or distribution
 BoxCop --release-channel   # beta or stable
 BoxCop --check-updater-startup
-BoxCop --host-agent-hook claude|codex|cursor            # called by agent hooks
-BoxCop --host-agent-integrations status|install|remove
+BoxCop --host-agent-integrations remove   # retry cleanup of older BoxCop hooks
 BoxCop --export-journal workflow|network|network-summary SOURCE NEW-OUTPUT-DIRECTORY
 ```
 
@@ -112,7 +111,6 @@ python3.12 desktop/macos/scripts/build_app.py --profile limited-development --ou
 | `build_app.py` | The whole build: freezes the engine, builds and tests the Swift products, assembles, signs, checks, notarizes and packages. |
 | `engine_entry.py` | Entry point of the frozen engine; also runs the engine from source. |
 | `smoke_engine.py` | Runs the built engine's self-test and a short pipe session from an unrelated directory. |
-| `bundle_inference.py` | Builds the pinned llama.cpp runtime for smart triage. |
 | `protected_bundle.py` | Validates provisioning profiles and embeds the network extension. |
 | `refresh_threat_domains.py` | Updates the bundled threat list in `Resources/ThreatDomains`. |
 | `ci_swift_tests.sh`, `ci_launch_smoke.sh` | CI test runner and first-launch smoke test. |
@@ -124,7 +122,6 @@ What the build puts in `BoxCop.app`:
 ```text
 Contents/MacOS/BoxCop
 Contents/Resources/engine/boxcop-engine      the frozen Python engine
-Contents/Resources/inference/llama-server    the local model runtime
 Contents/Frameworks/Sparkle.framework
 Contents/Library/SystemExtensions/local.sentinel.endpoint.network-filter.systemextension   distribution builds only
 ```

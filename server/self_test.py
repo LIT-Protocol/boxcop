@@ -68,13 +68,6 @@ def _inventory():
     return isinstance(report, dict) and isinstance(items(report), list)
 
 
-def _triage():
-    from .workflow_judgment import SCHEMA, validate_result
-    from .local_inference import MODEL_SHA256
-    result = validate_result({'intent': 'Self-test', 'risk': 'no_concern_observed', 'findings': [], 'uncertainties': []}, {})
-    return result['risk'] == 'no_concern_observed' and SCHEMA['type'] == 'object' and len(MODEL_SHA256) == 64
-
-
 def main():
     checks = {}
     with tempfile.TemporaryDirectory(prefix='boxcop-self-test-') as temporary:
@@ -87,7 +80,7 @@ def main():
         for name, check in (('rules', lambda: _rules(directory)), ('package_feed', feed),
                             ('registry_firewall', lambda: _firewall(state['store'])),
                             ('containment', lambda: _containment(directory)),
-                            ('inventory', _inventory), ('triage', _triage)):
+                            ('inventory', _inventory)):
             try:
                 checks[name] = check() is True
             except Exception:

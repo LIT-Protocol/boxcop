@@ -17,7 +17,7 @@ from server.package_routing import enable as enable_registry
 from server.package_scripts import ScriptRuntime
 
 ROOT = Path(__file__).resolve().parents[1]
-CHECKS = {'rules', 'package_feed', 'registry_firewall', 'containment', 'inventory', 'triage'}
+CHECKS = {'rules', 'package_feed', 'registry_firewall', 'containment', 'inventory'}
 
 
 def engine(*arguments, home):
@@ -55,7 +55,7 @@ def test_self_test_failure_is_nonzero_and_names_the_failed_check(monkeypatch, ca
     output = capsys.readouterr().out
     value = json.loads(output)
     assert value['ok'] is False and value['schema'] == 'boxcop.self-test.v1'
-    assert value['checks']['rules'] is False and value['checks']['inventory'] is False and value['checks']['triage'] is True
+    assert value['checks']['rules'] is False and value['checks']['inventory'] is False and value['checks']['package_feed'] is True
     assert 'PRIVATE_FAILURE_DETAIL' not in output
 
 

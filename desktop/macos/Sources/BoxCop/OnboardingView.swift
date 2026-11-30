@@ -9,10 +9,10 @@ struct OnboardingView: View {
 
     init(model: AppModel) {
         self.model = model
-        var recommended: Set<LayerID> = [.installGate, .containment, .agentChecks, .machineHealth]
+        var recommended: Set<LayerID> = [.installGate, .containment, .machineHealth]
         // Outbound control is offered only in a build that includes the network extension.
         if model.capabilities.networkExtension { recommended.insert(.outboundControl) }
-        if !model.capabilities.engine { recommended.subtract([.installGate, .containment, .agentChecks, .machineHealth]) }
+        if !model.capabilities.engine { recommended.subtract([.installGate, .containment, .machineHealth]) }
         _chosen = State(initialValue: recommended)
     }
 
@@ -45,7 +45,7 @@ struct OnboardingView: View {
                 Text("BoxCop checks what agents install, contains what they run and watches what leaves. Choose the layers to turn on. You can change them later.")
                     .font(.system(size: 13)).foregroundStyle(Palette.quiet).fixedSize(horizontal: false, vertical: true)
                 RowGroup {
-                    ForEach(Array(LayerID.allCases.enumerated()), id: \.element) { index, layer in
+                    ForEach(Array(LayerID.shipped.enumerated()), id: \.element) { index, layer in
                         if index > 0 { RowDivider() }
                         row(layer)
                     }

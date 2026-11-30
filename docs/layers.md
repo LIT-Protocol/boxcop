@@ -1,6 +1,7 @@
-# The six layers
+# Protection layers
 
-BoxCop is one app with six layers. Each section says what the layer does, where
+The app ships the install gate, containment, outbound control and machine health.
+Agent action checks and smart triage are retained in source for future work. Each section says what the layer does, where
 it is implemented, what it does not do, and which existing tools we use as a
 reference.
 
@@ -30,8 +31,8 @@ whose notes are in [research/aikido](../research/aikido/README.md).
 ## 1. Install gate
 
 **What it does.** Blocks npm and PyPI releases that are listed as malicious, at the
-moment a package manager asks for them. Denies agent reads and writes of skill and
-instruction files that contain hostile patterns.
+moment a package manager asks for them. A separate command-line scanner checks
+skill and instruction files on demand.
 
 **How.** A read-only registry proxy on `127.0.0.1:8794` sits between the package
 manager and the public registry. The list is a signed snapshot built from Datadog,
@@ -147,7 +148,7 @@ Little Snitch for per-app outbound firewalls: reimplement from documented
 behaviour. The fields we record follow the process and destination metadata LuLu
 documents. Next: per-app rules keyed to signing identity.
 
-## 4. Agent action checks
+## 4. Agent action checks (disabled)
 
 **What it does.** Checks what a coding agent is about to do, before it does it.
 Denies recognizable credential access, exfiltration and dangerous commands.
@@ -211,13 +212,13 @@ NVD. [Gitleaks](https://github.com/gitleaks/gitleaks) (permissive) for finding
 secrets in files. Not built here. Next: a "plaintext secrets on this Mac" check
 whose patterns are shared with outbound secret detection.
 
-## 6. Smart triage
+## 6. Smart triage (disabled)
 
 **What it does.** Uses a local model to review linked activity and explain events
 in plain language, so a person who cannot read a script still gets a useful
 answer.
 
-**How.** The app ships a statically linked llama.cpp server. On first use it
+**Previous implementation.** The app shipped a statically linked llama.cpp server. On first use it
 downloads a pinned, checksum-verified Qwen 4B model (2.7 GB), but only when the
 disk has room for the model plus 4 GB. Exactly one model runtime runs, on loopback
 with an authentication token, and it uses about 3 GB of memory while running. The

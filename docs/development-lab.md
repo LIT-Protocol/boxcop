@@ -7,7 +7,7 @@ How to work on BoxCop from a checkout. For building the app see
 ## Setup
 
 You need a Mac running macOS 14 or later, Xcode Command Line Tools and
-Python 3.12. CMake is needed only to build the app bundle.
+Python 3.12.
 
 ```sh
 python3.12 -m venv .venv

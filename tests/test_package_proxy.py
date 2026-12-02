@@ -23,7 +23,7 @@ class FakeUpstream:
         self.artifacts.append(str(request.url))
         return httpx.Response(200, content=b'inert fixture bytes')
 
-    def metadata(self, url):
+    def metadata(self, url, *, compact=False):
         if 'registry.npmjs.org' in url:
             name = '@scope/fixture' if '%40scope' in url else 'fixture'
             return dict(name=name, **{'dist-tags': {'latest': '2.0.0'}}, versions={v: dict(name=name, version=v,
@@ -150,7 +150,7 @@ class Releases:
         self.name, self.versions, self.tags = name, versions, tags or {'latest': versions[-1]}
         self.client = httpx.Client(transport=httpx.MockTransport(lambda request: httpx.Response(200, content=b'inert')))
 
-    def metadata(self, url):
+    def metadata(self, url, *, compact=False):
         if 'registry.npmjs.org' in url:
             return {'name': self.name, 'dist-tags': dict(self.tags), 'versions': {v: {
                 'name': self.name, 'version': v, 'dist': {'tarball': f'https://registry.npmjs.org/{self.name}/-/{self.name}-{v}.tgz'}}
@@ -311,3 +311,41 @@ def test_exceptions_file_is_private_validated_and_bounded(tmp_path):
     with pytest.raises(OverflowError):
         exceptions.change('allow', 'npm', 'one-too-many', '1.0.0')
     assert len(exceptions.read()) == 200
+
+
+def test_npm_full_metadata_has_room_for_release_history(monkeypatch):
+    from server import package_proxy
+
+    monkeypatch.setattr(package_proxy, 'METADATA_LIMIT', 64)
+    monkeypatch.setattr(package_proxy, 'NPM_FULL_METADATA_LIMIT', 256)
+    document = {'name': 'fixture', 'history': 'x' * 80}
+
+    def registry(request):
+        if request.headers['Accept'] == package_proxy.NPM_INSTALL_MEDIA_TYPE:
+            return httpx.Response(200, json={'name': 'fixture'})
+        return httpx.Response(200, json=document)
+
+    upstream = package_proxy.Upstream()
+    upstream.client.close()
+    with httpx.Client(transport=httpx.MockTransport(registry)) as upstream.client:
+        url = 'https://registry.npmjs.org/fixture'
+        assert upstream.metadata(url) == document
+        assert upstream.metadata(url, compact=True) == {'name': 'fixture'}
+        with pytest.raises(ValueError, match='exceeds limit'):
+            upstream.metadata('https://pypi.org/simple/fixture/')
+
+
+def test_npm_install_accept_header(firewall, monkeypatch):
+    calls = []
+    metadata = firewall.upstream.metadata
+
+    def record(url, *, compact=False):
+        calls.append(compact)
+        return metadata(url, compact=compact)
+
+    monkeypatch.setattr(firewall.upstream, 'metadata', record)
+    with serving(firewall) as base:
+        for accept in ('application/vnd.npm.install-v1+json; q=1.0, application/json; q=0.8, */*',
+                       'application/json'):
+            assert httpx.get(base + '/npm/fixture', headers={'Accept': accept}).status_code == 200
+    assert calls == [True, False]

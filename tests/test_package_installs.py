@@ -69,7 +69,7 @@ class FixtureRegistry:
             self.pypi[name] = dict(name=name, files=wheels)
         self.client = httpx.Client(transport=httpx.MockTransport(self.artifact))
 
-    def metadata(self, url):
+    def metadata(self, url, *, compact=False):
         name = url.rstrip('/').rsplit('/', 1)[-1]
         return self.npm[name] if 'registry.npmjs.org' in url else self.pypi[name]
 

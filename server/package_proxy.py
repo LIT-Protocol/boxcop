@@ -20,6 +20,8 @@ from .loopback_http import LoopbackHTTPServer
 from .package_intelligence import MAX_BYTES, canonical, package_name, version
 
 METADATA_LIMIT = 32 * 1024 * 1024
+NPM_FULL_METADATA_LIMIT = 64 * 1024 * 1024
+NPM_INSTALL_MEDIA_TYPE = 'application/vnd.npm.install-v1+json'
 ARTIFACT_LIMIT = 1024 * 1024 * 1024
 # Always blocked, in both ecosystems and at any version, so a person can check
 # that the firewall is in the install path: `npm install boxcop-test-malware`.
@@ -40,13 +42,21 @@ class Upstream:
     def __init__(self):
         self.client = httpx.Client(timeout=60, follow_redirects=False, trust_env=False)
 
-    def metadata(self, url):
-        with self.client.stream('GET', url, headers={'Accept': 'application/vnd.pypi.simple.v1+json' if 'pypi.org' in url else 'application/json'}) as response:
+    def metadata(self, url, *, compact=False):
+        accept = 'application/json'
+        limit = NPM_FULL_METADATA_LIMIT
+        if urlsplit(url).hostname == 'pypi.org':
+            accept = 'application/vnd.pypi.simple.v1+json'
+            limit = METADATA_LIMIT
+        elif compact:
+            accept = NPM_INSTALL_MEDIA_TYPE
+            limit = METADATA_LIMIT
+        with self.client.stream('GET', url, headers={'Accept': accept}) as response:
             response.raise_for_status()
             data = bytearray()
             for chunk in response.iter_bytes():
                 data.extend(chunk)
-                if len(data) > METADATA_LIMIT:
+                if len(data) > limit:
                     raise ValueError('Registry metadata exceeds limit')
             return json.loads(data)
 
@@ -167,7 +177,7 @@ class Firewall:
             raise ValueError('Artifact filename mismatch')
         return item
 
-    def npm(self, path, base, *, pnpm_client=False):
+    def npm(self, path, base, *, pnpm_client=False, compact=False):
         # Supports packuments and exact/tag endpoints; never forwards arbitrary
         # registry API paths (publishing, login, audit, search, etc.).
         prefix = '/pnpm/' if path.startswith('/pnpm/') else '/npm/'
@@ -187,7 +197,7 @@ class Firewall:
             verdict = self.verdict('npm', name, requested)
             if verdict['refused']:
                 raise Blocked(verdict)
-        metadata = self.upstream.metadata('https://registry.npmjs.org/' + quote(name, safe=''))
+        metadata = self.upstream.metadata('https://registry.npmjs.org/' + quote(name, safe=''), compact=compact)
         if metadata['name'] != name:
             raise ValueError('Package identity mismatch')
         versions, clean, blocked = {}, {}, {}
@@ -245,7 +255,7 @@ class Firewall:
             raise ValueError('Invalid npm artifact filename')
         if self_test('npm', name):
             raise Blocked(self.verdict('npm', name, None))
-        metadata = self.upstream.metadata('https://registry.npmjs.org/' + quote(name, safe=''))
+        metadata = self.upstream.metadata('https://registry.npmjs.org/' + quote(name, safe=''), compact=True)
         if metadata['name'] != name:
             raise ValueError('Package identity mismatch')
         candidates = []
@@ -376,7 +386,13 @@ class Handler(BaseHTTPRequestHandler):
             elif '/-/' in unquote(self.path):
                 self.artifact(firewall.npm_artifact(self.path))
             elif self.path.startswith(('/npm/', '/pnpm/')):
-                self.respond(200, firewall.npm(self.path, base, pnpm_client='pnpm/' in self.headers.get('User-Agent', '')))
+                # npm sends its preferred install format with an explicit q=1.0.
+                preferred = self.headers.get('Accept', '').split(',', 1)[0]
+                media_type, _, parameter = preferred.partition(';')
+                compact = (media_type.strip() == NPM_INSTALL_MEDIA_TYPE
+                           and parameter.strip() in ('', 'q=1', 'q=1.0'))
+                self.respond(200, firewall.npm(self.path, base, compact=compact,
+                    pnpm_client='pnpm/' in self.headers.get('User-Agent', '')))
             elif self.path.startswith('/pypi/simple/'):
                 self.respond(200, firewall.pypi(self.path, base), 'application/vnd.pypi.simple.v1+json')
             elif self.path.startswith('/artifacts/'):

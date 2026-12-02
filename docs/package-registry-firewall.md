@@ -253,6 +253,12 @@ registry behavior. pnpm receives standard registry artifact paths and omits thos
 paths from its lockfile. The helper binds each requested tarball to live registry
 metadata before applying version policy; filenames alone are not trusted.
 
+BoxCop requests npm’s compact install metadata when the client prefers that
+format and when BoxCop looks up a tarball. Clients requesting full npm metadata
+also receive fields such as per-version publication times. BoxCop limits decoded
+registry responses to 64 MiB for full npm metadata and 32 MiB for compact npm
+and PyPI metadata.
+
 **Python artifact URLs still depend on the local proxy.** Do not use this route to
 generate shared `uv.lock` or other artifact-URL lockfiles yet. Plain pip/uv pip
 installs are tested, but Python lock-writing workflows remain evaluation-only.

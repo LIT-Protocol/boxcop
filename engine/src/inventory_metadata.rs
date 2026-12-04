@@ -130,7 +130,7 @@ fn inspect_jar(scan: &mut Scan, fd: RawFd, path: &Path, name: &str) -> Result<()
     let mut seen_names = HashSet::new();
     for i in 0..archive.len() {
         let entry = archive.by_index_raw(i).map_err(|e| e.to_string())?;
-        let fname = entry.name().to_string();
+        let fname = entry.name().map_err(|e| e.to_string())?.into_owned();
         if maven_target(&fname).is_some() {
             if !seen_names.insert(fname.clone()) {
                 return Err("duplicate JAR metadata".into());

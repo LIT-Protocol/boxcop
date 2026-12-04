@@ -1,6 +1,6 @@
 //! Storage shared by legacy model cleanup and the local inference runtime.
 
-use crate::fs_util::{flock_exclusive, home_dir, is_dir, is_symlink, lstat_path};
+use crate::fs_util::{flock_exclusive, flock_unlock, home_dir, is_dir, is_symlink, lstat_path};
 use std::ffi::CString;
 use std::fs;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -41,7 +41,20 @@ pub fn try_lock(path: &Path) -> Result<Option<OwnedFd>, std::io::Error> {
         {
             Ok(None)
         }
-        Err(_) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Explicitly release `flock` locks before closing descriptors so concurrent
+/// child spawns (`fork`/`posix_spawn`) in sibling threads cannot transiently keep
+/// an open file description's lock alive after `remove_model` returns.
+struct HeldLocks(Vec<OwnedFd>);
+
+impl Drop for HeldLocks {
+    fn drop(&mut self) {
+        for fd in &self.0 {
+            flock_unlock(fd.as_raw_fd());
+        }
     }
 }
 
@@ -60,14 +73,14 @@ pub fn remove_model(directory: Option<&Path>, patience_secs: f64) -> Result<Opti
         return Ok(Some(0));
     }
 
-    let mut held: Vec<OwnedFd> = Vec::new();
+    let mut held = HeldLocks(Vec::new());
     let deadline = Instant::now() + Duration::from_secs_f64(patience_secs.max(0.0));
     for name in [RUNTIME_LOCK, SERVER_LOCK, INSTALL_LOCK] {
         let lock_path = dir.join(name);
         loop {
             match try_lock(&lock_path)? {
                 Some(fd) => {
-                    held.push(fd);
+                    held.0.push(fd);
                     break;
                 }
                 None => {

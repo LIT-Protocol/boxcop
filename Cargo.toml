@@ -36,7 +36,7 @@ thiserror = "2"
 ureq = { version = "2.12", default-features = false, features = ["tls", "gzip"] }
 url = "2"
 uuid = { version = "1", features = ["v4"] }
-zip = { version = "2", default-features = false, features = ["deflate"] }
+zip = { version = "9.9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [profile.dev.package."*"]
 opt-level = 2

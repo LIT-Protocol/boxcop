@@ -375,7 +375,7 @@ pub fn is_global_ip(ip: IpAddr) -> bool {
 
 fn is_global_v4(ip: Ipv4Addr) -> bool {
     let o = ip.octets();
-    if o[0] == 0
+    !(o[0] == 0
         || o[0] == 10
         || (o[0] == 100 && (o[1] & 0xc0) == 64)
         || o[0] == 127
@@ -387,11 +387,7 @@ fn is_global_v4(ip: Ipv4Addr) -> bool {
         || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
         || (o[0] == 198 && o[1] == 51 && o[2] == 100)
         || (o[0] == 203 && o[1] == 0 && o[2] == 113)
-        || o[0] >= 224
-    {
-        return false;
-    }
-    true
+        || o[0] >= 224)
 }
 
 fn is_global_v6(ip: Ipv6Addr) -> bool {

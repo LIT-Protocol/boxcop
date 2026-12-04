@@ -307,7 +307,7 @@ pub fn openssf_export(ecosystem: &str, fetcher: &dyn FeedFetcher) -> Result<Vec<
     let mut docs = Vec::new();
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
-        let fname = entry.name().to_string();
+        let fname = entry.name().map_err(|e| e.to_string())?.into_owned();
         if !fname.starts_with("MAL-") || !fname.ends_with(".json") {
             continue;
         }

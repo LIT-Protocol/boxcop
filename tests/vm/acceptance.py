@@ -74,7 +74,12 @@ spctl -a -t exec -vv /Applications/BoxCop.app 2>&1
 /Applications/BoxCop.app/Contents/MacOS/BoxCop --release-profile
 /Applications/BoxCop.app/Contents/Resources/engine/boxcop-engine --self-test''', check=False)
     print(checks.stdout.strip())
-    if 'SIGNATURE_OK' not in checks.stdout or 'accepted' not in checks.stdout or '"ok": true' not in checks.stdout:
+    lines = [line for line in checks.stdout.splitlines() if line.strip()]
+    try:
+        self_test = json.loads(lines[-1]) if lines else {}
+    except ValueError:
+        self_test = {}
+    if 'SIGNATURE_OK' not in checks.stdout or 'accepted' not in checks.stdout or self_test.get('ok') is not True:
         sys.exit('the installed bundle failed its signature, Gatekeeper or engine self-test check')
     arch = f'node-{NODE}-darwin-arm64'
     ssh(args, f'''set -e; cd ~/{GUEST_WORK}

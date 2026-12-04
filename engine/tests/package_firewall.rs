@@ -147,6 +147,30 @@ fn package_intelligence_matching_versions_signing_and_rollback() {
     let withdrawn_pol = Policy::from_payload(payload(reviewed_github_records(&rev_doc, &approval), 1)).unwrap();
     assert_eq!(withdrawn_pol.assess("npm", "fixture", "1.0.0")["decision"], "unknown");
 
+    // Dependency-confusion malware with huge SemVer integers (> u32::MAX / JS MAX_SAFE_INTEGER)
+    let big_rows = datadog_records(
+        &json!({
+            "huge-ver-pkg": ["999999999999999.0.0", "8999999999999999.99999999.99999999999"]
+        }),
+        "npm",
+    )
+    .unwrap();
+    let big_pol = Policy::from_payload(payload(big_rows, 1)).unwrap();
+    assert_eq!(big_pol.assess("npm", "huge-ver-pkg", "999999999999999.0.0")["decision"], "block");
+    assert_eq!(
+        big_pol.assess("npm", "huge-ver-pkg", "8999999999999999.99999999.99999999999")["decision"],
+        "block"
+    );
+    assert_eq!(big_pol.assess("npm", "huge-ver-pkg", "1.0.0")["decision"], "unknown");
+    let big_range_pol = Policy::from_payload(payload(
+        github_records(&gh_doc("GHSA-BIG", ">= 999999999999999.0.0")),
+        1,
+    ))
+    .unwrap();
+    assert_eq!(big_range_pol.assess("npm", "fixture", "999999999999999.0.0")["decision"], "block");
+    assert_eq!(big_range_pol.assess("npm", "fixture", "999999999999999.0.1")["decision"], "block");
+    assert_eq!(big_range_pol.assess("npm", "fixture", "999999999999998.9.9")["decision"], "unknown");
+
     // Signing, tamper detection, wrong key, persistent rollback & sequence reuse
     let dir = TempDir::new().unwrap();
     let key = SigningKey::generate(&mut OsRng);

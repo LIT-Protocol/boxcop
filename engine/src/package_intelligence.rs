@@ -99,10 +99,161 @@ pub fn package_name(ecosystem: &str, name: &str) -> Result<String, String> {
     }
 }
 
+fn cmp_decimal(a: &str, b: &str) -> std::cmp::Ordering {
+    let a = a.trim_start_matches('0');
+    let b = b.trim_start_matches('0');
+    a.len().cmp(&b.len()).then_with(|| a.cmp(b))
+}
+
+fn valid_semver_num(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes().all(|b| b.is_ascii_digit())
+        && (s.len() == 1 || !s.starts_with('0'))
+}
+
+fn valid_semver_ident(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+#[derive(Debug, Clone)]
+pub enum PreId {
+    Numeric(String),
+    Alpha(String),
+}
+
+impl PartialEq for PreId {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == std::cmp::Ordering::Equal
+    }
+}
+
+impl Eq for PreId {}
+
+impl PartialOrd for PreId {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for PreId {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        match (self, other) {
+            (PreId::Numeric(a), PreId::Numeric(b)) => cmp_decimal(a, b),
+            (PreId::Numeric(_), PreId::Alpha(_)) => std::cmp::Ordering::Less,
+            (PreId::Alpha(_), PreId::Numeric(_)) => std::cmp::Ordering::Greater,
+            (PreId::Alpha(a), PreId::Alpha(b)) => a.cmp(b),
+        }
+    }
+}
+
+/// Arbitrary-precision SemVer 2.0 version matching Python's `semantic_version.Version`.
+/// Required because real-world dependency-confusion malware publishes versions such as
+/// `999999999999999.0.0` or `8999999999999999.99999999.99999999999`, which exceed
+/// `node-semver`'s fixed integer limits.
+#[derive(Debug, Clone)]
+pub struct NpmSemVer {
+    pub raw: String,
+    pub major: String,
+    pub minor: String,
+    pub patch: String,
+    pub prerelease: Vec<PreId>,
+}
+
+impl NpmSemVer {
+    pub fn parse(value: &str) -> Result<Self, String> {
+        if value.is_empty() || value.len() > 128 {
+            return Err("Invalid version".into());
+        }
+        if value.starts_with('v') || value.starts_with('V') || value.starts_with('=') {
+            return Err("Invalid version".into());
+        }
+        let (before_build, build) = match value.split_once('+') {
+            Some((left, right)) => (left, Some(right)),
+            None => (value, None),
+        };
+        if let Some(b) = build {
+            if b.is_empty() || !b.split('.').all(valid_semver_ident) {
+                return Err("Invalid version".into());
+            }
+        }
+        let (core, pre_str) = match before_build.split_once('-') {
+            Some((left, right)) => (left, Some(right)),
+            None => (before_build, None),
+        };
+        let mut parts = core.split('.');
+        let major = parts.next().ok_or_else(|| "Invalid version".to_string())?;
+        let minor = parts.next().ok_or_else(|| "Invalid version".to_string())?;
+        let patch = parts.next().ok_or_else(|| "Invalid version".to_string())?;
+        if parts.next().is_some()
+            || !valid_semver_num(major)
+            || !valid_semver_num(minor)
+            || !valid_semver_num(patch)
+        {
+            return Err("Invalid version".into());
+        }
+        let mut prerelease = Vec::new();
+        if let Some(pre) = pre_str {
+            if pre.is_empty() {
+                return Err("Invalid version".into());
+            }
+            for seg in pre.split('.') {
+                if !valid_semver_ident(seg) {
+                    return Err("Invalid version".into());
+                }
+                if seg.bytes().all(|b| b.is_ascii_digit()) {
+                    if seg.len() > 1 && seg.starts_with('0') {
+                        return Err("Invalid version".into());
+                    }
+                    prerelease.push(PreId::Numeric(seg.to_string()));
+                } else {
+                    prerelease.push(PreId::Alpha(seg.to_string()));
+                }
+            }
+        }
+        Ok(Self {
+            raw: value.to_string(),
+            major: major.to_string(),
+            minor: minor.to_string(),
+            patch: patch.to_string(),
+            prerelease,
+        })
+    }
+}
+
+impl PartialEq for NpmSemVer {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == std::cmp::Ordering::Equal
+    }
+}
+
+impl Eq for NpmSemVer {}
+
+impl PartialOrd for NpmSemVer {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for NpmSemVer {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        cmp_decimal(&self.major, &other.major)
+            .then_with(|| cmp_decimal(&self.minor, &other.minor))
+            .then_with(|| cmp_decimal(&self.patch, &other.patch))
+            .then_with(|| match (self.prerelease.is_empty(), other.prerelease.is_empty()) {
+                (true, true) => std::cmp::Ordering::Equal,
+                (true, false) => std::cmp::Ordering::Greater,
+                (false, true) => std::cmp::Ordering::Less,
+                (false, false) => self.prerelease.cmp(&other.prerelease),
+            })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ParsedVersion {
     PyPI(PyVersion),
-    Npm(NpmVersion),
+    Npm(NpmSemVer),
 }
 
 pub fn parse_version(ecosystem: &str, value: &str) -> Result<ParsedVersion, String> {
@@ -113,23 +264,68 @@ pub fn parse_version(ecosystem: &str, value: &str) -> Result<ParsedVersion, Stri
         "PyPI" => PyVersion::from_str(value)
             .map(ParsedVersion::PyPI)
             .map_err(|_| "Invalid version".to_string()),
-        "npm" => {
-            // Match python-semanticversion strictness: must have major.minor.patch,
-            // no leading 'v' or '=' prefix.
-            if value.starts_with('v') || value.starts_with('V') || value.starts_with('=') {
-                return Err("Invalid version".into());
-            }
-            NpmVersion::parse(value)
-                .map(ParsedVersion::Npm)
-                .map_err(|_| "Invalid version".to_string())
-        }
+        "npm" => NpmSemVer::parse(value).map(ParsedVersion::Npm),
         _ => Err("Unsupported ecosystem".into()),
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+enum CmpOp {
+    Eq,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+fn parse_big_npm_clauses(normalized: &str) -> Result<Vec<Vec<(CmpOp, NpmSemVer)>>, String> {
+    let mut clauses = Vec::new();
+    for raw_clause in normalized.split("||") {
+        let clause_str = raw_clause.trim();
+        if clause_str.is_empty() {
+            return Err("Invalid version range".into());
+        }
+        let mut comparators = Vec::new();
+        for tok in clause_str.split_whitespace() {
+            let (op, rest) = if let Some(r) = tok.strip_prefix(">=") {
+                (CmpOp::Ge, r)
+            } else if let Some(r) = tok.strip_prefix("<=") {
+                (CmpOp::Le, r)
+            } else if let Some(r) = tok.strip_prefix('>') {
+                (CmpOp::Gt, r)
+            } else if let Some(r) = tok.strip_prefix('<') {
+                (CmpOp::Lt, r)
+            } else if let Some(r) = tok.strip_prefix('=') {
+                (CmpOp::Eq, r)
+            } else {
+                (CmpOp::Eq, tok)
+            };
+            let ver = NpmSemVer::parse(rest).map_err(|_| "Invalid version range".to_string())?;
+            comparators.push((op, ver));
+        }
+        clauses.push(comparators);
+    }
+    Ok(clauses)
+}
+
+fn matches_big_npm_clauses(clauses: &[Vec<(CmpOp, NpmSemVer)>], candidate: &NpmSemVer) -> bool {
+    clauses.iter().any(|clause| {
+        clause.iter().all(|(op, target)| match op {
+            CmpOp::Eq => candidate == target,
+            CmpOp::Lt => candidate < target,
+            CmpOp::Le => candidate <= target,
+            CmpOp::Gt => candidate > target,
+            CmpOp::Ge => candidate >= target,
+        })
+    })
+}
+
+pub struct BigNpmSpec(Vec<Vec<(CmpOp, NpmSemVer)>>);
+
 pub enum ParsedSpecifier {
     PyPI(PySpecifiers),
-    Npm(NpmRange),
+    Npm(NpmRange, String),
+    NpmBig(BigNpmSpec),
 }
 
 pub fn parse_specifier(ecosystem: &str, value: &str) -> Result<ParsedSpecifier, String> {
@@ -147,9 +343,11 @@ pub fn parse_specifier(ecosystem: &str, value: &str) -> Result<ParsedSpecifier, 
             if normalized.is_empty() {
                 return Err("Invalid version range".into());
             }
-            NpmRange::parse(&normalized)
-                .map(ParsedSpecifier::Npm)
-                .map_err(|_| "Invalid version range".to_string())
+            if let Ok(r) = NpmRange::parse(&normalized) {
+                Ok(ParsedSpecifier::Npm(r, normalized))
+            } else {
+                parse_big_npm_clauses(&normalized).map(|c| ParsedSpecifier::NpmBig(BigNpmSpec(c)))
+            }
         }
         _ => Err("Unsupported ecosystem".into()),
     }
@@ -250,7 +448,18 @@ pub fn matches_selector(ecosystem: &str, selector: &Value, candidate: &str) -> R
                     // Match Python packaging SpecifierSet.contains(parsed, prereleases=True).
                     Ok(s.iter().all(|item| item.contains(&v)))
                 }
-                (ParsedSpecifier::Npm(r), ParsedVersion::Npm(v)) => Ok(r.satisfies(&v)),
+                (ParsedSpecifier::Npm(r, normalized), ParsedVersion::Npm(v)) => {
+                    if let Ok(nv) = NpmVersion::parse(&v.raw) {
+                        Ok(r.satisfies(&nv))
+                    } else if let Ok(clauses) = parse_big_npm_clauses(&normalized) {
+                        Ok(matches_big_npm_clauses(&clauses, &v))
+                    } else {
+                        Ok(false)
+                    }
+                }
+                (ParsedSpecifier::NpmBig(BigNpmSpec(clauses)), ParsedVersion::Npm(v)) => {
+                    Ok(matches_big_npm_clauses(&clauses, &v))
+                }
                 _ => Ok(false),
             }
         }

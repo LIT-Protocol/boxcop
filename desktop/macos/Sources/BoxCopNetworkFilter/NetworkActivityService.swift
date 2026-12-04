@@ -129,7 +129,7 @@ final class NetworkActivityService: @unchecked Sendable {
         }
         guard bytes.last == 10 else { return }
         let command = String(decoding: bytes.dropLast(), as: UTF8.self)
-        if command == "credential-protection-on" || command == "credential-protection-off" || command.hasPrefix("credential-allow ") {
+        if NetworkControlCommand.requiresSignedController(command) {
             guard CredentialProtection.authorizedController(fd) else { return }
         }
         let reply = handle(command)

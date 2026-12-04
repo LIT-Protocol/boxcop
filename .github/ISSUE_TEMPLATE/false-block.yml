@@ -1,0 +1,29 @@
+name: Wrong block or missed threat
+description: BoxCop refused something legitimate, or allowed something it should have stopped.
+labels: [detection]
+body:
+  - type: dropdown
+    id: kind
+    attributes:
+      label: What went wrong?
+      options:
+        - A legitimate package release was refused
+        - A legitimate connection or host was blocked
+        - A malicious package or host was allowed
+        - A legitimate install script was denied a download
+    validations:
+      required: true
+  - type: input
+    id: subject
+    attributes:
+      label: Package and version, or hostname
+      placeholder: npm some-package@1.2.3
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Evidence
+      description: The BoxCop event text, the feed record ID if shown, and links that show the package or host is safe or malicious.
+    validations:
+      required: true

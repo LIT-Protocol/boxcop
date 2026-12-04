@@ -506,3 +506,35 @@ fn scoped_effect_verification_binding_expiry_and_invalidation() {
     );
     let _ = Path::new("");
 }
+
+#[test]
+fn removal_never_rewrites_a_config_it_could_not_back_up() {
+    use sha2::{Digest, Sha256};
+    let (_dir, home, data, app) = setup_layout();
+    let path = home.join(".claude/settings.json");
+    fs::write(&path, r#"{"env":{"KEEP":"1"}}"#).unwrap();
+    integrations("install", &home, &data, &app).unwrap();
+    let installed = fs::read(&path).unwrap();
+
+    // Occupy the backup name with a dangling link so the private copy cannot be created.
+    let digest = hex::encode(Sha256::digest(&installed));
+    let backup = data.join(format!("claude-{}.config-backup.json", &digest[..16]));
+    symlink(data.join("missing"), &backup).unwrap();
+
+    let blocked = integrations("remove", &home, &data, &app).unwrap();
+    assert_eq!(
+        blocked["harnesses"]["claude"]["state"],
+        "configuration_conflict"
+    );
+    assert_eq!(fs::read(&path).unwrap(), installed);
+
+    fs::remove_file(&backup).unwrap();
+    let removed = integrations("remove", &home, &data, &app).unwrap();
+    assert_eq!(removed["harnesses"]["claude"]["state"], "not_configured");
+    assert_eq!(fs::read(&backup).unwrap(), installed);
+    let after: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(after["env"], json!({"KEEP": "1"}));
+    assert!(!String::from_utf8(fs::read(&path).unwrap())
+        .unwrap()
+        .contains("--host-agent-hook"));
+}

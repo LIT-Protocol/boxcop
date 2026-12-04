@@ -4,7 +4,8 @@ use crate::event_log::EventLog;
 use crate::fs_util::{home_dir, private_directory, random_hex};
 use crate::package_scripts::{
     initiator, is_valid_host, realpath_best_effort, resolve_address, sandbox_available, sb_quote,
-    state_directory, ProxyGuard, ProxyServer, CONTAINMENT_LOG, SANDBOX,
+    state_directory, with_resolved, ProxyGuard, ProxyServer, CONTAINMENT_LOG, ESCAPE_DENIALS,
+    SANDBOX,
 };
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
@@ -81,35 +82,32 @@ pub fn run_profile(home: &Path, state: &Path, port: u16) -> String {
         "(allow default)".to_string(),
         "(deny network*)".to_string(),
         format!("(allow network-outbound (remote ip \"localhost:{port}\"))"),
+        ESCAPE_DENIALS.to_string(),
         "(deny file-write*".to_string(),
     ];
     for name in WRITE_DENIED_FILES {
-        lines.push(format!(
-            "  (literal {})",
-            sb_quote(&format!("{home_real}/{name}"))
-        ));
+        for path in with_resolved(format!("{home_real}/{name}")) {
+            lines.push(format!("  (literal {})", sb_quote(&path)));
+        }
     }
     for name in WRITE_DENIED_FOLDERS {
-        lines.push(format!(
-            "  (subpath {})",
-            sb_quote(&format!("{home_real}/{name}"))
-        ));
+        for path in with_resolved(format!("{home_real}/{name}")) {
+            lines.push(format!("  (subpath {})", sb_quote(&path)));
+        }
     }
     lines.push(format!("  (subpath {})", sb_quote(&state_real)));
     lines.push(format!("  (subpath {})", sb_quote(&pkg_dir)));
     lines.push(")".to_string());
     lines.push("(deny file-read*".to_string());
     for name in READ_DENIED_FILES {
-        lines.push(format!(
-            "  (literal {})",
-            sb_quote(&format!("{home_real}/{name}"))
-        ));
+        for path in with_resolved(format!("{home_real}/{name}")) {
+            lines.push(format!("  (literal {})", sb_quote(&path)));
+        }
     }
     for name in READ_DENIED_FOLDERS {
-        lines.push(format!(
-            "  (subpath {})",
-            sb_quote(&format!("{home_real}/{name}"))
-        ));
+        for path in with_resolved(format!("{home_real}/{name}")) {
+            lines.push(format!("  (subpath {})", sb_quote(&path)));
+        }
     }
     lines.push(")".to_string());
     lines.push(String::new());

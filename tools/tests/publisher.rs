@@ -7,7 +7,8 @@ use boxcop_engine::package_intelligence::{datadog_records, osv_records, verify};
 use boxcop_engine::package_transport::DownloadResponse;
 use boxcop_tools::github_package_feed::update as github_feed_update;
 use boxcop_tools::package_feed::{
-    github_sync, modification_key, openssf_export, openssf_sync, FeedFetcher,
+    github_sync, modification_key, openssf_export, openssf_export_bounded, openssf_sync,
+    FeedFetcher,
 };
 use boxcop_tools::package_publisher::{CollectorFn, Publisher, PublisherServer, REQUIRED_SOURCES};
 use ed25519_dalek::SigningKey;
@@ -312,7 +313,11 @@ fn github_sync_pagination_withdrawals_checkpoints_and_osv_deltas() {
 #[test]
 fn publisher_staging_review_promotion_serving_concurrency_and_github_feed() {
     let dir = TempDir::new().unwrap();
-    let key = SigningKey::generate(&mut OsRng);
+    let key = {
+        let mut seed = [0u8; 32];
+        rand::RngCore::fill_bytes(&mut OsRng, &mut seed);
+        SigningKey::from_bytes(&seed)
+    };
     let pub_key = key.verifying_key().to_bytes();
     let publisher = Arc::new(Publisher::open(dir.path(), key.clone()).unwrap());
     let base_col = make_collector(json!({"fixture": ["1.0.0"]}));
@@ -518,4 +523,200 @@ fn publisher_staging_review_promotion_serving_concurrency_and_github_feed() {
     assert!(cursors[0].is_none());
     assert!(cursors[1].as_ref().unwrap()["cursor"].is_string());
     assert!(!gh_dir.path().join("publisher.lock").exists());
+}
+
+#[test]
+fn osv_export_bounds_decompressed_bytes_not_declared_sizes() {
+    struct ZipFetcher(Vec<u8>);
+    impl FeedFetcher for ZipFetcher {
+        fn fetch(
+            &self,
+            _u: &str,
+            _t: Option<&str>,
+            _l: usize,
+            _p: &[(&str, &str)],
+        ) -> Result<DownloadResponse, String> {
+            Ok(DownloadResponse {
+                body: self.0.clone(),
+                headers: HashMap::new(),
+            })
+        }
+    }
+
+    let mut doc = osv_doc("2026-01-01T00:00:00Z", None);
+    doc["details"] = json!("x".repeat(6000));
+    let content = canonical(&doc).unwrap();
+    let mut zip_bytes = Cursor::new(Vec::new());
+    {
+        let mut zw = ZipWriter::new(&mut zip_bytes);
+        let opts = SimpleFileOptions::default();
+        for name in ["MAL-2026-1.json", "MAL-2026-2.json"] {
+            zw.start_file(name, opts).unwrap();
+            zw.write_all(&content).unwrap();
+        }
+        zw.finish().unwrap();
+    }
+    let honest = zip_bytes.into_inner();
+
+    // Per-entry and cumulative limits count the bytes that were actually read.
+    let fetcher = ZipFetcher(honest.clone());
+    assert_eq!(
+        openssf_export_bounded("npm", &fetcher, 1 << 20, 1 << 20)
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        openssf_export_bounded("npm", &fetcher, 1 << 20, 8000).unwrap_err(),
+        "OSV expansion limit reached"
+    );
+    assert_eq!(
+        openssf_export_bounded("npm", &fetcher, 4000, 1 << 20).unwrap_err(),
+        "OSV expansion limit reached"
+    );
+
+    // Headers that each claim 1 byte for a ~6 KiB document cannot slip past the limits.
+    let mut lying = honest;
+    let real = (content.len() as u32).to_le_bytes();
+    let mut patched = 0;
+    for (signature, offset) in [(&b"PK\x01\x02"[..], 24usize), (&b"PK\x03\x04"[..], 22usize)] {
+        let mut at = 0;
+        while let Some(found) = lying[at..].windows(4).position(|w| w == signature) {
+            let field = at + found + offset;
+            assert_eq!(&lying[field..field + 4], &real);
+            lying[field..field + 4].copy_from_slice(&1u32.to_le_bytes());
+            patched += 1;
+            at = field + 4;
+        }
+    }
+    assert_eq!(patched, 4);
+    assert!(openssf_export_bounded("npm", &ZipFetcher(lying), 1 << 20, 8000).is_err());
+}
+
+#[test]
+fn reported_tier_spikes_and_collapses_are_held_for_review() {
+    let dir = TempDir::new().unwrap();
+    let publisher = Publisher::open(dir.path(), {
+        let mut seed = [0u8; 32];
+        rand::RngCore::fill_bytes(&mut OsRng, &mut seed);
+        SigningKey::from_bytes(&seed)
+    })
+    .unwrap();
+    // An unparseable version list yields a reported-tier (`review`) record with no selectors.
+    let reported = |count: usize| {
+        let mut map = serde_json::Map::new();
+        map.insert("fixture".into(), json!(["1.0.0"]));
+        for i in 0..count {
+            map.insert(format!("reported-{i}"), json!(["not a version"]));
+        }
+        make_collector(Value::Object(map))
+    };
+
+    let base = publisher.stage(reported(0).as_ref(), None, false).unwrap();
+    publisher
+        .promote(base["sha256"].as_str().unwrap(), true)
+        .unwrap();
+
+    let small = publisher
+        .stage(reported(100).as_ref(), None, false)
+        .unwrap();
+    assert_eq!(small["reported_added"], 100);
+    assert_eq!(small["added"], 0);
+    assert_eq!(small["requires_review"], false);
+
+    let spike = publisher
+        .stage(reported(101).as_ref(), None, false)
+        .unwrap();
+    assert_eq!(spike["reported_added"], 101);
+    assert_eq!(spike["added"], 0);
+    assert_eq!(spike["requires_review"], true);
+    assert_eq!(
+        spike["reasons"],
+        json!(["Large increase or change in reported records"])
+    );
+    let spike_sha = spike["sha256"].as_str().unwrap();
+    assert!(publisher
+        .promote(spike_sha, false)
+        .unwrap_err()
+        .contains("approval"));
+    publisher.promote(spike_sha, true).unwrap();
+
+    // Growth below the threshold still promotes without approval.
+    let growth = publisher
+        .stage(reported(200).as_ref(), None, false)
+        .unwrap();
+    assert_eq!(growth["requires_review"], false);
+    publisher
+        .promote(growth["sha256"].as_str().unwrap(), false)
+        .unwrap();
+
+    let collapse = publisher
+        .stage(reported(174).as_ref(), None, false)
+        .unwrap();
+    assert_eq!(collapse["reported_removed"], 26);
+    assert_eq!(collapse["requires_review"], true);
+    assert_eq!(
+        collapse["reasons"],
+        json!(["Large removal of reported records"])
+    );
+    assert!(publisher
+        .promote(collapse["sha256"].as_str().unwrap(), false)
+        .is_err());
+}
+
+#[test]
+fn github_feed_rejects_unsafe_pending_digest_and_oversized_cursor_parts() {
+    use boxcop_tools::github_package_feed::CURSOR_PART_BYTES;
+    use flate2::{write::GzEncoder, Compression};
+
+    let key = {
+        let mut seed = [0u8; 32];
+        rand::RngCore::fill_bytes(&mut OsRng, &mut seed);
+        SigningKey::from_bytes(&seed)
+    };
+    let dir = TempDir::new().unwrap();
+    let col = make_collector(json!({"fixture": ["1.0.0"]}));
+    github_feed_update(dir.path(), key.clone(), None, col.as_ref()).unwrap();
+    let pending_path = dir.path().join("pending.json");
+    let pending: Value = serde_json::from_slice(&fs::read(&pending_path).unwrap()).unwrap();
+    let digest = pending["sha256"].as_str().unwrap().to_string();
+
+    // A pending digest is a path component: anything but a SHA-256 is refused.
+    let outside = dir.path().join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("review.json"), b"secret").unwrap();
+    fs::write(&pending_path, br#"{"sha256":"../outside"}"#).unwrap();
+    assert!(github_feed_update(dir.path(), key.clone(), None, col.as_ref()).is_err());
+    assert!(github_feed_update(dir.path(), key.clone(), Some("../outside"), col.as_ref()).is_err());
+    assert!(outside.join("review.json").exists());
+    fs::write(
+        &pending_path,
+        canonical(&json!({"sha256": digest})).unwrap(),
+    )
+    .unwrap();
+    github_feed_update(dir.path(), key.clone(), Some(&digest), col.as_ref()).unwrap();
+
+    // A planted cursor part that expands past one chunk stops the run instead of filling the disk.
+    let part = dir
+        .path()
+        .join("candidates")
+        .join(&digest)
+        .join("cursor-99999.gz");
+    let mut enc = GzEncoder::new(fs::File::create(&part).unwrap(), Compression::fast());
+    let zeros = vec![0u8; 1 << 20];
+    for _ in 0..(CURSOR_PART_BYTES >> 20) + 1 {
+        enc.write_all(&zeros).unwrap();
+    }
+    enc.finish().unwrap();
+    let err = github_feed_update(dir.path(), key.clone(), None, col.as_ref()).unwrap_err();
+    assert!(err.contains("limit"), "{err}");
+    let restored = fs::metadata(
+        dir.path()
+            .join("candidates")
+            .join(&digest)
+            .join("github.json"),
+    )
+    .unwrap()
+    .len();
+    assert!(restored <= (2 * CURSOR_PART_BYTES) as u64);
 }

@@ -57,6 +57,15 @@ public struct NetworkActivityEvent: Codable, Identifiable, Sendable {
         return (nil, "unavailable")
     }
 }
+/// Commands on the extension's control socket.
+public enum NetworkControlCommand {
+    /// Commands that change a protection. The peer's user id is not enough for these: the
+    /// software BoxCop restrains runs as that same user. Only the signed app may send them.
+    public static func requiresSignedController(_ command: String) -> Bool {
+        ["credential-protection-on", "credential-protection-off", "network-threat-blocking-on", "network-threat-blocking-off"].contains(command)
+            || command.hasPrefix("credential-allow ")
+    }
+}
 public struct NetworkActivitySnapshot: Codable, Sendable {
     public var summary: NetworkActivitySummary?
     public var summaryError: String?

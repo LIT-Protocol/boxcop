@@ -100,6 +100,9 @@ fn download_once(
             return Err((true, format!("Transport error: {t}")));
         }
     };
+    if response.status() != 200 {
+        return Err((false, format!("HTTP status {}", response.status())));
+    }
     let mut headers = HashMap::new();
     for name in response.headers_names() {
         if let Some(val) = response.header(&name) {

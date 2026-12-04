@@ -33,7 +33,9 @@ interception, so it also works in a limited-development build.
    only if it is on the built-in list for all packages (`registry.npmjs.org`,
    `nodejs.org`), on the built-in list for that package, or approved by the user
    for that package. Otherwise it refuses and records the attempt. It never
-   connects to loopback, private or link-local addresses.
+   connects to loopback, private or link-local addresses. For HTTPS it reads the
+   unencrypted TLS server name and closes the tunnel unless it equals the
+   approved host; plain HTTP requests are sent with the approved host as `Host`.
 5. **Verified context.** Before sandboxing, the wrapper registers the run with
    the engine over a Unix socket that the sandbox cannot reach, and receives a
    random token that it places in the proxy URL. The package name, version and
@@ -92,12 +94,19 @@ folder; remove the marked block from `~/.npmrc` to stop using it.
   variable or `--script-shell` replaces the user setting. A dependency cannot do
   this; a repository or the person running npm can. An existing user
   `script-shell` setting is preserved and prevents enabling.
-- **Other escapes.** A contained script may be able to ask a process outside the
-  sandbox to act for it (for example through Apple Events or a writable file
-  that something else later executes). Only the paths listed above are denied.
+- **Shared hosting.** BoxCop does not decrypt TLS. A script that sends the
+  approved server name but asks for a different site inside the encrypted
+  connection (domain fronting) is stopped only if the hosting provider refuses
+  the mismatch. Connections that use Encrypted Client Hello are refused, and so
+  are tunnels to port 80.
+- **Other escapes.** The sandbox allows by default and denies specific things.
+  Launching apps through LaunchServices and sending Apple Events are denied, and
+  the protected paths stay protected when they are symlinks. A contained script
+  can still write other files that something later executes uncontained, such
+  as `.git/hooks`, other packages in `node_modules` or `~/.gitconfig`.
 - **Coverage.** Tested with npm 11. pnpm documents the same setting but is not
   yet tested. Yarn, Bun and Python installers are not covered.
-- **Built-in package list.** `PACKAGE_HOSTS` in `engine/src/package_scripts.rs` is a
+- **Built-in package list.** `package_default_hosts` in `engine/src/package_scripts.rs` is a
   short starting list. Packages that download binaries and are not on it will be
   blocked until approved.
 - `sandbox-exec` is marked deprecated by Apple. It is present and working on

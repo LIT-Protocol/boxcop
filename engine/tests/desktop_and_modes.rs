@@ -506,7 +506,11 @@ fn retired_hook_cli_self_test_and_protection_status_modes() {
             Err(UpstreamError::Status(404))
         }
     }
-    let key = SigningKey::generate(&mut OsRng);
+    let key = {
+        let mut seed = [0u8; 32];
+        rand::RngCore::fill_bytes(&mut OsRng, &mut seed);
+        SigningKey::from_bytes(&seed)
+    };
     let store = Arc::new(RwLock::new(
         PolicyStore::open(
             data.join("package-protection/policy.json"),
@@ -762,7 +766,11 @@ fn security_events_merge_tiers_exceptions_and_model_removal() {
     drop(held);
 
     // Quick package_runtime exception dispatch check
-    let pkg_key = SigningKey::generate(&mut OsRng);
+    let pkg_key = {
+        let mut seed = [0u8; 32];
+        rand::RngCore::fill_bytes(&mut OsRng, &mut seed);
+        SigningKey::from_bytes(&seed)
+    };
     let pkg_state = root.join("rt-state");
     let pkg_home = root.join("rt-home");
     fs::create_dir_all(&pkg_home).unwrap();

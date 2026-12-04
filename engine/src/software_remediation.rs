@@ -629,6 +629,20 @@ pub fn pillow_command(python: &str, requirement: &str) -> Vec<String> {
     ]
 }
 
+/// The approved hash is appended as the URL fragment, so the reported URL must not
+/// already carry a fragment, query or other syntax that could supply a competing
+/// `sha256=` value or be re-parsed by pip as something other than one wheel path.
+pub fn official_wheel_url(url: &str) -> bool {
+    url.starts_with("https://files.pythonhosted.org/packages/")
+        && url.ends_with(".whl")
+        && url.len() <= 2048
+        && url
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b':' | b'.' | b'-' | b'_'))
+        && url.matches(':').count() == 1
+        && !url.contains("/../")
+}
+
 pub fn pillow_dependency_script(target: &str) -> String {
     let quoted = serde_json::to_string(target).unwrap_or_else(|_| "\"\"".to_string());
     format!(
@@ -1041,7 +1055,7 @@ pub fn prepare_with(ops: &dyn RemediationOps, item: &Value, report: &Value) -> V
                 .and_then(|d| d.get("url"))
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
-            if !url.starts_with("https://files.pythonhosted.org/") || !url.ends_with(".whl") {
+            if !official_wheel_url(url) {
                 return Err(UpdateError::new("Only official PyPI wheels are supported."));
             }
             let sha = pkg

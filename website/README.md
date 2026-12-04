@@ -35,12 +35,8 @@ works at a domain root or in a subdirectory.
   as working that the table says is not built.
 - Do not claim BoxCop is first, prevents all credential theft, sandboxes every process,
   sees every agent action or has no false positives.
-- BoxCop is licensed under Apache-2.0, so the site may say it is open source under
-  Apache 2.0. The GitHub repository is still private. Until it is public, do not say
-  or imply that the source can be read or downloaded, and keep the note that the
-  repository is not public yet.
-- The GitHub and "Get the beta" links point at the private repository and do not
-  work for visitors. Do not deploy the site until they do, or replace them first.
+- BoxCop is licensed under GPL-3.0-or-later and the GitHub repository is public,
+  so the site may say it is open source under the GPL and link to the source.
 - The hero illustration follows the real app: the navigation reads Overview, Events,
   Protections, Health, and an event is marked "Blocked" or "Finding". BoxCop has no
   approval step, so do not show held or approved actions.

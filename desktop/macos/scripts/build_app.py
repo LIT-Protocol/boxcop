@@ -205,6 +205,25 @@ def embed_sparkle(scratch, contents):
     check_bundle_links(contents.parent)
 
 
+def embed_licenses(resources, sparkle_license, *, root=ROOT, mac=MAC):
+    """Ship BoxCop's license and every bundled third party's license inside the app."""
+    sources = {
+        "LICENSE": Path(root) / "LICENSE",
+        "NOTICE": Path(root) / "NOTICE",
+        "Sparkle-LICENSE": Path(sparkle_license),
+        "ThreatDomains-LICENSE": Path(mac) / "Resources/ThreatDomains/LICENSE",
+        "ThreatDomains-NOTICE.txt": Path(mac) / "Resources/ThreatDomains/NOTICE.txt",
+    }
+    destination = Path(resources) / "Licenses"
+    destination.mkdir()
+    for name, source in sources.items():
+        # A release without a license text is not distributable; never skip one.
+        if not source.is_file() or source.is_symlink() or not source.stat().st_size:
+            raise BuildError(f"Missing license file for the app bundle: {name}")
+        shutil.copyfile(source, destination / name)
+    return destination
+
+
 def release_version(source=None):
     value = (os.environ if source is None else source).get("BOXCOP_VERSION")
     if value is not None and not re.fullmatch(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)", value):
@@ -434,6 +453,7 @@ def build(output, *, host_system=None, signing_identity="-", profile="distributi
     (contents / "Info.plist").write_bytes(plistlib.dumps(info))
     shutil.copy2(MAC / "Resources" / "BoxCop.icns", contents / "Resources" / "BoxCop.icns")
     shutil.copy2(MAC / "Resources" / "BoxCopMark.svg", contents / "Resources" / "BoxCopMark.svg")
+    embed_licenses(contents / "Resources", work / "swift/artifacts/sparkle/Sparkle/LICENSE")
     engine_dir = contents / "Resources" / "engine"
     engine_dir.mkdir(parents=True)
     shutil.copy2(built_engine, engine_dir / "boxcop-engine")

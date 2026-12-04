@@ -262,8 +262,16 @@ fn package_intelligence_matching_versions_signing_and_rollback() {
 
     // Signing, tamper detection, wrong key, persistent rollback & sequence reuse
     let dir = TempDir::new().unwrap();
-    let key = SigningKey::generate(&mut OsRng);
-    let wrong = SigningKey::generate(&mut OsRng);
+    let key = {
+        let mut seed = [0u8; 32];
+        rand::RngCore::fill_bytes(&mut OsRng, &mut seed);
+        SigningKey::from_bytes(&seed)
+    };
+    let wrong = {
+        let mut seed = [0u8; 32];
+        rand::RngCore::fill_bytes(&mut OsRng, &mut seed);
+        SigningKey::from_bytes(&seed)
+    };
     let pub_bytes = key.verifying_key().to_bytes();
     let signed1 = sign(&payload(vec![], 1), &key).unwrap();
     assert!(verify(&signed1, &wrong.verifying_key().to_bytes()).is_err());
@@ -419,7 +427,11 @@ impl UpstreamClient for FakeUpstream {
 #[test]
 fn registry_firewall_filtering_tiers_exceptions_and_http_guards() {
     let dir = TempDir::new().unwrap();
-    let key = SigningKey::generate(&mut OsRng);
+    let key = {
+        let mut seed = [0u8; 32];
+        rand::RngCore::fill_bytes(&mut OsRng, &mut seed);
+        SigningKey::from_bytes(&seed)
+    };
     let store = Arc::new(RwLock::new(
         PolicyStore::open(
             dir.path().join("policy.json"),

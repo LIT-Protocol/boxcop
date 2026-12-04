@@ -2,7 +2,8 @@
 
 use crate::event_log::EventLog;
 use crate::http_util::{
-    bind_loopback, read_http_request, wake_loopback, write_http_response, HttpRequest, Semaphore,
+    accept_backoff, bind_loopback, read_http_request, wake_loopback, write_http_response,
+    HttpRequest, Semaphore, MAX_CONNECTIONS,
 };
 use crate::json_util::canonical;
 use crate::package_exceptions::Exceptions;
@@ -151,6 +152,11 @@ impl UpstreamClient for HttpUpstream {
             Err(ureq::Error::Status(code, _)) => return Err(UpstreamError::Status(code)),
             Err(ureq::Error::Transport(t)) => return Err(UpstreamError::Transport(t.to_string())),
         };
+        // Redirects are not followed, and an unfollowed 3xx is not an error to the client
+        // library, so anything but 200 must not be read as registry metadata.
+        if resp.status() != 200 {
+            return Err(UpstreamError::Status(resp.status()));
+        }
         let mut data = Vec::new();
         let mut reader = resp.into_reader();
         let mut buf = [0u8; 65536];
@@ -188,6 +194,10 @@ impl UpstreamClient for HttpUpstream {
             Err(ureq::Error::Status(code, _)) => return Err(UpstreamError::Status(code)),
             Err(ureq::Error::Transport(t)) => return Err(UpstreamError::Transport(t.to_string())),
         };
+        // Otherwise a redirect page would be relayed to the installer as the artifact.
+        if resp.status() != 200 {
+            return Err(UpstreamError::Status(resp.status()));
+        }
         let content_length = resp
             .header("Content-Length")
             .and_then(|s| s.parse::<u64>().ok());
@@ -893,14 +903,19 @@ impl Firewall {
                 .get("filename")
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| FirewallError::Invalid("Missing filename".into()))?;
-            let (parsed_name, candidate) = if filename.ends_with(".whl") {
-                parse_wheel_filename(filename)?
+            let parsed = if filename.ends_with(".whl") {
+                parse_wheel_filename(filename)
             } else {
-                parse_sdist_filename(filename)?
+                parse_sdist_filename(filename)
             };
-            if parsed_name != name {
-                return Err(FirewallError::Invalid("Distribution name mismatch".into()));
-            }
+            // Long-lived projects still list eggs, Windows installers, `.tar.bz2` sdists
+            // and pre-PEP 440 versions. A file whose release cannot be identified cannot
+            // be checked against the feed, so it is left out rather than failing the
+            // whole project or serving it unchecked.
+            let candidate = match parsed {
+                Ok((parsed_name, candidate)) if parsed_name == name => candidate,
+                _ => continue,
+            };
             let verdict = self.verdict("PyPI", &name, Some(&candidate));
             let mut rewritten = Map::new();
             for key in [
@@ -997,11 +1012,17 @@ impl RegistryServer {
         slots: Arc<Semaphore>,
         stop: Arc<AtomicBool>,
     ) {
+        let connections = Arc::new(Semaphore::new(MAX_CONNECTIONS));
         for stream in listener.incoming() {
             if stop.load(Ordering::SeqCst) {
                 break;
             }
             let Ok(stream) = stream else {
+                accept_backoff();
+                continue;
+            };
+            // Over the limit the connection is closed unanswered; npm and pnpm retry.
+            let Some(permit) = connections.try_acquire() else {
                 continue;
             };
             let fw = firewall.clone();
@@ -1009,6 +1030,7 @@ impl RegistryServer {
             let _ = thread::Builder::new()
                 .name("boxcop-registry-conn".to_string())
                 .spawn(move || {
+                    let _permit = permit;
                     handle_connection(stream, port, fw, sl);
                 });
         }

@@ -1187,12 +1187,14 @@ pub fn integrations(
                                     0o600 as libc::c_uint,
                                 )
                             };
-                            if fd >= 0 {
-                                let mut f = unsafe { File::from_raw_fd(fd) };
-                                f.write_all(orig_bytes).map_err(|e| e.to_string())?;
-                                f.flush().map_err(|e| e.to_string())?;
-                                f.sync_all().map_err(|e| e.to_string())?;
+                            // Never rewrite a user's config without a recoverable copy.
+                            if fd < 0 {
+                                return Err("config backup failed".into());
                             }
+                            let mut f = unsafe { File::from_raw_fd(fd) };
+                            f.write_all(orig_bytes).map_err(|e| e.to_string())?;
+                            f.flush().map_err(|e| e.to_string())?;
+                            f.sync_all().map_err(|e| e.to_string())?;
                         }
                     }
                     let current_raw = if path.exists() || fs::symlink_metadata(&path).is_ok() {

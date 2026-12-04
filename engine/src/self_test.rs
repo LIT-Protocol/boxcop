@@ -65,7 +65,11 @@ fn check_rules(directory: &Path) -> Result<bool, String> {
 }
 
 fn check_feed(directory: &Path) -> Result<(bool, Arc<RwLock<PolicyStore>>), String> {
-    let key = SigningKey::generate(&mut OsRng);
+    let key = {
+        let mut seed = [0u8; 32];
+        rand::RngCore::fill_bytes(&mut OsRng, &mut seed);
+        SigningKey::from_bytes(&seed)
+    };
     let public = key.verifying_key().to_bytes();
     let records = datadog_records(&json!({"self-test-listed": ["1.0.0"]}), "npm")?;
     let payload = build_payload(records, 1, json!({}), None)?;

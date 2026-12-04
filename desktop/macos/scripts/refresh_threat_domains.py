@@ -31,7 +31,14 @@ MIN_DOMAINS = 1_000
 # A sudden collapse usually means a broken upstream build, not a safer internet.
 MIN_RATIO_OF_PREVIOUS = 0.5
 NEVER_LISTED = ['apple.com', 'google.com', 'github.com', 'cloudflare.com',
-                'anthropic.com', 'openai.com', 'example.com']
+                'anthropic.com', 'openai.com', 'example.com',
+                # Matching is exact-host, so name the hosts themselves. A list that blocks
+                # BoxCop's own update, feed or model downloads could not be repaired by an update.
+                'www.apple.com', 'www.google.com', 'www.github.com', 'api.github.com',
+                'raw.githubusercontent.com', 'objects.githubusercontent.com',
+                'release-assets.githubusercontent.com', 'codeload.github.com', 'huggingface.co',
+                'registry.npmjs.org', 'pypi.org', 'files.pythonhosted.org', 'crates.io',
+                'api.anthropic.com', 'api.openai.com']
 LABEL = re.compile(r'[a-z0-9-]{1,63}')
 SHA = re.compile(r'[0-9a-f]{40}')
 
@@ -107,7 +114,7 @@ def parse(data):
     except (KeyError, ValueError) as error:
         raise RefreshError('Threat list has no parseable "Last modified" header') from error
     expected = header.get('number of entries')
-    if expected is not None and int(expected) != len(domains):
+    if expected is not None and expected != str(len(domains)):
         raise RefreshError(f'Threat list header says {expected} entries but {len(domains)} parsed')
     return domains, published.replace(tzinfo=timezone.utc)
 

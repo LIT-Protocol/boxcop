@@ -11,16 +11,18 @@ against, and are where new protections tend to appear first.
 
 ## Porting rule
 
-BoxCop is licensed under Apache-2.0, so what it takes from other projects has to
-be compatible with that.
+BoxCop is licensed under GPL-3.0-or-later, so what it takes from other projects
+has to be compatible with that.
 
 - **Permissively licensed tools** (Apache-2.0 or MIT: sandbox-runtime, nono,
   Pipelock core, SkillSpector, agent-scan, OSV-Scanner, Gitleaks, Santa): rules and
   logic may be adapted, with attribution.
-- **Copyleft or restricted tools** (Safe Chain is AGPL, LuLu is GPL-3.0, Achilles
-  and Socket Firewall Free are PolyForm): reimplement the behaviour from their
-  documentation and observed results. Translating their source into ours would
-  carry their license with it.
+- **GPL-3.0 tools** (LuLu): code may be adapted with attribution, keeping the
+  GPL notice.
+- **AGPL or source-available tools** (Safe Chain is AGPL, Achilles and Socket
+  Firewall Free are PolyForm): reimplement the behaviour from their
+  documentation and observed results. Their terms are not compatible with ours,
+  so none of their source may be translated into BoxCop.
 - **Credit the source** of each ported protection in these docs. It is fair to the
   upstream authors and tells users where a rule came from.
 

@@ -59,18 +59,20 @@ fn unix_now() -> f64 {
         .unwrap_or(0.0)
 }
 
-pub fn active_blocks(
+type RecordKey<'a> = (SourceKind, &'a str, EcosystemKind, &'a str);
+
+fn active_records(
     policy: &Policy,
-) -> HashMap<(SourceKind, &str, EcosystemKind, &str), &PolicyRecord> {
+    disposition: DispositionKind,
+) -> HashMap<RecordKey<'_>, &PolicyRecord> {
     let mut map = HashMap::new();
     for row in policy.records() {
-        let is_block = row.disposition == DispositionKind::Block;
         let withdrawn = row
             .withdrawn
             .as_deref()
             .map(|s| !s.is_empty())
             .unwrap_or(false);
-        if is_block && !withdrawn {
+        if row.disposition == disposition && !withdrawn {
             let key = (
                 row.source,
                 row.id.as_ref(),
@@ -81,6 +83,29 @@ pub fn active_blocks(
         }
     }
     map
+}
+
+pub fn active_blocks(policy: &Policy) -> HashMap<RecordKey<'_>, &PolicyRecord> {
+    active_records(policy, DispositionKind::Block)
+}
+
+/// Returns (old count, added, removed, changed) for one disposition tier.
+fn tier_delta(
+    previous: Option<&Policy>,
+    candidate: &Policy,
+    disposition: DispositionKind,
+) -> (usize, usize, usize, usize) {
+    let old = previous
+        .map(|p| active_records(p, disposition))
+        .unwrap_or_default();
+    let new = active_records(candidate, disposition);
+    let added = new.keys().filter(|k| !old.contains_key(*k)).count();
+    let removed = old.keys().filter(|k| !new.contains_key(*k)).count();
+    let changed = old
+        .iter()
+        .filter(|(k, row)| new.get(*k).is_some_and(|n| n.selectors != row.selectors))
+        .count();
+    (old.len(), added, removed, changed)
 }
 
 pub fn review_changes(previous: Option<&Policy>, candidate: &Policy) -> Value {
@@ -96,6 +121,10 @@ pub fn review_changes(previous: Option<&Policy>, candidate: &Policy) -> Value {
         .filter(|k| old[*k].selectors != new[*k].selectors)
         .copied()
         .collect();
+    // Reported-tier (`review`) records also refuse installs on clients, so a spike
+    // or collapse there needs the same approval as one in the confirmed tier.
+    let (old_reported, reported_added, reported_removed, reported_changed) =
+        tier_delta(previous, candidate, DispositionKind::Review);
 
     let mut broad_count = 0usize;
     for key in added.union(&changed) {
@@ -127,6 +156,15 @@ pub fn review_changes(previous: Option<&Policy>, candidate: &Policy) -> Value {
     if broad_count > 25 {
         reasons.push("Many new package-wide blocks".to_string());
     }
+    if previous.is_some() {
+        if (reported_added + reported_changed) as f64 > (100.0f64).max((old_reported as f64) * 0.20)
+        {
+            reasons.push("Large increase or change in reported records".to_string());
+        }
+        if (reported_removed as f64) > (25.0f64).max((old_reported as f64) * 0.10) {
+            reasons.push("Large removal of reported records".to_string());
+        }
+    }
     for source in [SourceKind::Github, SourceKind::Openssf, SourceKind::Datadog] {
         let before = previous
             .map(|p| p.records().iter().filter(|r| r.source == source).count())
@@ -148,6 +186,9 @@ pub fn review_changes(previous: Option<&Policy>, candidate: &Policy) -> Value {
         "removed": removed.len(),
         "changed": changed.len(),
         "new_package_wide": broad_count,
+        "reported_added": reported_added,
+        "reported_removed": reported_removed,
+        "reported_changed": reported_changed,
         "requires_review": !reasons.is_empty(),
         "reasons": reasons,
     })

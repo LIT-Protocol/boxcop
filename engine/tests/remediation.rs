@@ -388,3 +388,24 @@ fn pillow_adapter_redaction_executable_check_timeout_and_console() {
     log2.finish("failed", "test");
     assert_eq!(fs::read_dir(&victim).unwrap().count(), 0);
 }
+
+#[test]
+fn wheel_url_cannot_carry_a_competing_hash_fragment() {
+    use boxcop_engine::software_remediation::official_wheel_url;
+    let good = "https://files.pythonhosted.org/packages/ab/cd/0123abcd/pillow-13.0.0-cp312-cp312-macosx_11_0_arm64.whl";
+    assert!(official_wheel_url(good));
+    let other = "b".repeat(64);
+    for bad in [
+        format!("{good}#sha256={other}&x=.whl"),
+        format!("{good}?x=.whl"),
+        "https://files.pythonhosted.org/packages/a.whl#egg=b.whl".to_string(),
+        "https://files.pythonhosted.org/packages/a b.whl".to_string(),
+        "https://files.pythonhosted.org/packages/../../evil/a.whl".to_string(),
+        "https://files.pythonhosted.org/packages/%23sha256=a.whl".to_string(),
+        "https://files.pythonhosted.org.evil.example/packages/a.whl".to_string(),
+        "http://files.pythonhosted.org/packages/a.whl".to_string(),
+        "https://files.pythonhosted.org/packages/a.tar.gz".to_string(),
+    ] {
+        assert!(!official_wheel_url(&bad), "{bad}");
+    }
+}

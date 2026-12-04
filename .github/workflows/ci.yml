@@ -1,9 +1,11 @@
 name: CI
 
-# Pull requests and pushes to main run the Rust engine/tools tests and Python
-# packaging/script tests on Linux and, on a GitHub-hosted Mac, the Rust tests,
-# Swift tests, and an ad-hoc signed limited-development build with a first-launch
-# smoke test. No signing secrets are used here. The limited-development build
+# Pull requests and pushes to main run the Rust engine/tools tests, formatting,
+# lints and dependency policy, and the Python packaging/script tests on Linux and,
+# on a GitHub-hosted Mac, the Rust tests, Swift tests, the no-outbound-network
+# engine test, and an ad-hoc signed limited-development build with a first-launch
+# smoke test. No secrets are used here, so pull requests from forks get the same
+# checks as branches in this repository. The limited-development build
 # has no network extension; the signed build that includes it is made by
 # build.sh locally or by the Release workflow.
 
@@ -18,7 +20,8 @@ permissions:
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  # Newer pushes replace older runs on a pull request; every commit on main is tested.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   rust:
@@ -33,10 +36,26 @@ jobs:
         run: |
           rustc --version
           cargo --version
+      - name: Format
+        run: cargo fmt --all --check
       - name: Tests
         run: cargo test --workspace --locked
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+  dependencies:
+    name: Dependency advisories & licenses
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # RustSec advisories, GPL-compatible licenses and crates.io-only sources; see deny.toml.
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          command: check
+          arguments: --locked
 
   python:
     name: Packaging & script tests (Linux)
@@ -80,6 +99,14 @@ jobs:
           python3.12 --version
       - name: Rust tests
         run: cargo test --workspace --locked
+      - name: Engine works with all outbound network denied
+        # The proof behind docs/network-egress.md: the macOS sandbox denies every
+        # non-loopback connection while the engine self-tests and answers the app.
+        run: |
+          python3.12 -m venv .venv
+          .venv/bin/python -m pip install --disable-pip-version-check -r requirements.txt
+          cargo build --locked --bin boxcop-engine
+          .venv/bin/python -m pytest -q -rs tests/test_network_egress.py
       - name: Swift tests (streamed, 120 s deadline per run)
         run: bash desktop/macos/scripts/ci_swift_tests.sh 120 "$RUNNER_TEMP/out/swift-diagnostics"
       - name: Build limited-development app (ad-hoc signed, no network extension)

@@ -3,7 +3,8 @@
 use crate::event_log::EventLog;
 use crate::fs_util::{atomic_write, format_iso_utc_secs, home_dir, private_directory, random_hex};
 use crate::http_util::{
-    bind_loopback, read_http_request, wake_loopback, write_http_response, HttpRequest, Semaphore,
+    accept_backoff, bind_loopback, read_http_request, wake_loopback, write_http_response,
+    HttpRequest, Semaphore, MAX_CONNECTIONS,
 };
 use crate::json_util::canonical;
 use crate::package_routing::read_config;
@@ -34,6 +35,8 @@ pub const PORT: u16 = 8795;
 pub const REGISTRY_PORT: u16 = 8794;
 pub const CONTAINMENT_LOG: &str = "blocked-connections.json";
 pub const SANDBOX: &str = "/usr/bin/sandbox-exec";
+/// Sandbox rules that stop a contained process handing work to an uncontained one.
+pub const ESCAPE_DENIALS: &str = "(deny lsopen)\n(deny appleevent-send)";
 
 static HOST_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$")
@@ -235,6 +238,23 @@ pub fn realpath_best_effort(path: &Path) -> String {
         .into_owned()
 }
 
+/// A protected path and, when it is a symlink or sits behind one, the path it resolves
+/// to. The sandbox matches rules against resolved paths, so a rule naming only the link
+/// (a dotfile kept in a dotfiles repository, for example) would not protect its target.
+pub fn with_resolved(path: String) -> Vec<String> {
+    match fs::canonicalize(&path) {
+        Ok(real) => {
+            let real = real.to_string_lossy().into_owned();
+            if real == path {
+                vec![path]
+            } else {
+                vec![path, real]
+            }
+        }
+        Err(_) => vec![path],
+    }
+}
+
 pub fn wrapper(directory: &Path, port: u16, registry_port: u16) -> String {
     let dir_q = sh_quote(&directory.to_string_lossy());
     format!(
@@ -297,16 +317,21 @@ pub fn profile(home: &Path, directory: &Path, port: u16, registry_port: u16) -> 
         format!(
             "(allow network-outbound (remote ip \"localhost:{port}\") (remote ip \"localhost:{registry_port}\"))"
         ),
+        // LaunchServices and Apple Events start work in processes outside this sandbox
+        // (`open some.app`, `osascript -e 'tell application ...'`), which would get
+        // unrestricted network access.
+        ESCAPE_DENIALS.to_string(),
         "(deny file-write*".to_string(),
     ];
     for name in files {
-        lines.push(format!(
-            "  (literal {})",
-            sb_quote(&format!("{home_real}/{name}"))
-        ));
+        for path in with_resolved(format!("{home_real}/{name}")) {
+            lines.push(format!("  (literal {})", sb_quote(&path)));
+        }
     }
     for folder in folders {
-        lines.push(format!("  (subpath {})", sb_quote(&folder)));
+        for path in with_resolved(folder) {
+            lines.push(format!("  (subpath {})", sb_quote(&path)));
+        }
     }
     lines.push(")".to_string());
     lines.push(String::new());
@@ -442,6 +467,9 @@ pub trait ProxyGuard: Send + Sync {
     fn refusal_text(&self) -> &'static str;
     fn decide(&self, token: Option<&str>, host: &str, port: u16) -> bool;
     fn resolve(&self, host: &str, port: u16) -> io::Result<SocketAddr>;
+    /// An approved HTTPS tunnel was closed because its TLS ClientHello asked the
+    /// destination for `sni_host` instead of the approved CONNECT host.
+    fn tunnel_refused(&self, _token: Option<&str>, _sni_host: &str, _port: u16) {}
 }
 
 #[derive(Clone)]
@@ -743,6 +771,12 @@ impl ProxyGuard for Guard {
     fn resolve(&self, host: &str, port: u16) -> io::Result<SocketAddr> {
         self.address(host, port)
     }
+
+    fn tunnel_refused(&self, token: Option<&str>, sni_host: &str, port: u16) {
+        let mut st = self.state.lock().unwrap();
+        let run = token.and_then(|tok| st.runs.iter().find(|r| r.token == tok).cloned());
+        self.record_blocked(&mut st, run.as_ref(), sni_host, port);
+    }
 }
 
 // --- ProxyServer (CONNECT + forward HTTP) ----------------------------------
@@ -786,18 +820,26 @@ impl ProxyServer {
         slots: Arc<Semaphore>,
         stop: Arc<AtomicBool>,
     ) {
+        let connections = Arc::new(Semaphore::new(MAX_CONNECTIONS));
         for stream in listener.incoming() {
             if stop.load(Ordering::SeqCst) {
                 break;
             }
             let Ok(stream) = stream else {
+                accept_backoff();
+                continue;
+            };
+            let Some(permit) = connections.try_acquire() else {
                 continue;
             };
             let g = guard.clone();
             let s = slots.clone();
             let _ = thread::Builder::new()
                 .name("boxcop-script-proxy-conn".to_string())
-                .spawn(move || handle_proxy_connection(stream, g, s));
+                .spawn(move || {
+                    let _permit = permit;
+                    handle_proxy_connection(stream, g, s);
+                });
         }
     }
 }
@@ -844,8 +886,224 @@ fn parse_target_host_port(netloc: &str, default_port: u16) -> Result<(String, u1
         return Err(());
     }
     let host = parsed.host_str().ok_or(())?.to_string();
-    let port = parsed.port().unwrap_or(default_port);
+    // The URL parser reports no port for an explicit ":80", its own default for "http".
+    let explicit_80 = netloc
+        .rsplit_once(':')
+        .is_some_and(|(_, port)| port.parse::<u16>() == Ok(80));
+    let port = parsed
+        .port()
+        .unwrap_or(if explicit_80 { 80 } else { default_port });
     Ok((host, port))
+}
+
+// --- TLS ClientHello server name ---------------------------------------------
+
+/// Most bytes the proxy will buffer while waiting for a complete ClientHello. Real ones,
+/// including post-quantum key shares, are around 2 KiB.
+pub const MAX_CLIENT_HELLO: usize = 16 * 1024;
+const CLIENT_HELLO_DEADLINE: Duration = Duration::from_secs(10);
+const TLS_HANDSHAKE_RECORD: u8 = 0x16;
+const TLS_CLIENT_HELLO: u8 = 0x01;
+const TLS_MAX_RECORD: usize = 16 * 1024;
+const EXT_SERVER_NAME: u16 = 0x0000;
+const EXT_ENCRYPTED_CLIENT_HELLO: u16 = 0xfe0d;
+
+/// What the first bytes a client sent through a tunnel say about its TLS destination.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClientHelloSni {
+    /// Well formed so far; the ClientHello is not complete yet.
+    Incomplete,
+    /// The one host name in the server_name extension, lower-cased, without a trailing dot.
+    Host(String),
+    /// The bytes do not start a TLS handshake record.
+    NotTls,
+    /// A TLS handshake that is not one well-formed ClientHello of acceptable size.
+    Malformed,
+    /// A ClientHello with no server_name extension.
+    Missing,
+    /// A ClientHello carrying encrypted_client_hello: the name it really asks for is hidden.
+    Encrypted,
+}
+
+struct TlsCursor<'a>(&'a [u8]);
+
+impl<'a> TlsCursor<'a> {
+    fn take(&mut self, count: usize) -> Option<&'a [u8]> {
+        if self.0.len() < count {
+            return None;
+        }
+        let (head, tail) = self.0.split_at(count);
+        self.0 = tail;
+        Some(head)
+    }
+
+    fn u8(&mut self) -> Option<usize> {
+        self.take(1).map(|b| b[0] as usize)
+    }
+
+    fn u16(&mut self) -> Option<usize> {
+        self.take(2).map(|b| ((b[0] as usize) << 8) | b[1] as usize)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+/// Read the server name out of the TLS ClientHello at the start of `data`.
+///
+/// `data` is what the client has sent so far. The ClientHello may be split over several
+/// handshake records; anything after it is ignored. Parsing is deliberately strict, so
+/// that this proxy and the destination's TLS stack cannot disagree about which name was
+/// asked for: every record up to the end of the ClientHello must be a handshake record,
+/// the ClientHello must end on a record boundary, and the server_name extension must
+/// appear once and hold exactly one DNS host name.
+pub fn client_hello_sni(data: &[u8]) -> ClientHelloSni {
+    let mut handshake: Vec<u8> = Vec::new();
+    let mut needed: Option<usize> = None;
+    let mut rest = data;
+    let mut first = true;
+    while needed.map(|n| handshake.len() < n).unwrap_or(true) {
+        let bad = if first {
+            ClientHelloSni::NotTls
+        } else {
+            ClientHelloSni::Malformed
+        };
+        if rest.is_empty() {
+            return ClientHelloSni::Incomplete;
+        }
+        if rest[0] != TLS_HANDSHAKE_RECORD
+            || rest.get(1).is_some_and(|&major| major != 0x03)
+            || rest.get(2).is_some_and(|&minor| minor > 0x04)
+        {
+            return bad;
+        }
+        if rest.len() < 5 {
+            return ClientHelloSni::Incomplete;
+        }
+        let length = ((rest[3] as usize) << 8) | rest[4] as usize;
+        if length == 0 || length > TLS_MAX_RECORD {
+            return ClientHelloSni::Malformed;
+        }
+        if rest.len() < 5 + length {
+            return ClientHelloSni::Incomplete;
+        }
+        handshake.extend_from_slice(&rest[5..5 + length]);
+        rest = &rest[5 + length..];
+        first = false;
+        if needed.is_none() && handshake.len() >= 4 {
+            let body = ((handshake[1] as usize) << 16)
+                | ((handshake[2] as usize) << 8)
+                | handshake[3] as usize;
+            if handshake[0] != TLS_CLIENT_HELLO || 4 + body > MAX_CLIENT_HELLO {
+                return ClientHelloSni::Malformed;
+            }
+            needed = Some(4 + body);
+        }
+    }
+    if Some(handshake.len()) != needed {
+        return ClientHelloSni::Malformed;
+    }
+    client_hello_body_sni(&handshake[4..]).unwrap_or(ClientHelloSni::Malformed)
+}
+
+fn client_hello_body_sni(body: &[u8]) -> Option<ClientHelloSni> {
+    let mut hello = TlsCursor(body);
+    hello.take(2 + 32)?; // legacy_version, random
+    let session_id = hello.u8()?;
+    if session_id > 32 {
+        return None;
+    }
+    hello.take(session_id)?;
+    let cipher_suites = hello.u16()?;
+    if cipher_suites < 2 || cipher_suites % 2 != 0 {
+        return None;
+    }
+    hello.take(cipher_suites)?;
+    let compression = hello.u8()?;
+    if compression == 0 {
+        return None;
+    }
+    hello.take(compression)?;
+    if hello.is_empty() {
+        return Some(ClientHelloSni::Missing);
+    }
+    let extensions_length = hello.u16()?;
+    let mut extensions = TlsCursor(hello.take(extensions_length)?);
+    if !hello.is_empty() {
+        return None;
+    }
+    let mut name: Option<String> = None;
+    let mut encrypted = false;
+    while !extensions.is_empty() {
+        let kind = extensions.u16()? as u16;
+        let length = extensions.u16()?;
+        let content = extensions.take(length)?;
+        match kind {
+            EXT_SERVER_NAME => {
+                if name.is_some() {
+                    return None;
+                }
+                let mut list = TlsCursor(content);
+                let list_length = list.u16()?;
+                let mut names = TlsCursor(list.take(list_length)?);
+                if !list.is_empty() || names.u8()? != 0 {
+                    return None;
+                }
+                let name_length = names.u16()?;
+                let raw = names.take(name_length)?;
+                if !names.is_empty() {
+                    return None;
+                }
+                let text = std::str::from_utf8(raw).ok()?.to_ascii_lowercase();
+                let host = text.strip_suffix('.').unwrap_or(&text);
+                if !is_valid_host(host) {
+                    return None;
+                }
+                name = Some(host.to_string());
+            }
+            EXT_ENCRYPTED_CLIENT_HELLO => encrypted = true,
+            _ => {}
+        }
+    }
+    Some(if encrypted {
+        ClientHelloSni::Encrypted
+    } else {
+        match name {
+            Some(host) => ClientHelloSni::Host(host),
+            None => ClientHelloSni::Missing,
+        }
+    })
+}
+
+/// Whether a ClientHello server name is the host the tunnel was approved for.
+pub fn sni_matches_host(sni: &str, approved: &str) -> bool {
+    let approved = approved.strip_suffix('.').unwrap_or(approved);
+    let sni = sni.strip_suffix('.').unwrap_or(sni);
+    !sni.is_empty() && sni.eq_ignore_ascii_case(approved)
+}
+
+/// Collect the client's first bytes until its ClientHello is complete, starting from
+/// `buffered`. Returns everything read (to forward verbatim) and what it asked for.
+fn read_client_hello(client: &mut TcpStream, buffered: Vec<u8>) -> (Vec<u8>, ClientHelloSni) {
+    let deadline = Instant::now() + CLIENT_HELLO_DEADLINE;
+    let mut data = buffered;
+    let mut chunk = [0u8; 4096];
+    loop {
+        let outcome = client_hello_sni(&data);
+        if outcome != ClientHelloSni::Incomplete {
+            return (data, outcome);
+        }
+        let room = MAX_CLIENT_HELLO.saturating_sub(data.len()).min(chunk.len());
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if room == 0 || remaining.is_zero() || client.set_read_timeout(Some(remaining)).is_err() {
+            return (data, ClientHelloSni::Malformed);
+        }
+        match client.read(&mut chunk[..room]) {
+            Ok(0) | Err(_) => return (data, ClientHelloSni::Malformed),
+            Ok(n) => data.extend_from_slice(&chunk[..n]),
+        }
+    }
 }
 
 fn relay_bidirectional(left: &mut TcpStream, right: &mut TcpStream) {
@@ -921,8 +1179,20 @@ fn handle_proxy_connection(
             send_proxy_refusal(&mut stream, &*guard, 503, "The BoxCop proxy is busy");
             return;
         };
-        if !guard.decide(proxy_token(&req).as_deref(), &host, port) {
+        let token = proxy_token(&req);
+        if !guard.decide(token.as_deref(), &host, port) {
             send_proxy_refusal(&mut stream, &*guard, 403, guard.refusal_text());
+            return;
+        }
+        // A tunnel carries bytes this proxy cannot rewrite. Plain HTTP has to arrive as a
+        // forward-proxy request, where the Host header is replaced with the approved name.
+        if port == 80 {
+            send_proxy_refusal(
+                &mut stream,
+                &*guard,
+                403,
+                "BoxCop does not tunnel to port 80. Send plain HTTP as a proxy request.",
+            );
             return;
         }
         let Ok(addr) = guard.resolve(&host, port) else {
@@ -933,6 +1203,9 @@ fn handle_proxy_connection(
             send_proxy_refusal(&mut stream, &*guard, 502, "Destination unavailable");
             return;
         };
+        // Without this a destination that stops reading would hold the relay, and one of
+        // the proxy's slots, for as long as the client kept sending.
+        let _ = upstream.set_write_timeout(Some(Duration::from_secs(30)));
         if stream
             .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
             .is_err()
@@ -940,8 +1213,32 @@ fn handle_proxy_connection(
         {
             return;
         }
-        // Flush any buffered bytes already read by BufReader before switching to raw relay.
-        let buffered = reader.buffer().to_vec();
+        // Bytes the BufReader already took from the socket belong to the tunnel.
+        let mut buffered = reader.buffer().to_vec();
+        if port == 443 {
+            // The destination was approved by name, but its addresses are often a shared
+            // CDN edge that picks the site from the TLS server name. Nothing the client
+            // sends reaches the destination until its ClientHello is seen to ask for the
+            // approved host; otherwise an allowed tunnel reaches every site on that edge.
+            //
+            // Limits: this reads only what TLS sends in the clear. A ClientHello with
+            // Encrypted Client Hello hides the real name, so it is refused outright. A
+            // client can still send the approved server name and then a different Host
+            // header inside the encrypted session (domain fronting); seeing that needs
+            // TLS interception, so it is stopped only where the edge itself enforces
+            // that the two agree.
+            let (data, outcome) = read_client_hello(&mut stream, buffered);
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+            match outcome {
+                ClientHelloSni::Host(ref sni) if sni_matches_host(sni, &host) => {}
+                ClientHelloSni::Host(sni) => {
+                    guard.tunnel_refused(token.as_deref(), &sni, port);
+                    return;
+                }
+                _ => return,
+            }
+            buffered = data;
+        }
         if !buffered.is_empty() && upstream.write_all(&buffered).is_err() {
             return;
         }
@@ -1006,6 +1303,7 @@ fn handle_proxy_connection(
         send_proxy_refusal(&mut stream, &*guard, 502, "Destination unavailable");
         return;
     };
+    let _ = upstream.set_write_timeout(Some(Duration::from_secs(30)));
     let mut path_and_query = parsed.path().to_string();
     if path_and_query.is_empty() {
         path_and_query.push('/');
@@ -1015,11 +1313,18 @@ fn handle_proxy_connection(
         path_and_query.push_str(q);
     }
     let mut head_buf = format!("{} {} HTTP/1.0\r\n", req.method, path_and_query);
+    // The destination was approved by the request URL, so the origin must see that same
+    // name. Forwarding the client's own Host would let it reach any other site served
+    // from the approved host's addresses (shared CDN edges route plain HTTP by Host).
+    match parsed.port() {
+        Some(explicit) => head_buf.push_str(&format!("Host: {host}:{explicit}\r\n")),
+        None => head_buf.push_str(&format!("Host: {host}\r\n")),
+    }
     for (name, value) in &req.headers {
         let lower = name.to_ascii_lowercase();
         if matches!(
             lower.as_str(),
-            "proxy-authorization" | "proxy-connection" | "connection" | "keep-alive"
+            "host" | "proxy-authorization" | "proxy-connection" | "connection" | "keep-alive"
         ) {
             continue;
         }
@@ -1092,6 +1397,7 @@ impl ControlServer {
                         break;
                     }
                     let Ok(stream) = stream else {
+                        accept_backoff();
                         continue;
                     };
                     let g = guard.clone();

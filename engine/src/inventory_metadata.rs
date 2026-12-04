@@ -265,7 +265,14 @@ pub fn inspect(scan: &mut Scan, fd: RawFd, path: &Path, name: &str) -> Result<bo
     if name == "style.css" && parent_name == "themes" && grandparent_name == "wp-content" {
         let (data, info) = scan.read(fd, name, 262_144)?;
         let prefix = &data[..data.len().min(8192)];
-        let text = std::str::from_utf8(prefix).map_err(|_| "invalid utf-8".to_string())?;
+        // The 8 KiB cut may split a multi-byte character; that is not invalid UTF-8.
+        let text = match std::str::from_utf8(prefix) {
+            Ok(text) => text,
+            Err(e) if e.error_len().is_none() => {
+                std::str::from_utf8(&prefix[..e.valid_up_to()]).unwrap_or("")
+            }
+            Err(_) => return Err("invalid utf-8".into()),
+        };
         let Some(comment) = CSS_COMMENT_RE.captures(text) else {
             return Ok(true);
         };

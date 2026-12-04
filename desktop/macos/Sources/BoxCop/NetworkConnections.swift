@@ -115,7 +115,12 @@ import UniformTypeIdentifiers
                   (try? JSONDecoder().decode([NetworkActivityEvent].self, from: data)) != nil else {
                 result = "Could not export the connection history. Check that outbound control is on."; return
             }
-            do { try data.write(to: url, options: .atomic); result = "Exported the retained connection history." }
+            do {
+                try data.write(to: url, options: .atomic)
+                // Every app's connections, with process arguments: not for other accounts on this Mac.
+                try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+                result = "Exported the retained connection history."
+            }
             catch { result = "Could not write the export file." }
         }
     }

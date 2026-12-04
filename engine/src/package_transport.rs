@@ -48,8 +48,12 @@ fn download_once(
     limit: usize,
     params: &[(&str, &str)],
 ) -> Result<DownloadResponse, (bool, String)> {
-    let parsed = Url::parse(url_str)
-        .map_err(|_| (false, "Feeds require HTTPS without URL credentials".to_string()))?;
+    let parsed = Url::parse(url_str).map_err(|_| {
+        (
+            false,
+            "Feeds require HTTPS without URL credentials".to_string(),
+        )
+    })?;
     if parsed.scheme() != "https"
         || parsed.host_str().is_none()
         || !parsed.username().is_empty()

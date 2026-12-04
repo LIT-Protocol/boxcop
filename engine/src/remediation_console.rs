@@ -1,6 +1,8 @@
 //! Private, bounded live snapshots; reading a console never takes the updater lock.
 
-use crate::fs_util::{current_uid, fstat_fd, fstatat_nofollow, home_dir, now_iso_utc, open_root, openat_raw};
+use crate::fs_util::{
+    current_uid, fstat_fd, fstatat_nofollow, home_dir, now_iso_utc, open_root, openat_raw,
+};
 use regex::Regex;
 use serde_json::json;
 use std::ffi::{CStr, CString};

@@ -76,10 +76,22 @@ fn package_intelligence_matching_versions_signing_and_rollback() {
     ))
     .unwrap();
     assert_eq!(pol.assess("PyPI", "Some.Pkg", "1.0.0")["decision"], "block");
-    assert_eq!(pol.assess("npm", "some_pkg", "1.0.0")["decision"], "unknown");
-    assert_eq!(pol.assess("PyPI", "some-pkg", "1.0.1")["decision"], "unknown");
-    assert_eq!(pol.assess("PyPI", "brand-new-release", "0.0.1")["decision"], "unknown");
-    assert_eq!(pol.assess("PyPI", "some-pkg", "1.0+vendor")["decision"], "unknown");
+    assert_eq!(
+        pol.assess("npm", "some_pkg", "1.0.0")["decision"],
+        "unknown"
+    );
+    assert_eq!(
+        pol.assess("PyPI", "some-pkg", "1.0.1")["decision"],
+        "unknown"
+    );
+    assert_eq!(
+        pol.assess("PyPI", "brand-new-release", "0.0.1")["decision"],
+        "unknown"
+    );
+    assert_eq!(
+        pol.assess("PyPI", "some-pkg", "1.0+vendor")["decision"],
+        "unknown"
+    );
     assert!(pol.status()["release_age_policy"].is_null());
 
     // Compromise vs name-wide ban & legacy npm case sensitivity
@@ -92,22 +104,53 @@ fn package_intelligence_matching_versions_signing_and_rollback() {
         1,
     ))
     .unwrap();
-    assert_eq!(pol2.assess("npm", "compromised", "1.0.1")["decision"], "unknown");
-    assert_eq!(pol2.assess("npm", "compromised", "1.0.0-rc.1")["decision"], "unknown");
-    assert_eq!(pol2.assess("npm", "malicious-intent", "9.0.0")["decision"], "block");
-    assert_eq!(pol2.assess("npm", "LegacyName", "1.0.0")["decision"], "block");
-    assert_eq!(pol2.assess("npm", "legacyname", "1.0.0")["decision"], "unknown");
+    assert_eq!(
+        pol2.assess("npm", "compromised", "1.0.1")["decision"],
+        "unknown"
+    );
+    assert_eq!(
+        pol2.assess("npm", "compromised", "1.0.0-rc.1")["decision"],
+        "unknown"
+    );
+    assert_eq!(
+        pol2.assess("npm", "malicious-intent", "9.0.0")["decision"],
+        "block"
+    );
+    assert_eq!(
+        pol2.assess("npm", "LegacyName", "1.0.0")["decision"],
+        "block"
+    );
+    assert_eq!(
+        pol2.assess("npm", "legacyname", "1.0.0")["decision"],
+        "unknown"
+    );
 
     // OSV review vs reviewed_ids and interval boundaries
-    let unreviewed = Policy::from_payload(payload(osv_records(&osv_doc(None), &HashSet::new(), None), 1)).unwrap();
-    assert_eq!(unreviewed.assess("npm", "fixture", "1.0.0")["decision"], "review");
+    let unreviewed = Policy::from_payload(payload(
+        osv_records(&osv_doc(None), &HashSet::new(), None),
+        1,
+    ))
+    .unwrap();
+    assert_eq!(
+        unreviewed.assess("npm", "fixture", "1.0.0")["decision"],
+        "review"
+    );
     let reviewed_set: HashSet<String> = ["MAL-2026-1".to_string()].into_iter().collect();
-    let reviewed = Policy::from_payload(payload(osv_records(&osv_doc(None), &reviewed_set, None), 1)).unwrap();
+    let reviewed =
+        Policy::from_payload(payload(osv_records(&osv_doc(None), &reviewed_set, None), 1)).unwrap();
     for v in ["1.0.0", "2.0.0", "2.0.1", "3.1.0"] {
-        assert_eq!(reviewed.assess("npm", "fixture", v)["decision"], "block", "v={v}");
+        assert_eq!(
+            reviewed.assess("npm", "fixture", v)["decision"],
+            "block",
+            "v={v}"
+        );
     }
     for v in ["1.0.1", "2.1.0", "2.9.0", "3.1.1"] {
-        assert_eq!(reviewed.assess("npm", "fixture", v)["decision"], "unknown", "v={v}");
+        assert_eq!(
+            reviewed.assess("npm", "fixture", v)["decision"],
+            "unknown",
+            "v={v}"
+        );
     }
 
     // Invalid upstream package identity quarantined with report id
@@ -121,15 +164,31 @@ fn package_intelligence_matching_versions_signing_and_rollback() {
     );
 
     // GitHub classification, range matching, prerelease exclusion, imported OpenSSF demotion
-    let gh_pol = Policy::from_payload(payload(github_records(&gh_doc("GHSA-1", ">= 1.0.0, < 2.0.0")), 1)).unwrap();
-    assert_eq!(gh_pol.assess("npm", "fixture", "1.9.0")["decision"], "block");
-    assert_eq!(gh_pol.assess("npm", "fixture", "2.0.0")["decision"], "unknown");
-    assert_eq!(gh_pol.assess("npm", "fixture", "1.0.0-beta.1")["decision"], "unknown");
+    let gh_pol = Policy::from_payload(payload(
+        github_records(&gh_doc("GHSA-1", ">= 1.0.0, < 2.0.0")),
+        1,
+    ))
+    .unwrap();
+    assert_eq!(
+        gh_pol.assess("npm", "fixture", "1.9.0")["decision"],
+        "block"
+    );
+    assert_eq!(
+        gh_pol.assess("npm", "fixture", "2.0.0")["decision"],
+        "unknown"
+    );
+    assert_eq!(
+        gh_pol.assess("npm", "fixture", "1.0.0-beta.1")["decision"],
+        "unknown"
+    );
 
     let mut imported_gh = gh_doc("GHSA-2", ">= 1.0.0, < 2.0.0");
     imported_gh["identifiers"] = json!([{"type": "MAL", "value": "MAL-2026-1"}]);
     let imp_pol = Policy::from_payload(payload(github_records(&imported_gh), 1)).unwrap();
-    assert_eq!(imp_pol.assess("npm", "fixture", "1.0.0")["decision"], "review");
+    assert_eq!(
+        imp_pol.assess("npm", "fixture", "1.0.0")["decision"],
+        "review"
+    );
 
     // Reviewed GitHub malware exception honors withdrawal
     let mut rev_doc = gh_doc("GHSA-3", ">= 1.0.0, < 2.0.0");
@@ -140,12 +199,23 @@ fn package_intelligence_matching_versions_signing_and_rollback() {
         "source": rev_doc["html_url"],
         "npm": {"fixture": ["1.0.0"]}
     });
-    let rev_pol = Policy::from_payload(payload(reviewed_github_records(&rev_doc, &approval), 1)).unwrap();
-    assert_eq!(rev_pol.assess("npm", "fixture", "1.0.0")["decision"], "block");
-    assert_eq!(rev_pol.assess("npm", "fixture", "1.0.1")["decision"], "unknown");
+    let rev_pol =
+        Policy::from_payload(payload(reviewed_github_records(&rev_doc, &approval), 1)).unwrap();
+    assert_eq!(
+        rev_pol.assess("npm", "fixture", "1.0.0")["decision"],
+        "block"
+    );
+    assert_eq!(
+        rev_pol.assess("npm", "fixture", "1.0.1")["decision"],
+        "unknown"
+    );
     rev_doc["withdrawn_at"] = json!("2026-11-04T00:00:00Z");
-    let withdrawn_pol = Policy::from_payload(payload(reviewed_github_records(&rev_doc, &approval), 1)).unwrap();
-    assert_eq!(withdrawn_pol.assess("npm", "fixture", "1.0.0")["decision"], "unknown");
+    let withdrawn_pol =
+        Policy::from_payload(payload(reviewed_github_records(&rev_doc, &approval), 1)).unwrap();
+    assert_eq!(
+        withdrawn_pol.assess("npm", "fixture", "1.0.0")["decision"],
+        "unknown"
+    );
 
     // Dependency-confusion malware with huge SemVer integers (> u32::MAX / JS MAX_SAFE_INTEGER)
     let big_rows = datadog_records(
@@ -156,20 +226,39 @@ fn package_intelligence_matching_versions_signing_and_rollback() {
     )
     .unwrap();
     let big_pol = Policy::from_payload(payload(big_rows, 1)).unwrap();
-    assert_eq!(big_pol.assess("npm", "huge-ver-pkg", "999999999999999.0.0")["decision"], "block");
     assert_eq!(
-        big_pol.assess("npm", "huge-ver-pkg", "8999999999999999.99999999.99999999999")["decision"],
+        big_pol.assess("npm", "huge-ver-pkg", "999999999999999.0.0")["decision"],
         "block"
     );
-    assert_eq!(big_pol.assess("npm", "huge-ver-pkg", "1.0.0")["decision"], "unknown");
+    assert_eq!(
+        big_pol.assess(
+            "npm",
+            "huge-ver-pkg",
+            "8999999999999999.99999999.99999999999"
+        )["decision"],
+        "block"
+    );
+    assert_eq!(
+        big_pol.assess("npm", "huge-ver-pkg", "1.0.0")["decision"],
+        "unknown"
+    );
     let big_range_pol = Policy::from_payload(payload(
         github_records(&gh_doc("GHSA-BIG", ">= 999999999999999.0.0")),
         1,
     ))
     .unwrap();
-    assert_eq!(big_range_pol.assess("npm", "fixture", "999999999999999.0.0")["decision"], "block");
-    assert_eq!(big_range_pol.assess("npm", "fixture", "999999999999999.0.1")["decision"], "block");
-    assert_eq!(big_range_pol.assess("npm", "fixture", "999999999999998.9.9")["decision"], "unknown");
+    assert_eq!(
+        big_range_pol.assess("npm", "fixture", "999999999999999.0.0")["decision"],
+        "block"
+    );
+    assert_eq!(
+        big_range_pol.assess("npm", "fixture", "999999999999999.0.1")["decision"],
+        "block"
+    );
+    assert_eq!(
+        big_range_pol.assess("npm", "fixture", "999999999999998.9.9")["decision"],
+        "unknown"
+    );
 
     // Signing, tamper detection, wrong key, persistent rollback & sequence reuse
     let dir = TempDir::new().unwrap();
@@ -195,21 +284,37 @@ fn package_intelligence_matching_versions_signing_and_rollback() {
     // Re-installing identical signed bytes succeeds via fast-path without altering file.
     restarted.install(&signed2).unwrap();
     assert_eq!(fs::read(&store_path).unwrap(), before);
-    assert!(restarted.install(&signed1).unwrap_err().contains("rollback"));
-    assert!(restarted.install(&sign(&payload(vec![], 3), &wrong).unwrap()).is_err());
+    assert!(restarted
+        .install(&signed1)
+        .unwrap_err()
+        .contains("rollback"));
+    assert!(restarted
+        .install(&sign(&payload(vec![], 3), &wrong).unwrap())
+        .is_err());
     let reused_seq = sign(
-        &payload(datadog_records(&json!({"fixture": null}), "npm").unwrap(), 2),
+        &payload(
+            datadog_records(&json!({"fixture": null}), "npm").unwrap(),
+            2,
+        ),
         &key,
     )
     .unwrap();
-    assert!(restarted.install(&reused_seq).unwrap_err().contains("sequence reused"));
+    assert!(restarted
+        .install(&reused_seq)
+        .unwrap_err()
+        .contains("sequence reused"));
     assert_eq!(fs::read(&store_path).unwrap(), before);
     assert_eq!(restarted.policy.as_ref().unwrap().sequence(), 2);
 
     // Provision key pinning & channel bootstrap floor
     let prov_dir = dir.path().join("prov");
     provision(&prov_dir, &signed1, pub_bytes).unwrap();
-    assert!(provision(&prov_dir, &sign(&payload(vec![], 2), &wrong).unwrap(), wrong.verifying_key().to_bytes()).is_err());
+    assert!(provision(
+        &prov_dir,
+        &sign(&payload(vec![], 2), &wrong).unwrap(),
+        wrong.verifying_key().to_bytes()
+    )
+    .is_err());
 
     let chan_dir = dir.path().join("chan");
     let channel = json!({
@@ -218,7 +323,11 @@ fn package_intelligence_matching_versions_signing_and_rollback() {
         "public_key": base64::engine::general_purpose::STANDARD.encode(pub_bytes),
         "minimum_sequence": 2,
     });
-    assert!(bootstrap_with_fetcher(&channel, &chan_dir, |_| Ok(signed1.clone())).unwrap_err().contains("floor"));
+    assert!(
+        bootstrap_with_fetcher(&channel, &chan_dir, |_| Ok(signed1.clone()))
+            .unwrap_err()
+            .contains("floor")
+    );
     assert!(!chan_dir.join("public.key").exists());
     bootstrap_with_fetcher(&channel, &chan_dir, |_| Ok(signed2.clone())).unwrap();
     assert_eq!(fs::read(chan_dir.join("public.key")).unwrap(), pub_bytes);
@@ -396,12 +505,24 @@ fn registry_firewall_filtering_tiers_exceptions_and_http_guards() {
             "https://registry.npmjs.org/mixed/-/mixed-1.0.0.tgz",
         )
         .unwrap();
-    let restarted = Firewall::new(store.clone(), vec![b'x'; 32], Some(upstream.clone()), None, None);
+    let restarted = Firewall::new(
+        store.clone(),
+        vec![b'x'; 32],
+        Some(upstream.clone()),
+        None,
+        None,
+    );
     assert_eq!(restarted.resolve(&link).unwrap()["version"], "1.0.0");
     assert!(restarted
         .resolve(&link.replace("mixed-1.0.0.tgz", "other.tgz"))
         .is_err());
-    let wrong_secret = Firewall::new(store.clone(), vec![b'y'; 32], Some(upstream.clone()), None, None);
+    let wrong_secret = Firewall::new(
+        store.clone(),
+        vec![b'y'; 32],
+        Some(upstream.clone()),
+        None,
+        None,
+    );
     assert!(wrong_secret.resolve(&link).is_err());
 
     // Live RegistryServer HTTP tests
@@ -410,7 +531,15 @@ fn registry_firewall_filtering_tiers_exceptions_and_http_guards() {
     let agent = ureq::AgentBuilder::new().try_proxy_from_env(false).build();
 
     // Dist-tag moves back from confirmed 1.2.0 and reported 1.1.0 to clean 1.0.0
-    let doc: Value = serde_json::from_str(&agent.get(&format!("{base}/npm/mixed")).call().unwrap().into_string().unwrap()).unwrap();
+    let doc: Value = serde_json::from_str(
+        &agent
+            .get(&format!("{base}/npm/mixed"))
+            .call()
+            .unwrap()
+            .into_string()
+            .unwrap(),
+    )
+    .unwrap();
     assert_eq!(doc["dist-tags"], json!({"latest": "1.0.0"}));
     assert!(doc["versions"]["1.1.0"]["deprecated"]
         .as_str()
@@ -423,7 +552,11 @@ fn registry_firewall_filtering_tiers_exceptions_and_http_guards() {
 
     // Refusal endpoints return 403 with exact error codes
     let r11 = agent
-        .get(doc["versions"]["1.1.0"]["dist"]["tarball"].as_str().unwrap())
+        .get(
+            doc["versions"]["1.1.0"]["dist"]["tarball"]
+                .as_str()
+                .unwrap(),
+        )
         .call();
     match r11 {
         Err(ureq::Error::Status(403, resp)) => {
@@ -433,7 +566,11 @@ fn registry_firewall_filtering_tiers_exceptions_and_http_guards() {
         other => panic!("Expected 403 reported, got {other:?}"),
     }
     let r12 = agent
-        .get(doc["versions"]["1.2.0"]["dist"]["tarball"].as_str().unwrap())
+        .get(
+            doc["versions"]["1.2.0"]["dist"]["tarball"]
+                .as_str()
+                .unwrap(),
+        )
         .call();
     match r12 {
         Err(ureq::Error::Status(403, resp)) => {
@@ -453,16 +590,24 @@ fn registry_firewall_filtering_tiers_exceptions_and_http_guards() {
         assert!(matches!(res, Err(ureq::Error::Status(400, _))), "hdr={hdr}");
     }
     assert!(matches!(
-        agent.post(&format!("{base}/npm/mixed")).send_bytes(b"publish"),
+        agent
+            .post(&format!("{base}/npm/mixed"))
+            .send_bytes(b"publish"),
         Err(ureq::Error::Status(501, _))
     ));
 
     // Exact reported release exception works without restart; confirmed never bypassed
     exc.change("allow", "npm", "mixed", "1.1.0").unwrap();
     assert!(fw.verdict("npm", "mixed", Some("1.1.0"))["refused"].is_null());
-    assert_eq!(fw.verdict("PyPI", "mixed", Some("1.1.0"))["refused"], "reported");
+    assert_eq!(
+        fw.verdict("PyPI", "mixed", Some("1.1.0"))["refused"],
+        "reported"
+    );
     exc.change("allow", "npm", "mixed", "1.2.0").unwrap();
-    assert_eq!(fw.verdict("npm", "mixed", Some("1.2.0"))["refused"], "confirmed");
+    assert_eq!(
+        fw.verdict("npm", "mixed", Some("1.2.0"))["refused"],
+        "confirmed"
+    );
 
     // Firewall events recorded only for refusals
     let evs = firewall_events(dir.path(), 50);
@@ -470,7 +615,15 @@ fn registry_firewall_filtering_tiers_exceptions_and_http_guards() {
     assert!(evs.iter().any(|e| e["version"] == "1.2.0"));
 
     // Status endpoint
-    let st: Value = serde_json::from_str(&agent.get(&format!("{base}/status")).call().unwrap().into_string().unwrap()).unwrap();
+    let st: Value = serde_json::from_str(
+        &agent
+            .get(&format!("{base}/status"))
+            .call()
+            .unwrap()
+            .into_string()
+            .unwrap(),
+    )
+    .unwrap();
     assert_eq!(st["available"], true);
     assert_eq!(st["stale"], false);
 
@@ -501,7 +654,10 @@ fn package_routing_reversibility_and_safety() {
     edited.push_str("fund=false\n");
     fs::write(&cfg, edited).unwrap();
     disable(&home, &state).unwrap();
-    assert_eq!(fs::read_to_string(&cfg).unwrap(), format!("{original}fund=false\n"));
+    assert_eq!(
+        fs::read_to_string(&cfg).unwrap(),
+        format!("{original}fund=false\n")
+    );
 
     // Created .npmrc is cleanly deleted on disable
     let dir2 = TempDir::new().unwrap();
@@ -511,10 +667,16 @@ fn package_routing_reversibility_and_safety() {
     assert!(!dir2.path().join(".npmrc").exists());
 
     // Custom registry or global authToken refused
-    for existing in ["registry=https://private.example/\n", "_authToken=synthetic-secret\n"] {
+    for existing in [
+        "registry=https://private.example/\n",
+        "_authToken=synthetic-secret\n",
+    ] {
         fs::write(dir2.path().join(".npmrc"), existing).unwrap();
         assert!(enable(dir2.path(), &st2).is_err());
-        assert_eq!(fs::read_to_string(dir2.path().join(".npmrc")).unwrap(), existing);
+        assert_eq!(
+            fs::read_to_string(dir2.path().join(".npmrc")).unwrap(),
+            existing
+        );
     }
 
     // Edited block refuses silent disable; symlink refuses enable

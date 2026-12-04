@@ -32,11 +32,7 @@ impl Default for ContentClassifier {
 }
 
 impl ContentClassifier {
-    pub fn new(
-        capacity: usize,
-        ttl: f64,
-        clock: Option<MonotonicClock>,
-    ) -> Result<Self, String> {
+    pub fn new(capacity: usize, ttl: f64, clock: Option<MonotonicClock>) -> Result<Self, String> {
         if capacity < 1 || ttl <= 0.0 || !ttl.is_finite() {
             return Err("Invalid classifier bounds".into());
         }
@@ -78,7 +74,9 @@ impl ContentClassifier {
                     state.order.remove(pos);
                 }
             }
-            state.entries.insert(digest, (now + self.ttl, labels.clone()));
+            state
+                .entries
+                .insert(digest, (now + self.ttl, labels.clone()));
             state.order.push_back(digest);
             while state.entries.len() > self.capacity {
                 if let Some(oldest) = state.order.pop_front() {

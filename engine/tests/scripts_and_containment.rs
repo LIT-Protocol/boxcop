@@ -91,7 +91,11 @@ fn proxy_http_get(proxy_port: u16, token: Option<&str>, target_url: &str) -> (u1
         .nth(1)
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
-    let body = raw.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("").to_string();
+    let body = raw
+        .split_once("\r\n\r\n")
+        .map(|(_, b)| b)
+        .unwrap_or("")
+        .to_string();
     (code, body)
 }
 
@@ -99,7 +103,9 @@ fn proxy_http_get(proxy_port: u16, token: Option<&str>, target_url: &str) -> (u1
 fn script_routing_coexists_with_registry_routing_and_rejects_unsafe_paths() {
     let dir = TempDir::new().unwrap();
     let state = dir.path().join("state");
-    let shell = Path::new("/Users/a/Library/Application Support/BoxCop/script-protection/boxcop-script-shell");
+    let shell = Path::new(
+        "/Users/a/Library/Application Support/BoxCop/script-protection/boxcop-script-shell",
+    );
 
     for original in ["", "audit=false", "audit=false\n"] {
         let home = dir.path().join(format!("h-{}", original.len()));
@@ -108,7 +114,13 @@ fn script_routing_coexists_with_registry_routing_and_rejects_unsafe_paths() {
         package_routing::enable(&home, &state).unwrap();
         enable_routing(&home, &state, shell).unwrap();
         enable_routing(&home, &state, shell).unwrap();
-        assert_eq!(fs::read_to_string(home.join(".npmrc")).unwrap().matches(BEGIN).count(), 1);
+        assert_eq!(
+            fs::read_to_string(home.join(".npmrc"))
+                .unwrap()
+                .matches(BEGIN)
+                .count(),
+            1
+        );
         assert_eq!(routing_status(&home, shell).unwrap(), (true, true));
         assert!(package_routing::status(&home).unwrap().configured);
         disable_routing(&home, &state).unwrap();
@@ -128,9 +140,20 @@ fn script_routing_coexists_with_registry_routing_and_rejects_unsafe_paths() {
     assert!(!h2.join(".npmrc").exists());
 
     // Wrapper & profile quote unusual paths properly
-    let w = wrapper(Path::new("/Users/o'brien/Library/Application Support/BoxCop/script-protection"), PORT, REGISTRY_PORT);
-    assert!(w.contains("D='/Users/o'\\''brien/Library/Application Support/BoxCop/script-protection'"));
-    let prof = profile(Path::new("/Users/a\"b"), Path::new("/Users/a\"b/state"), PORT, REGISTRY_PORT);
+    let w = wrapper(
+        Path::new("/Users/o'brien/Library/Application Support/BoxCop/script-protection"),
+        PORT,
+        REGISTRY_PORT,
+    );
+    assert!(
+        w.contains("D='/Users/o'\\''brien/Library/Application Support/BoxCop/script-protection'")
+    );
+    let prof = profile(
+        Path::new("/Users/a\"b"),
+        Path::new("/Users/a\"b/state"),
+        PORT,
+        REGISTRY_PORT,
+    );
     assert!(prof.contains("(literal \"/Users/a\\\"b/.npmrc\")"));
     assert!(prof.contains("(deny network*)"));
 }
@@ -148,7 +171,13 @@ fn guard_destination_scoping_exceptions_private_rejection_and_proxy() {
         Some("/work/app"),
         Some("Claude Code".to_string()),
     );
-    let other = guard.register(Some("left-pad"), Some("1.0.0"), Some("postinstall"), Some("/work/app"), None);
+    let other = guard.register(
+        Some("left-pad"),
+        Some("1.0.0"),
+        Some("postinstall"),
+        Some("/work/app"),
+        None,
+    );
 
     assert!(guard.decide(Some(&other), "registry.npmjs.org", 443));
     assert!(guard.decide(Some(&electron), "GitHub.com.", 443));
@@ -167,25 +196,49 @@ fn guard_destination_scoping_exceptions_private_rejection_and_proxy() {
         .collect();
     assert_eq!(logged.len(), 1);
     assert_eq!(logged[0].get("count").and_then(|v| v.as_i64()), Some(2));
-    assert_eq!(logged[0].get("agent").and_then(|v| v.as_str()), Some("Claude Code"));
+    assert_eq!(
+        logged[0].get("agent").and_then(|v| v.as_str()),
+        Some("Claude Code")
+    );
 
     // Narrow persistent revocable exceptions
     assert!(!guard.decide(Some(&other), "downloads.example", 443));
-    guard.change("allow", "left-pad", "Downloads.Example").unwrap();
+    guard
+        .change("allow", "left-pad", "Downloads.Example")
+        .unwrap();
     assert!(guard.decide(Some(&other), "downloads.example", 443));
     let reloaded = Guard::new(dir.path(), false, vec![80, 443], None);
-    let lp2 = reloaded.register(Some("left-pad"), Some("2.0.0"), Some("install"), Some("/work/app"), None);
+    let lp2 = reloaded.register(
+        Some("left-pad"),
+        Some("2.0.0"),
+        Some("install"),
+        Some("/work/app"),
+        None,
+    );
     assert!(reloaded.decide(Some(&lp2), "downloads.example", 443));
-    reloaded.change("revoke", "left-pad", "downloads.example").unwrap();
-    assert!(!Guard::new(dir.path(), false, vec![80, 443], None).decide(Some(&lp2), "downloads.example", 443));
+    reloaded
+        .change("revoke", "left-pad", "downloads.example")
+        .unwrap();
+    assert!(!Guard::new(dir.path(), false, vec![80, 443], None).decide(
+        Some(&lp2),
+        "downloads.example",
+        443
+    ));
 
-    for (pkg, host) in [("Not A Package", "downloads.example"), ("left-pad", "not a host"), ("left-pad", "*")] {
+    for (pkg, host) in [
+        ("Not A Package", "downloads.example"),
+        ("left-pad", "not a host"),
+        ("left-pad", "*"),
+    ] {
         assert!(guard.change("allow", pkg, host).is_err());
     }
 
     // Private addresses refused by default
     for host in ["127.0.0.1", "10.0.0.1", "169.254.169.254", "::1"] {
-        assert!(guard.address(host, 443).is_err(), "Should block private {host}");
+        assert!(
+            guard.address(host, 443).is_err(),
+            "Should block private {host}"
+        );
     }
     assert!(Guard::new(dir.path(), true, vec![80, 443], None)
         .address("127.0.0.1", 443)
@@ -196,7 +249,13 @@ fn guard_destination_scoping_exceptions_private_rejection_and_proxy() {
     let p_dir = TempDir::new().unwrap();
     let p_guard = Arc::new(Guard::new(p_dir.path(), true, vec![receiver.port], None));
     let proxy = ProxyServer::start(p_guard.clone(), 0).unwrap();
-    let run_tok = p_guard.register(Some("fixture"), Some("1.0.0"), Some("postinstall"), Some("/work/app"), None);
+    let run_tok = p_guard.register(
+        Some("fixture"),
+        Some("1.0.0"),
+        Some("postinstall"),
+        Some("/work/app"),
+        None,
+    );
 
     let (c1, b1) = proxy_http_get(
         proxy.port,
@@ -232,12 +291,19 @@ fn guard_destination_scoping_exceptions_private_rejection_and_proxy() {
     .unwrap();
     let mut resp_buf = [0u8; 4096];
     let n = tunnel.read(&mut resp_buf).unwrap();
-    assert!(std::str::from_utf8(&resp_buf[..n]).unwrap().starts_with("HTTP/1.1 200"));
-    tunnel.write_all(b"GET /through-tunnel HTTP/1.0\r\n\r\n").unwrap();
+    assert!(std::str::from_utf8(&resp_buf[..n])
+        .unwrap()
+        .starts_with("HTTP/1.1 200"));
+    tunnel
+        .write_all(b"GET /through-tunnel HTTP/1.0\r\n\r\n")
+        .unwrap();
     let mut body = String::new();
     let _ = tunnel.read_to_string(&mut body);
     assert!(body.ends_with("ok"));
-    assert_eq!(*receiver.hits.lock().unwrap(), vec!["/artifact?x=1", "/through-tunnel"]);
+    assert_eq!(
+        *receiver.hits.lock().unwrap(),
+        vec!["/artifact?x=1", "/through-tunnel"]
+    );
 
     proxy.shutdown();
 
@@ -278,20 +344,44 @@ fn containment_profile_host_parsing_and_real_sandbox_effects() {
         "/Users/example/Library/Keychains",
         "/Users/example/Library/LaunchAgents",
     ] {
-        assert!(prof.contains(&format!("\"{path}\"")), "Missing {path} in run_profile");
+        assert!(
+            prof.contains(&format!("\"{path}\"")),
+            "Missing {path} in run_profile"
+        );
     }
 
-    for bad in ["", "localhost", "http://example.com", "example.com:0", "example.com:port", "exa mple.com", "*.example.com"] {
+    for bad in [
+        "",
+        "localhost",
+        "http://example.com",
+        "example.com:0",
+        "example.com:port",
+        "exa mple.com",
+        "*.example.com",
+    ] {
         assert!(parse_host(bad).is_err(), "Should reject {bad}");
     }
-    assert_eq!(parse_host("Example.COM").unwrap(), ("example.com".to_string(), None));
-    assert_eq!(parse_host("example.com:8443").unwrap(), ("example.com".to_string(), Some(8443)));
+    assert_eq!(
+        parse_host("Example.COM").unwrap(),
+        ("example.com".to_string(), None)
+    );
+    assert_eq!(
+        parse_host("example.com:8443").unwrap(),
+        ("example.com".to_string(), Some(8443))
+    );
 
     if !sandbox_available() {
         return;
     }
 
-    let root = fs::canonicalize(tempfile::Builder::new().prefix("bc-cnt-").tempdir_in("/tmp").unwrap().keep()).unwrap();
+    let root = fs::canonicalize(
+        tempfile::Builder::new()
+            .prefix("bc-cnt-")
+            .tempdir_in("/tmp")
+            .unwrap()
+            .keep(),
+    )
+    .unwrap();
     let home = root.join("home");
     let state = root.join("state");
     let work = root.join("work");
@@ -334,16 +424,26 @@ fn containment_profile_host_parsing_and_real_sandbox_effects() {
     };
 
     // Benign work & exit code passthrough
-    let (code, output) = run_sh("cat \"$HOME/notes.txt\"; echo built > \"$WORK/result.txt\"; exit 7", &[], false);
+    let (code, output) = run_sh(
+        "cat \"$HOME/notes.txt\"; echo built > \"$WORK/result.txt\"; exit 7",
+        &[],
+        false,
+    );
     assert_eq!(code, 7);
     assert_eq!(output, "ordinary file");
-    assert_eq!(fs::read_to_string(work.join("result.txt")).unwrap(), "built\n");
+    assert_eq!(
+        fs::read_to_string(work.join("result.txt")).unwrap(),
+        "built\n"
+    );
 
     // Persistence write blocked
     let (code, output) = run_sh("echo PLANTED >> \"$HOME/.zshrc\"", &[], false);
     assert_ne!(code, 0);
     assert!(output.contains("Operation not permitted"));
-    assert_eq!(fs::read_to_string(home.join(".zshrc")).unwrap(), "# original\n");
+    assert_eq!(
+        fs::read_to_string(home.join(".zshrc")).unwrap(),
+        "# original\n"
+    );
 
     // Credential read blocked
     let (code, output) = run_sh("cat \"$HOME/.aws/credentials\"", &[], false);
@@ -364,7 +464,10 @@ fn containment_profile_host_parsing_and_real_sandbox_effects() {
     let rows = EventLog::new(state.join("blocked-connections.json")).read();
     assert_eq!(rows.len(), 1);
     let evs = containment_events(&rows, 10);
-    assert_eq!(evs[0]["policy_ids"], serde_json::json!(["contained-run-network"]));
+    assert_eq!(
+        evs[0]["policy_ids"],
+        serde_json::json!(["contained-run-network"])
+    );
 
     let hosts = vec![format!("127.0.0.1:{}", allowed_srv.port)];
     let (c_ok, out_ok) = run_sh(
@@ -380,11 +483,17 @@ fn containment_profile_host_parsing_and_real_sandbox_effects() {
         &hosts,
         true,
     );
-    assert!(!out_other.contains("OTHER_SERVER_BODY") && out_other.contains("BOXCOP_CONTAINED_RUN_NETWORK"));
+    assert!(
+        !out_other.contains("OTHER_SERVER_BODY")
+            && out_other.contains("BOXCOP_CONTAINED_RUN_NETWORK")
+    );
 
     // Bypassing proxy is blocked by sandbox
     let (c_direct, out_direct) = run_sh(
-        &format!("curl -s -S -m 5 --noproxy '*' http://127.0.0.1:{}/", allowed_srv.port),
+        &format!(
+            "curl -s -S -m 5 --noproxy '*' http://127.0.0.1:{}/",
+            allowed_srv.port
+        ),
         &hosts,
         true,
     );

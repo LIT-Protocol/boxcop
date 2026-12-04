@@ -5,7 +5,9 @@
 
 use crate::package_feed::{collect, CollectOptions, LiveFetcher};
 use base64::Engine as _;
-use boxcop_engine::fs_util::{atomic_write, flock_exclusive, flock_unlock, parse_timestamp, private_directory};
+use boxcop_engine::fs_util::{
+    atomic_write, flock_exclusive, flock_unlock, parse_timestamp, private_directory,
+};
 use boxcop_engine::http_util::{read_http_request, wake_loopback, write_http_response};
 use boxcop_engine::json_util::canonical;
 use boxcop_engine::package_intelligence::{
@@ -63,9 +65,18 @@ pub fn active_blocks(
     let mut map = HashMap::new();
     for row in policy.records() {
         let is_block = row.disposition == DispositionKind::Block;
-        let withdrawn = row.withdrawn.as_deref().map(|s| !s.is_empty()).unwrap_or(false);
+        let withdrawn = row
+            .withdrawn
+            .as_deref()
+            .map(|s| !s.is_empty())
+            .unwrap_or(false);
         if is_block && !withdrawn {
-            let key = (row.source, row.id.as_ref(), row.ecosystem, row.name.as_ref());
+            let key = (
+                row.source,
+                row.id.as_ref(),
+                row.ecosystem,
+                row.name.as_ref(),
+            );
             map.insert(key, row);
         }
     }
@@ -126,7 +137,10 @@ pub fn review_changes(previous: Option<&Policy>, candidate: &Policy) -> Value {
             .filter(|r| r.source == source)
             .count();
         if before > 0 && (after as f64) < (before as f64) * 0.8 {
-            reasons.push(format!("Source record count collapsed: {}", source.as_str()));
+            reasons.push(format!(
+                "Source record count collapsed: {}",
+                source.as_str()
+            ));
         }
     }
     json!({
@@ -214,7 +228,11 @@ impl Publisher {
     }
 
     pub fn release(&self, digest: &str) -> Result<Release, String> {
-        if digest.len() != 64 || !digest.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        if digest.len() != 64
+            || !digest
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
             return Err("Invalid candidate digest".into());
         }
         let dir = self.directory.join("candidates").join(digest);
@@ -252,19 +270,16 @@ impl Publisher {
                 .map(|c| c.directory.clone())
                 .unwrap_or_else(|| self.directory.join("initial-source-state"));
             let last_full = if current.is_some() {
-                let raw = fs::read(source_state.join("publisher.json")).map_err(|e| e.to_string())?;
+                let raw =
+                    fs::read(source_state.join("publisher.json")).map_err(|e| e.to_string())?;
                 let val: Value = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
                 val.get("last_full").and_then(|v| v.as_f64()).unwrap_or(0.0)
             } else {
                 0.0
             };
             let full = full_flag || (unix_now() - last_full > 7.0 * 86_400.0);
-            let (records, sources, github) = collector(
-                &source_state,
-                token,
-                full,
-                &self.directory.join("ingest"),
-            )?;
+            let (records, sources, github) =
+                collector(&source_state, token, full, &self.directory.join("ingest"))?;
             let src_obj = sources
                 .as_object()
                 .ok_or_else(|| "Required source is missing".to_string())?;
@@ -411,7 +426,8 @@ impl Publisher {
             let candidate = self.stage(collector, token.as_deref(), false)?;
             let sha = candidate["sha256"].as_str().unwrap_or("");
             if candidate["requires_review"].as_bool() == Some(true) {
-                self.state.lock().unwrap().error = Some(format!("Candidate held for review: {sha}"));
+                self.state.lock().unwrap().error =
+                    Some(format!("Candidate held for review: {sha}"));
             } else {
                 self.promote(sha, false)?;
             }

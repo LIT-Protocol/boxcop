@@ -86,10 +86,7 @@ pub fn atomic_write(path: &Path, data: &[u8]) -> io::Result<()> {
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     private_directory(parent)?;
-    let name = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("tmp");
+    let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("tmp");
     let tmp_name = format!(".{name}.{}", random_hex(8));
     let tmp_path = parent.join(&tmp_name);
     let c_tmp = CString::new(tmp_path.as_os_str().as_bytes())
@@ -141,7 +138,8 @@ pub fn open_root(path: &Path) -> Result<OwnedFd, io::Error> {
             ));
         }
     }
-    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+    let flags =
+        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
     let root_c = CString::new("/").unwrap();
     let raw = unsafe { libc::open(root_c.as_ptr(), flags) };
     if raw < 0 {
@@ -172,7 +170,12 @@ pub fn open_root(path: &Path) -> Result<OwnedFd, io::Error> {
 }
 
 /// Open a file/directory relative to a directory fd using `openat`.
-pub fn openat_raw(dir_fd: RawFd, name: &str, flags: libc::c_int, mode: libc::mode_t) -> io::Result<OwnedFd> {
+pub fn openat_raw(
+    dir_fd: RawFd,
+    name: &str,
+    flags: libc::c_int,
+    mode: libc::mode_t,
+) -> io::Result<OwnedFd> {
     let c_name = CString::new(name.as_bytes())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in name"))?;
     let raw = unsafe { libc::openat(dir_fd, c_name.as_ptr(), flags, mode as libc::c_uint) };
@@ -197,7 +200,14 @@ pub fn fstatat_nofollow(dir_fd: RawFd, name: &str) -> io::Result<libc::stat> {
     let c_name = CString::new(name.as_bytes())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in name"))?;
     let mut info: libc::stat = unsafe { std::mem::zeroed() };
-    let rc = unsafe { libc::fstatat(dir_fd, c_name.as_ptr(), &mut info, libc::AT_SYMLINK_NOFOLLOW) };
+    let rc = unsafe {
+        libc::fstatat(
+            dir_fd,
+            c_name.as_ptr(),
+            &mut info,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
     if rc < 0 {
         Err(io::Error::last_os_error())
     } else {
@@ -335,7 +345,11 @@ pub fn shlex_split_posix(input: &str) -> Result<Vec<String>, String> {
 
 /// POSIX `shlex.shlex(input, posix=True, punctuation_chars=punct)` with `whitespace_split=True`
 /// and custom `whitespace` (matching `server/supply_chain.py`).
-pub fn shlex_tokenize(input: &str, whitespace: &str, punctuation_chars: &str) -> Result<Vec<String>, String> {
+pub fn shlex_tokenize(
+    input: &str,
+    whitespace: &str,
+    punctuation_chars: &str,
+) -> Result<Vec<String>, String> {
     let mut tokens = Vec::new();
     let mut current = String::new();
     let mut in_token = false;
@@ -451,7 +465,10 @@ pub fn shlex_quote(s: &str) -> String {
     }
     let safe = s.bytes().all(|b| {
         b.is_ascii_alphanumeric()
-            || matches!(b, b'_' | b'@' | b'%' | b'+' | b'=' | b':' | b',' | b'.' | b'/' | b'-')
+            || matches!(
+                b,
+                b'_' | b'@' | b'%' | b'+' | b'=' | b':' | b',' | b'.' | b'/' | b'-'
+            )
     });
     if safe {
         s.to_string()

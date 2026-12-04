@@ -194,9 +194,7 @@ impl Engine {
             "block" => 2,
             _ => 0,
         };
-        let strongest = matches
-            .iter()
-            .max_by_key(|item| (strength(item.1), item.2));
+        let strongest = matches.iter().max_by_key(|item| (strength(item.1), item.2));
         let action = strongest.map(|s| s.1).unwrap_or("allow");
 
         let sanitized_full = sanitize_metadata(&event.content, false);
@@ -293,14 +291,14 @@ impl Engine {
                     .iter()
                     .all(|p| matches!(p.as_str(), "remote-shell" | "download-then-exec"));
                 let all_printable = display.chars().all(|c| c == '\n' || is_python_printable(c));
-                let fingerprint = if scoped && display == raw_cmd && all_printable && only_exec_rules
-                {
-                    let identity = json!([event, raw_cmd, sorted_policies]);
-                    let encoded = canonical(&identity)?;
-                    Some(hex::encode(Sha256::digest(&encoded)))
-                } else {
-                    None
-                };
+                let fingerprint =
+                    if scoped && display == raw_cmd && all_printable && only_exec_rules {
+                        let identity = json!([event, raw_cmd, sorted_policies]);
+                        let encoded = canonical(&identity)?;
+                        Some(hex::encode(Sha256::digest(&encoded)))
+                    } else {
+                        None
+                    };
                 self.store
                     .save(&mut record, Some(&display), fingerprint.as_deref())?;
                 return Ok(record);

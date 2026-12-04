@@ -9,9 +9,7 @@ use boxcop_tools::github_package_feed::update as github_feed_update;
 use boxcop_tools::package_feed::{
     github_sync, modification_key, openssf_export, openssf_sync, FeedFetcher,
 };
-use boxcop_tools::package_publisher::{
-    CollectorFn, Publisher, PublisherServer, REQUIRED_SOURCES,
-};
+use boxcop_tools::package_publisher::{CollectorFn, Publisher, PublisherServer, REQUIRED_SOURCES};
 use ed25519_dalek::SigningKey;
 use rand::rngs::OsRng;
 use serde_json::{json, Value};
@@ -26,18 +24,20 @@ use zip::write::SimpleFileOptions;
 use zip::ZipWriter;
 
 fn make_collector(manifest: Value) -> Box<CollectorFn> {
-    Box::new(move |_state_dir: &Path, _token: Option<&str>, _full: bool, _cp: &Path| {
-        let rows = datadog_records(&manifest, "npm")?;
-        let mut sources = serde_json::Map::new();
-        for name in REQUIRED_SOURCES {
-            sources.insert((*name).to_string(), json!({"fetched_at": now_iso_utc()}));
-        }
-        Ok((
-            rows,
-            Value::Object(sources),
-            json!({"cursor": now_iso_utc(), "documents": {}}),
-        ))
-    })
+    Box::new(
+        move |_state_dir: &Path, _token: Option<&str>, _full: bool, _cp: &Path| {
+            let rows = datadog_records(&manifest, "npm")?;
+            let mut sources = serde_json::Map::new();
+            for name in REQUIRED_SOURCES {
+                sources.insert((*name).to_string(), json!({"fetched_at": now_iso_utc()}));
+            }
+            Ok((
+                rows,
+                Value::Object(sources),
+                json!({"cursor": now_iso_utc(), "documents": {}}),
+            ))
+        },
+    )
 }
 
 fn gh_doc(id: &str, withdrawn: Option<&str>) -> Value {
@@ -172,7 +172,10 @@ fn github_sync_pagination_withdrawals_checkpoints_and_osv_deltas() {
     let res = github_sync(Some(&previous), &GhFetcher(calls.clone()), None, None).unwrap();
     let seen = calls.lock().unwrap();
     assert_eq!(seen.len(), 5);
-    assert_eq!(seen[1].get("after").map(|s| s.as_str()), Some("opaque-cursor"));
+    assert_eq!(
+        seen[1].get("after").map(|s| s.as_str()),
+        Some("opaque-cursor")
+    );
     assert!(res["documents"]["GHSA-old"]["withdrawn_at"].is_string());
 
     // Interrupted sync resumes from saved checkpoint page
@@ -200,7 +203,13 @@ fn github_sync_pagination_withdrawals_checkpoints_and_osv_deltas() {
             })
         }
     }
-    assert!(github_sync(None, &InterruptedFetcher, None, Some(&cp_dir.path().join("cp"))).is_err());
+    assert!(github_sync(
+        None,
+        &InterruptedFetcher,
+        None,
+        Some(&cp_dir.path().join("cp"))
+    )
+    .is_err());
 
     let resumed_calls = Arc::new(Mutex::new(Vec::new()));
     struct ResumedFetcher(Arc<Mutex<Vec<HashMap<String, String>>>>);
@@ -231,7 +240,9 @@ fn github_sync_pagination_withdrawals_checkpoints_and_osv_deltas() {
     )
     .unwrap();
     assert_eq!(
-        resumed_calls.lock().unwrap()[0].get("after").map(|s| s.as_str()),
+        resumed_calls.lock().unwrap()[0]
+            .get("after")
+            .map(|s| s.as_str()),
         Some("resume")
     );
 
@@ -259,7 +270,11 @@ fn github_sync_pagination_withdrawals_checkpoints_and_osv_deltas() {
             } else if url.ends_with("PyPI/modified_id.csv") {
                 b"2026-01-01T00:00:00Z,MAL-2026-2\n".to_vec()
             } else {
-                canonical(&osv_doc("2026-01-02T00:00:00Z", Some("2026-01-02T00:00:00Z"))).unwrap()
+                canonical(&osv_doc(
+                    "2026-01-02T00:00:00Z",
+                    Some("2026-01-02T00:00:00Z"),
+                ))
+                .unwrap()
             };
             Ok(DownloadResponse {
                 body,
@@ -267,14 +282,30 @@ fn github_sync_pagination_withdrawals_checkpoints_and_osv_deltas() {
             })
         }
     }
-    let delta = openssf_sync(Some(&cached), &OsvDeltaFetcher(osv_calls.clone()), &HashSet::new(), None).unwrap();
+    let delta = openssf_sync(
+        Some(&cached),
+        &OsvDeltaFetcher(osv_calls.clone()),
+        &HashSet::new(),
+        None,
+    )
+    .unwrap();
     assert_eq!(osv_calls.lock().unwrap().len(), 3);
-    assert!(!osv_calls.lock().unwrap().iter().any(|u| u.ends_with(".zip")));
+    assert!(!osv_calls
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|u| u.ends_with(".zip")));
     assert!(delta["npm"]["MAL-2026-1"]["rows"][0]["withdrawn"].is_string());
 
     osv_calls.lock().unwrap().clear();
     let rev_set: HashSet<String> = ["MAL-2026-1".to_string()].into_iter().collect();
-    let _ = openssf_sync(Some(&delta), &OsvDeltaFetcher(osv_calls.clone()), &rev_set, None).unwrap();
+    let _ = openssf_sync(
+        Some(&delta),
+        &OsvDeltaFetcher(osv_calls.clone()),
+        &rev_set,
+        None,
+    )
+    .unwrap();
     assert_eq!(osv_calls.lock().unwrap().len(), 3);
 }
 
@@ -295,13 +326,23 @@ fn publisher_staging_review_promotion_serving_concurrency_and_github_feed() {
         agent.get(&format!("{base}/readyz")).call(),
         Err(ureq::Error::Status(503, _))
     ));
-    assert_eq!(agent.get(&format!("{base}/healthz")).call().unwrap().status(), 200);
+    assert_eq!(
+        agent
+            .get(&format!("{base}/healthz"))
+            .call()
+            .unwrap()
+            .status(),
+        200
+    );
 
     // Baseline requires explicit approval
     let cand1 = publisher.stage(base_col.as_ref(), None, false).unwrap();
     assert_eq!(cand1["requires_review"], true);
     let sha1 = cand1["sha256"].as_str().unwrap();
-    assert!(publisher.promote(sha1, false).unwrap_err().contains("approval"));
+    assert!(publisher
+        .promote(sha1, false)
+        .unwrap_err()
+        .contains("approval"));
     assert!(matches!(
         agent.get(&format!("{base}/v1/policy.json")).call(),
         Err(ureq::Error::Status(503, _))
@@ -318,7 +359,14 @@ fn publisher_staging_review_promotion_serving_concurrency_and_github_feed() {
         .unwrap();
     let verified = verify(&pol_bytes, &pub_key).unwrap();
     assert_eq!(verified.sequence(), 1);
-    assert_eq!(agent.get(&format!("{base}/readyz")).call().unwrap().status(), 200);
+    assert_eq!(
+        agent
+            .get(&format!("{base}/readyz"))
+            .call()
+            .unwrap()
+            .status(),
+        200
+    );
     assert!(matches!(
         agent.get(&format!("{base}/private.key")).call(),
         Err(ureq::Error::Status(404, _))
@@ -329,7 +377,10 @@ fn publisher_staging_review_promotion_serving_concurrency_and_github_feed() {
     ));
 
     // Re-promoting sequence 1 fails
-    assert!(publisher.promote(sha1, true).unwrap_err().contains("immediately follow"));
+    assert!(publisher
+        .promote(sha1, true)
+        .unwrap_err()
+        .contains("immediately follow"));
 
     // Large spike is held for review; small correction auto-promotes to sequence 2
     let mut spike_map = serde_json::Map::new();
@@ -340,13 +391,17 @@ fn publisher_staging_review_promotion_serving_concurrency_and_github_feed() {
     let spike = publisher.stage(spike_col.as_ref(), None, false).unwrap();
     assert_eq!(spike["requires_review"], true);
     assert_eq!(spike["new_package_wide"], 101);
-    assert!(publisher.promote(spike["sha256"].as_str().unwrap(), false).is_err());
+    assert!(publisher
+        .promote(spike["sha256"].as_str().unwrap(), false)
+        .is_err());
     assert_eq!(publisher.status().unwrap()["sequence"], 1);
 
     let corr_col = make_collector(json!({"fixture": ["2.0.0"]}));
     let corr = publisher.stage(corr_col.as_ref(), None, false).unwrap();
     assert_eq!(corr["requires_review"], false);
-    publisher.promote(corr["sha256"].as_str().unwrap(), false).unwrap();
+    publisher
+        .promote(corr["sha256"].as_str().unwrap(), false)
+        .unwrap();
     assert_eq!(publisher.status().unwrap()["sequence"], 2);
     assert_eq!(
         publisher
@@ -386,9 +441,24 @@ fn publisher_staging_review_promotion_serving_concurrency_and_github_feed() {
             g = cv.wait(g).unwrap();
         }
     }
-    let ready: Value = serde_json::from_str(&agent.get(&format!("{base}/readyz")).call().unwrap().into_string().unwrap()).unwrap();
+    let ready: Value = serde_json::from_str(
+        &agent
+            .get(&format!("{base}/readyz"))
+            .call()
+            .unwrap()
+            .into_string()
+            .unwrap(),
+    )
+    .unwrap();
     assert_eq!(ready["sequence"], 2);
-    assert_eq!(agent.get(&format!("{base}/v1/policy.json")).call().unwrap().status(), 200);
+    assert_eq!(
+        agent
+            .get(&format!("{base}/v1/policy.json"))
+            .call()
+            .unwrap()
+            .status(),
+        200
+    );
     {
         let (lock, cv) = &*gate;
         let mut g = lock.lock().unwrap();
@@ -413,22 +483,35 @@ fn publisher_staging_review_promotion_serving_concurrency_and_github_feed() {
         make_collector(json!({"fixture": ["1.0.0"]}))(sd, tok, full, cp)
     });
     github_feed_update(gh_dir.path(), key.clone(), None, gh_col.as_ref()).unwrap();
-    let pending: Value = serde_json::from_slice(&fs::read(gh_dir.path().join("pending.json")).unwrap()).unwrap();
+    let pending: Value =
+        serde_json::from_slice(&fs::read(gh_dir.path().join("pending.json")).unwrap()).unwrap();
     let digest = pending["sha256"].as_str().unwrap();
     assert!(!gh_dir.path().join("policy.json").exists());
-    assert!(github_feed_update(gh_dir.path(), key.clone(), Some(&"0".repeat(64)), gh_col.as_ref()).is_err());
+    assert!(github_feed_update(
+        gh_dir.path(),
+        key.clone(),
+        Some(&"0".repeat(64)),
+        gh_col.as_ref()
+    )
+    .is_err());
     github_feed_update(gh_dir.path(), key.clone(), Some(digest), gh_col.as_ref()).unwrap();
     assert_eq!(
-        verify(&fs::read(gh_dir.path().join("policy.json")).unwrap(), &pub_key)
-            .unwrap()
-            .sequence(),
+        verify(
+            &fs::read(gh_dir.path().join("policy.json")).unwrap(),
+            &pub_key
+        )
+        .unwrap()
+        .sequence(),
         1
     );
     github_feed_update(gh_dir.path(), key.clone(), None, gh_col.as_ref()).unwrap();
     assert_eq!(
-        verify(&fs::read(gh_dir.path().join("policy.json")).unwrap(), &pub_key)
-            .unwrap()
-            .sequence(),
+        verify(
+            &fs::read(gh_dir.path().join("policy.json")).unwrap(),
+            &pub_key
+        )
+        .unwrap()
+        .sequence(),
         2
     );
     let cursors = seen_cursors.lock().unwrap();

@@ -60,10 +60,11 @@ impl Drop for HeldLocks {
 
 /// Delete downloaded `.gguf` and `.part` model files when no process holds any runtime lock.
 /// Returns `Ok(Some(freed_bytes))` on success, `Ok(None)` when busy/locked.
-pub fn remove_model(directory: Option<&Path>, patience_secs: f64) -> Result<Option<u64>, std::io::Error> {
-    let dir = directory
-        .map(PathBuf::from)
-        .unwrap_or_else(model_directory);
+pub fn remove_model(
+    directory: Option<&Path>,
+    patience_secs: f64,
+) -> Result<Option<u64>, std::io::Error> {
+    let dir = directory.map(PathBuf::from).unwrap_or_else(model_directory);
     let info = match lstat_path(&dir) {
         Ok(st) => st,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Some(0)),

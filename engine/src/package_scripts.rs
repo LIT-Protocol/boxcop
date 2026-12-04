@@ -1,9 +1,7 @@
 //! Contain dependency install scripts: no network except an allowlisting local proxy.
 
 use crate::event_log::EventLog;
-use crate::fs_util::{
-    atomic_write, format_iso_utc_secs, home_dir, private_directory, random_hex,
-};
+use crate::fs_util::{atomic_write, format_iso_utc_secs, home_dir, private_directory, random_hex};
 use crate::http_util::{
     bind_loopback, read_http_request, wake_loopback, write_http_response, HttpRequest, Semaphore,
 };
@@ -41,9 +39,8 @@ static HOST_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$")
         .unwrap()
 });
-static PACKAGE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(?:@[a-z0-9~][a-z0-9._~-]*/)?[a-z0-9~][a-z0-9._~-]*$").unwrap()
-});
+static PACKAGE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(?:@[a-z0-9~][a-z0-9._~-]*/)?[a-z0-9~][a-z0-9._~-]*$").unwrap());
 static SAFE_PATH_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^/[A-Za-z0-9 _./@+-]+$").unwrap());
 static SCRIPT_SHELL_RE: LazyLock<Regex> =
@@ -116,7 +113,11 @@ fn script_shell_setting(text: &str) -> Option<String> {
         .captures_iter(text)
         .last()
         .and_then(|c| c.get(1))
-        .map(|m| m.as_str().trim_matches(|ch| ch == '"' || ch == '\'').to_string())
+        .map(|m| {
+            m.as_str()
+                .trim_matches(|ch| ch == '"' || ch == '\'')
+                .to_string()
+        })
 }
 
 pub fn enable_routing(home: &Path, state: &Path, shell: &Path) -> Result<(), String> {
@@ -212,8 +213,8 @@ pub fn routing_status(home: &Path, shell: &Path) -> Result<(bool, bool), String>
     let text = read_config(&home.join(".npmrc"))?;
     let shell_str = shell.to_string_lossy();
     let managed = text.contains(BEGIN) || text.contains(END);
-    let configured =
-        text.contains(&routing_block(&shell_str)) && script_shell_setting(&text).as_deref() == Some(shell_str.as_ref());
+    let configured = text.contains(&routing_block(&shell_str))
+        && script_shell_setting(&text).as_deref() == Some(shell_str.as_ref());
     Ok((managed, configured))
 }
 
@@ -224,10 +225,7 @@ fn sh_quote(value: &str) -> String {
 }
 
 pub fn sb_quote(value: &str) -> String {
-    format!(
-        "\"{}\"",
-        value.replace('\\', "\\\\").replace('"', "\\\"")
-    )
+    format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
 pub fn realpath_best_effort(path: &Path) -> String {
@@ -302,7 +300,10 @@ pub fn profile(home: &Path, directory: &Path, port: u16, registry_port: u16) -> 
         "(deny file-write*".to_string(),
     ];
     for name in files {
-        lines.push(format!("  (literal {})", sb_quote(&format!("{home_real}/{name}"))));
+        lines.push(format!(
+            "  (literal {})",
+            sb_quote(&format!("{home_real}/{name}"))
+        ));
     }
     for folder in folders {
         lines.push(format!("  (subpath {})", sb_quote(&folder)));
@@ -403,7 +404,8 @@ fn is_global_v6(ip: Ipv6Addr) -> bool {
         || (s[0] == 0x2001 && s[1] == 0x0db8) // documentation
         || (s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0x0001)
         || (s[0] == 0x0100 && s[1] == 0 && s[2] == 0 && s[3] == 0)
-        || s[0] == 0x2002 // 6to4
+        || s[0] == 0x2002
+    // 6to4
     {
         return false;
     }
@@ -1072,7 +1074,9 @@ impl ControlServer {
         initiator_fn: Option<InitiatorFn>,
     ) -> Result<Self, String> {
         if path.as_os_str().as_bytes().len() > 100 {
-            return Err("The BoxCop data folder path is too long for install-script protection".into());
+            return Err(
+                "The BoxCop data folder path is too long for install-script protection".into(),
+            );
         }
         let _ = fs::remove_file(&path);
         let listener = UnixListener::bind(&path).map_err(|e| e.to_string())?;
@@ -1149,11 +1153,7 @@ fn peer_pid(_stream: &UnixStream) -> Option<i32> {
     }
 }
 
-fn handle_control_connection(
-    mut stream: UnixStream,
-    guard: Arc<Guard>,
-    initiator_fn: InitiatorFn,
-) {
+fn handle_control_connection(mut stream: UnixStream, guard: Arc<Guard>, initiator_fn: InitiatorFn) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     let Ok(read_clone) = stream.try_clone() else {
@@ -1203,7 +1203,13 @@ fn handle_control_connection(
             );
         }
         Err(()) => {
-            let _ = write_http_response(&mut stream, 400, None, &[("Content-Length", "0")], Some(b""));
+            let _ = write_http_response(
+                &mut stream,
+                400,
+                None,
+                &[("Content-Length", "0")],
+                Some(b""),
+            );
         }
     }
 }
@@ -1284,7 +1290,8 @@ impl ScriptRuntime {
     }
 
     fn status_locked(&self, st: &ScriptState) -> Value {
-        let (managed, configured) = routing_status(&self.home, &self.shell).unwrap_or((true, false));
+        let (managed, configured) =
+            routing_status(&self.home, &self.shell).unwrap_or((true, false));
         let listening = st.proxy.is_some();
         let (blocked, exceptions) = match st.guard {
             Some(ref g) => g.snapshot(),
@@ -1337,8 +1344,13 @@ impl ScriptRuntime {
                     if let Some(ref g) = st.guard {
                         g.change(effective, package, host)
                     } else {
-                        Guard::new(&self.directory, self.allow_private, self.ports.clone(), None)
-                            .change(effective, package, host)
+                        Guard::new(
+                            &self.directory,
+                            self.allow_private,
+                            self.ports.clone(),
+                            None,
+                        )
+                        .change(effective, package, host)
                     }
                 }
                 _ => Ok(()),

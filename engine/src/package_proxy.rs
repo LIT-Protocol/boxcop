@@ -172,7 +172,11 @@ impl UpstreamClient for HttpUpstream {
         serde_json::from_slice(&data).map_err(|e| UpstreamError::Invalid(e.to_string()))
     }
 
-    fn stream_artifact(&self, method: &str, url_str: &str) -> Result<ArtifactStream, UpstreamError> {
+    fn stream_artifact(
+        &self,
+        method: &str,
+        url_str: &str,
+    ) -> Result<ArtifactStream, UpstreamError> {
         let req = if method == "HEAD" {
             self.agent.head(url_str)
         } else {
@@ -319,11 +323,7 @@ pub fn replacement<'a>(refused: &str, clean: impl IntoIterator<Item = &'a str>) 
     let ranked = if !releases.is_empty() { releases } else { all };
     let limit = semver_key(refused);
     let older: Vec<(SemverKey, &str)> = match limit {
-        Some(ref lim) => ranked
-            .iter()
-            .filter(|(k, _)| k < lim)
-            .cloned()
-            .collect(),
+        Some(ref lim) => ranked.iter().filter(|(k, _)| k < lim).cloned().collect(),
         None => Vec::new(),
     };
     let pool = if !older.is_empty() { older } else { ranked };
@@ -515,11 +515,7 @@ impl Firewall {
                 }
             }
         }
-        let sources_vec: Vec<Value> = sources
-            .into_iter()
-            .take(8)
-            .map(Value::String)
-            .collect();
+        let sources_vec: Vec<Value> = sources.into_iter().take(8).map(Value::String).collect();
         let self_test = verdict["self_test"].as_bool().unwrap_or(false);
         let tier = verdict["refused"].as_str().unwrap_or("confirmed");
 
@@ -619,7 +615,8 @@ impl Firewall {
         let mut mac =
             HmacSha256::new_from_slice(&self.secret).map_err(|_| "Invalid MAC key".to_string())?;
         mac.update(&data);
-        let sig_bytes = hex::decode(parts[3]).map_err(|_| "Invalid artifact signature".to_string())?;
+        let sig_bytes =
+            hex::decode(parts[3]).map_err(|_| "Invalid artifact signature".to_string())?;
         mac.verify_slice(&sig_bytes)
             .map_err(|_| "Invalid artifact signature".to_string())?;
         let item: Value =
@@ -729,8 +726,8 @@ impl Firewall {
                 .ok_or_else(|| FirewallError::Invalid("Missing tarball".into()))?;
             let mut clean_tarball = artifact_url("npm", raw_tarball)?;
             if pnpm {
-                let parsed =
-                    Url::parse(&clean_tarball).map_err(|_| FirewallError::Invalid("Invalid URL".into()))?;
+                let parsed = Url::parse(&clean_tarball)
+                    .map_err(|_| FirewallError::Invalid("Invalid URL".into()))?;
                 clean_tarball = format!("{base}{}{}", prefix.trim_end_matches('/'), parsed.path());
             }
             dist.insert("tarball".into(), Value::String(clean_tarball));
@@ -803,7 +800,9 @@ impl Firewall {
             .ok_or_else(|| FirewallError::Invalid("Invalid npm artifact path".into()))?;
         package_name("npm", name)?;
         if filename.is_empty() || filename.contains('/') || !filename.ends_with(".tgz") {
-            return Err(FirewallError::Invalid("Invalid npm artifact filename".into()));
+            return Err(FirewallError::Invalid(
+                "Invalid npm artifact filename".into(),
+            ));
         }
         if is_self_test("npm", name) {
             return Err(FirewallError::Blocked(self.verdict("npm", name, None)));
@@ -827,7 +826,8 @@ impl Firewall {
                 .and_then(|t| t.as_str())
                 .ok_or_else(|| FirewallError::Invalid("Missing tarball".into()))?;
             let url = artifact_url("npm", tarball)?;
-            let parsed = Url::parse(&url).map_err(|_| FirewallError::Invalid("Invalid URL".into()))?;
+            let parsed =
+                Url::parse(&url).map_err(|_| FirewallError::Invalid("Invalid URL".into()))?;
             let url_path = percent_decode_str(parsed.path()).decode_utf8_lossy();
             if url_path == decoded {
                 if manifest.get("name").and_then(|v| v.as_str()) != Some(name)
@@ -1057,10 +1057,14 @@ fn record_registry_failure(
     let (eco, raw_name) = if let Some(it) = item {
         (
             it.get("ecosystem").and_then(|v| v.as_str()),
-            it.get("name").and_then(|v| v.as_str()).map(|s| s.to_string()),
+            it.get("name")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string()),
         )
     } else {
-        let dec = percent_decode_str(req_path).decode_utf8_lossy().into_owned();
+        let dec = percent_decode_str(req_path)
+            .decode_utf8_lossy()
+            .into_owned();
         if let Some(rest) = dec.strip_prefix("/pypi/simple/") {
             (Some("PyPI"), Some(rest.trim_end_matches('/').to_string()))
         } else {
@@ -1129,7 +1133,9 @@ fn handle_connection(
     // Graceful HTTP/1.1 teardown (RFC 7230 §6.6): half-close write and drain a small
     // bounded pending request body so the OS sends FIN rather than RST on rejected POSTs.
     let _ = stream.shutdown(std::net::Shutdown::Write);
-    let _ = reader.get_ref().set_read_timeout(Some(Duration::from_millis(200)));
+    let _ = reader
+        .get_ref()
+        .set_read_timeout(Some(Duration::from_millis(200)));
     let mut discard = [0u8; 4096];
     let mut drained = 0usize;
     while drained < 65536 {
@@ -1242,9 +1248,7 @@ fn handle_request(
         if target.starts_with("/npm/") || target.starts_with("/pnpm/") {
             let accept = req.header("Accept").unwrap_or("");
             let preferred = accept.split(',').next().unwrap_or("");
-            let (media_type, parameter) = preferred
-                .split_once(';')
-                .unwrap_or((preferred, ""));
+            let (media_type, parameter) = preferred.split_once(';').unwrap_or((preferred, ""));
             let compact = media_type.trim() == NPM_INSTALL_MEDIA_TYPE
                 && matches!(parameter.trim(), "" | "q=1" | "q=1.0");
             let pnpm_client = req

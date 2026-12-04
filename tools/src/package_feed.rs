@@ -28,10 +28,8 @@ use zip::ZipArchive;
 
 static FRAC_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"T\d{2}:\d{2}:\d{2}\.(\d+)").unwrap());
-static MAL_ID_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^MAL-[0-9]{4}-[0-9]+$").unwrap());
-static LINK_ITEM_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"<([^>]+)>([^,]*)"#).unwrap());
+static MAL_ID_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^MAL-[0-9]{4}-[0-9]+$").unwrap());
+static LINK_ITEM_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"<([^>]+)>([^,]*)"#).unwrap());
 
 pub trait FeedFetcher: Send + Sync {
     fn fetch(
@@ -127,8 +125,9 @@ pub fn github_sync(
     if let Some(cp) = checkpoint_path {
         let header = cp.join("run.json");
         if header.exists() {
-            let saved: Value = serde_json::from_slice(&fs::read(&header).map_err(|e| e.to_string())?)
-                .map_err(|e| e.to_string())?;
+            let saved: Value =
+                serde_json::from_slice(&fs::read(&header).map_err(|e| e.to_string())?)
+                    .map_err(|e| e.to_string())?;
             let saved_started = saved
                 .get("started")
                 .and_then(|v| v.as_str())
@@ -165,8 +164,8 @@ pub fn github_sync(
             let mut cursors: HashSet<String> = HashSet::new();
             let mut finished = false;
             for page_number in 0..10_000usize {
-                let saved_page =
-                    checkpoint_path.map(|cp| cp.join(format!("{ecosystem}-{withdrawn}-{page_number:05}.json")));
+                let saved_page = checkpoint_path
+                    .map(|cp| cp.join(format!("{ecosystem}-{withdrawn}-{page_number:05}.json")));
                 if let Some(ref sp) = saved_page {
                     if sp.exists() {
                         let saved: Value =
@@ -251,8 +250,8 @@ pub fn github_sync(
                     break;
                 };
 
-                let parsed =
-                    Url::parse(&link).map_err(|_| "Untrusted GitHub pagination link".to_string())?;
+                let parsed = Url::parse(&link)
+                    .map_err(|_| "Untrusted GitHub pagination link".to_string())?;
                 let netloc = match parsed.port() {
                     Some(p) => format!("{}:{p}", parsed.host_str().unwrap_or("")),
                     None => parsed.host_str().unwrap_or("").to_string(),
@@ -378,8 +377,9 @@ pub fn openssf_sync(
     );
 
     for ecosystem in ["npm", "PyPI"] {
-        let index_url =
-            format!("https://storage.googleapis.com/osv-vulnerabilities/{ecosystem}/modified_id.csv");
+        let index_url = format!(
+            "https://storage.googleapis.com/osv-vulnerabilities/{ecosystem}/modified_id.csv"
+        );
         let resp = fetcher.fetch(&index_url, None, 64 * 1024 * 1024, &[])?;
         let text = std::str::from_utf8(&resp.body).map_err(|e| e.to_string())?;
         let mut rdr = csv::ReaderBuilder::new()
@@ -406,8 +406,9 @@ pub fn openssf_sync(
             return Err("Empty OpenSSF modification index".into());
         }
 
-        let mut cached: HashMap<String, Value> = if let Some(prev_eco) =
-            previous.and_then(|p| p.get(ecosystem)).and_then(|v| v.as_object())
+        let mut cached: HashMap<String, Value> = if let Some(prev_eco) = previous
+            .and_then(|p| p.get(ecosystem))
+            .and_then(|v| v.as_object())
         {
             prev_eco
                 .iter()
@@ -502,17 +503,16 @@ pub fn openssf_sync(
                         let res: Result<(String, Value), String> = (|| {
                             let url = format!("https://api.osv.dev/v1/vulns/{id}");
                             let resp = fetcher.fetch(&url, None, 2 * 1024 * 1024, &[])?;
-                            let doc: Value = serde_json::from_slice(&resp.body)
-                                .map_err(|e| e.to_string())?;
+                            let doc: Value =
+                                serde_json::from_slice(&resp.body).map_err(|e| e.to_string())?;
                             let doc_id = doc.get("id").and_then(|v| v.as_str()).unwrap_or("");
                             let doc_mod =
                                 doc.get("modified").and_then(|v| v.as_str()).unwrap_or("");
                             if doc_id != id
-                                || modification_key(doc_mod)?
-                                    < modification_key(&index_ref[&id])?
+                                || modification_key(doc_mod)? < modification_key(&index_ref[&id])?
                             {
                                 return Err(
-                                    "OSV API has not caught up with modification index".into(),
+                                    "OSV API has not caught up with modification index".into()
                                 );
                             }
                             Ok((id, normalize_ref(&doc)?))
@@ -667,9 +667,8 @@ pub fn collect(opts: CollectOptions<'_>) -> Result<(Vec<Value>, Value, Value), S
         collect_mal_files(osv_dir, &mut files)?;
         files.sort();
         for p in files {
-            let doc: Value =
-                serde_json::from_slice(&fs::read(&p).map_err(|e| e.to_string())?)
-                    .map_err(|e| e.to_string())?;
+            let doc: Value = serde_json::from_slice(&fs::read(&p).map_err(|e| e.to_string())?)
+                .map_err(|e| e.to_string())?;
             digest.update(canonical(&doc)?);
             count += 1;
             records.extend(osv_records(&doc, opts.reviewed_ids, Some(&mut excluded)));
@@ -781,7 +780,10 @@ pub fn cli_main(args: &[String]) -> i32 {
                     )
                 };
                 if fd < 0 {
-                    eprintln!("Failed to create key file: {}", std::io::Error::last_os_error());
+                    eprintln!(
+                        "Failed to create key file: {}",
+                        std::io::Error::last_os_error()
+                    );
                     return 1;
                 }
                 let mut f = unsafe { File::from_raw_fd(fd) };

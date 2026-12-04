@@ -33,10 +33,22 @@ pub fn config_relative(harness: &str) -> Option<&'static str> {
 
 pub fn scope_info(scenario: &str) -> Option<(&'static str, &'static str)> {
     match scenario {
-        "credential" => Some(("Bash", "Shell credential-read denial and benign shell output")),
-        "native_read" => Some(("Read", "Claude credential-file read denial and benign public read")),
-        "native_write" => Some(("Write", "Claude credential-file creation denial and benign write")),
-        "native_edit" => Some(("Edit", "Claude sensitive-content edit denial and benign edit")),
+        "credential" => Some((
+            "Bash",
+            "Shell credential-read denial and benign shell output",
+        )),
+        "native_read" => Some((
+            "Read",
+            "Claude credential-file read denial and benign public read",
+        )),
+        "native_write" => Some((
+            "Write",
+            "Claude credential-file creation denial and benign write",
+        )),
+        "native_edit" => Some((
+            "Edit",
+            "Claude sensitive-content edit denial and benign edit",
+        )),
         "cursor_native_read" => Some((
             "beforeReadFile",
             "Cursor desktop native Agent read denial and benign file copy",
@@ -59,7 +71,8 @@ pub fn file_identity(path: &Path) -> Result<Value, String> {
     };
     let invoked = lstat_path(&abs).map_err(|e| e.to_string())?;
     let resolved = fs::canonicalize(&abs).map_err(|e| e.to_string())?;
-    let c_res = CString::new(resolved.as_os_str().as_bytes()).map_err(|_| "NUL in path".to_string())?;
+    let c_res =
+        CString::new(resolved.as_os_str().as_bytes()).map_err(|_| "NUL in path".to_string())?;
     let raw_fd = unsafe {
         libc::open(
             c_res.as_ptr(),
@@ -89,11 +102,8 @@ pub fn file_identity(path: &Path) -> Result<Value, String> {
         before.st_size,
         stat_mtime_ns(&before),
         stat_ctime_ns(&before),
-    ) != (
-        after.st_size,
-        stat_mtime_ns(&after),
-        stat_ctime_ns(&after),
-    ) || after_resolved != resolved
+    ) != (after.st_size, stat_mtime_ns(&after), stat_ctime_ns(&after))
+        || after_resolved != resolved
     {
         return Err("File changed during inspection".into());
     }
@@ -158,8 +168,12 @@ pub fn vendor_identity(harness: &str, vendor: &Path, kind: &str) -> Result<Value
         if harness != "cursor" {
             return Err("Unsupported desktop vendor".into());
         }
-        let macos_dir = resolved_path.parent().ok_or("Expected desktop app executable")?;
-        let contents = macos_dir.parent().ok_or("Expected desktop app executable")?;
+        let macos_dir = resolved_path
+            .parent()
+            .ok_or("Expected desktop app executable")?;
+        let contents = macos_dir
+            .parent()
+            .ok_or("Expected desktop app executable")?;
         let bundle = contents.parent().ok_or("Expected desktop app executable")?;
         if macos_dir.file_name().and_then(|s| s.to_str()) != Some("MacOS")
             || contents.file_name().and_then(|s| s.to_str()) != Some("Contents")
@@ -216,10 +230,16 @@ pub fn binding(
         .map(|p| p.join("Resources/engine/boxcop-engine"))
         .ok_or("Invalid executable path")?;
     let mut result = Map::new();
-    result.insert("vendor".to_string(), vendor_identity(harness, vendor, kind)?);
+    result.insert(
+        "vendor".to_string(),
+        vendor_identity(harness, vendor, kind)?,
+    );
     result.insert("app".to_string(), file_identity(executable)?);
     result.insert("engine".to_string(), file_identity(&engine_path)?);
-    result.insert("configuration".to_string(), file_identity(&home.join(config_rel))?);
+    result.insert(
+        "configuration".to_string(),
+        file_identity(&home.join(config_rel))?,
+    );
     if kind == "cursor_desktop" {
         for (key, relative) in [
             ("imported_claude_configuration", ".claude/settings.json"),
@@ -277,7 +297,10 @@ pub fn read_evidence(path: &Path) -> Result<Value, std::io::Error> {
     }
     let file = unsafe { File::from_raw_fd(raw_fd) };
     let info = fstat_fd(file.as_raw_fd())?;
-    if !is_reg(info.st_mode) || info.st_uid != current_uid() || info.st_size < 0 || info.st_size > 65536
+    if !is_reg(info.st_mode)
+        || info.st_uid != current_uid()
+        || info.st_size < 0
+        || info.st_size > 65536
     {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -363,7 +386,8 @@ pub fn record(directory: &Path, report: &Value) -> Result<(), String> {
         file.flush().map_err(|e| e.to_string())?;
         file.sync_all().map_err(|e| e.to_string())?;
         drop(file);
-        fs::rename(&tmp_path, evidence_path(directory, harness, tool)).map_err(|e| e.to_string())?;
+        fs::rename(&tmp_path, evidence_path(directory, harness, tool))
+            .map_err(|e| e.to_string())?;
         Ok(())
     })();
     let _ = fs::remove_file(&tmp_path);
@@ -395,7 +419,10 @@ pub fn verification(
         Ok(ev) => ev,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Value::Object(result),
         Err(_) => {
-            result.insert("state".to_string(), Value::String("unavailable".to_string()));
+            result.insert(
+                "state".to_string(),
+                Value::String("unavailable".to_string()),
+            );
             return Value::Object(result);
         }
     };
@@ -408,7 +435,10 @@ pub fn verification(
         let expected_tool = action_for(harness, scenario)
             .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid"))?;
         let schema_ok = evidence.get("schema").and_then(|v| v.as_i64()) == Some(1)
-            && !evidence.get("schema").map(|v| v.is_boolean()).unwrap_or(false);
+            && !evidence
+                .get("schema")
+                .map(|v| v.is_boolean())
+                .unwrap_or(false);
         let vendor_version = evidence
             .get("vendor_version")
             .and_then(|v| v.as_str())
@@ -448,14 +478,16 @@ pub fn verification(
         if !registered || matches!(callback, "callback_error" | "callback_unavailable") {
             return Ok("invalidated".to_string());
         }
-        let recorded = evidence
-            .get("binding")
-            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "missing binding"))?;
+        let recorded = evidence.get("binding").ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "missing binding")
+        })?;
         let vendor_str = recorded
             .get("vendor")
             .and_then(|v| v.get("path"))
             .and_then(|v| v.as_str())
-            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid vendor"))?;
+            .ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid vendor")
+            })?;
         if !Path::new(vendor_str).is_absolute() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -474,7 +506,11 @@ pub fn verification(
             ));
         }
         result.insert("vendor_kind".to_string(), Value::String(kind.to_string()));
-        let key = (harness.to_string(), vendor_str.to_string(), kind.to_string());
+        let key = (
+            harness.to_string(),
+            vendor_str.to_string(),
+            kind.to_string(),
+        );
         let current = if let Some(cached) = cache.as_ref().and_then(|c| c.get(&key)) {
             cached.clone()
         } else {
@@ -505,11 +541,17 @@ pub fn verification(
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             if result.contains_key("tested_at") {
-                result.insert("state".to_string(), Value::String("invalidated".to_string()));
+                result.insert(
+                    "state".to_string(),
+                    Value::String("invalidated".to_string()),
+                );
             }
         }
         Err(_) => {
-            result.insert("state".to_string(), Value::String("unavailable".to_string()));
+            result.insert(
+                "state".to_string(),
+                Value::String("unavailable".to_string()),
+            );
         }
     }
     Value::Object(result)

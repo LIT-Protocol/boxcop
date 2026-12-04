@@ -79,8 +79,8 @@ pub fn ecosystem_packages(ecosystem: &str) -> HashSet<&'static str> {
 static ALL_NAMES: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
     let mut set = HashSet::new();
     for eco in [
-        "python", "npm", "homebrew", "composer", "maven", "app", "cask", "cms", "gitlab",
-        "source", "go", "image",
+        "python", "npm", "homebrew", "composer", "maven", "app", "cask", "cms", "gitlab", "source",
+        "go", "image",
     ] {
         set.extend(ecosystem_packages(eco));
     }
@@ -336,8 +336,9 @@ fn num4(value: &str) -> Option<(u32, u32, u32, u32)> {
 
 static MAGENTO_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^2\.4\.([4-9])-2026-(sep|oct)$").unwrap());
-static LM_STUDIO_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^([0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5})(?:\+([0-9]{1,5}))?$").unwrap());
+static LM_STUDIO_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^([0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5})(?:\+([0-9]{1,5}))?$").unwrap()
+});
 static CLICKHOUSE_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^([0-9.]+)-(lts|stable)$").unwrap());
 
@@ -365,7 +366,11 @@ pub fn findings(name: &str, version: &str) -> Vec<Value> {
     }
     if november_advisories::is_known_name(name) {
         let (product, state) = november_advisories::states(name, version);
-        return vec![advisory_row(product, state, november_advisories::REVIEWED_AT)];
+        return vec![advisory_row(
+            product,
+            state,
+            november_advisories::REVIEWED_AT,
+        )];
     }
     if remaining_advisories::is_known_name(name) {
         let (product, state) = remaining_advisories::states(name, version);

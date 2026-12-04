@@ -32,7 +32,13 @@ fn make_report(records: Vec<Value>, incomplete: bool) -> Value {
     json!({"records": records, "incomplete": incomplete})
 }
 
-fn brew_info_json(target: &str, pinned: bool, tap: &str, linked_keg: Option<&str>, installed: &[&str]) -> String {
+fn brew_info_json(
+    target: &str,
+    pinned: bool,
+    tap: &str,
+    linked_keg: Option<&str>,
+    installed: &[&str],
+) -> String {
     let inst: Vec<Value> = installed.iter().map(|v| json!({"version": v})).collect();
     json!({
         "formulae": [{
@@ -91,12 +97,18 @@ fn remediation_grouping_homebrew_preview_fingerprint_apply_and_cleanup() {
         "version_directory_hint",
     );
 
-    let grouped = items_for_home(&make_report(vec![receipt.clone(), dir_hint.clone(), nvm], false), &home);
+    let grouped = items_for_home(
+        &make_report(vec![receipt.clone(), dir_hint.clone(), nvm], false),
+        &home,
+    );
     assert_eq!(grouped.len(), 2);
     let brew = grouped.iter().find(|i| i["adapter"] == "homebrew").unwrap();
     assert_eq!(brew["observation_ids"].as_array().unwrap().len(), 2);
     let rev = grouped.iter().find(|i| i["adapter"] == "review").unwrap();
-    assert!(rev["detail"].as_str().unwrap().starts_with("Migration needed"));
+    assert!(rev["detail"]
+        .as_str()
+        .unwrap()
+        .starts_with("Migration needed"));
 
     // Arbitrary paths & command-injection names stay review-only
     let mut evil = make_record(
@@ -106,7 +118,10 @@ fn remediation_grouping_homebrew_preview_fingerprint_apply_and_cleanup() {
         "package_metadata",
     );
     evil["advisories"] = json!([{"id": "TEST-1", "state": "affected_version"}]);
-    assert_eq!(items_for_home(&make_report(vec![evil], false), &home)[0]["adapter"], "review");
+    assert_eq!(
+        items_for_home(&make_report(vec![evil], false), &home)[0]["adapter"],
+        "review"
+    );
 
     // Preview, fingerprint stability, and metadata change invalidation
     let ops = MockOps {
@@ -115,7 +130,13 @@ fn remediation_grouping_homebrew_preview_fingerprint_apply_and_cleanup() {
         calls: Mutex::new(Vec::new()),
         handler: Box::new(|argv| {
             if argv.iter().any(|a| a == "info") {
-                Ok(brew_info_json("26.12.1", false, "homebrew/core", Some("26.0.0"), &["26.0.0"]))
+                Ok(brew_info_json(
+                    "26.12.1",
+                    false,
+                    "homebrew/core",
+                    Some("26.0.0"),
+                    &["26.0.0"],
+                ))
             } else {
                 Ok("Would upgrade node and dependency example".to_string())
             }
@@ -126,9 +147,15 @@ fn remediation_grouping_homebrew_preview_fingerprint_apply_and_cleanup() {
     let plan = prepare_with(&ops, &item, &source);
     assert_eq!(plan["ready"], true);
     assert_eq!(plan["target"], "26.12.1");
-    assert_eq!(plan["fingerprint"], prepare_with(&ops, &item, &source)["fingerprint"]);
+    assert_eq!(
+        plan["fingerprint"],
+        prepare_with(&ops, &item, &source)["fingerprint"]
+    );
     source["records"][0]["metadata_sha256"] = json!("changed");
-    assert_ne!(plan["fingerprint"], prepare_with(&ops, &item, &source)["fingerprint"]);
+    assert_ne!(
+        plan["fingerprint"],
+        prepare_with(&ops, &item, &source)["fingerprint"]
+    );
 
     // Incomplete scan refuses prepare without executing brew
     let incomplete_ops = MockOps {
@@ -138,7 +165,10 @@ fn remediation_grouping_homebrew_preview_fingerprint_apply_and_cleanup() {
         handler: Box::new(|_| panic!("must not run on incomplete scan")),
     };
     let inc_report = make_report(vec![receipt.clone()], true);
-    assert_eq!(prepare_with(&incomplete_ops, &item, &inc_report)["ready"], false);
+    assert_eq!(
+        prepare_with(&incomplete_ops, &item, &inc_report)["ready"],
+        false
+    );
     assert!(incomplete_ops.calls.lock().unwrap().is_empty());
 
     // Major runtime version upgrade (24 -> 26) blocked as migration_needed
@@ -154,7 +184,15 @@ fn remediation_grouping_homebrew_preview_fingerprint_apply_and_cleanup() {
         home: home.clone(),
         exe: "/opt/homebrew/bin/brew".to_string(),
         calls: Mutex::new(Vec::new()),
-        handler: Box::new(|_| Ok(brew_info_json("26.12.1", false, "homebrew/core", Some("24.1.0"), &["24.1.0"]))),
+        handler: Box::new(|_| {
+            Ok(brew_info_json(
+                "26.12.1",
+                false,
+                "homebrew/core",
+                Some("24.1.0"),
+                &["24.1.0"],
+            ))
+        }),
     };
     let major_plan = prepare_with(&major_ops, &old_major_item, &old_major_report);
     assert_eq!(major_plan["ready"], false);
@@ -162,7 +200,9 @@ fn remediation_grouping_homebrew_preview_fingerprint_apply_and_cleanup() {
 
     // Stale fingerprint refuses apply without mutating
     let clean_source = make_report(vec![receipt.clone()], false);
-    let stale_res = apply_with(&ops, item["id"].as_str().unwrap(), &"0".repeat(64), || clean_source.clone());
+    let stale_res = apply_with(&ops, item["id"].as_str().unwrap(), &"0".repeat(64), || {
+        clean_source.clone()
+    });
     assert_eq!(stale_res["status"], "needs_review");
 
     // Apply requires positive complete rescan
@@ -177,14 +217,22 @@ fn remediation_grouping_homebrew_preview_fingerprint_apply_and_cleanup() {
     let fp = good_plan["fingerprint"].as_str().unwrap();
 
     for (after, expected) in [
-        (make_report(vec![fixed_rec.clone()], false), "restart_needed"),
+        (
+            make_report(vec![fixed_rec.clone()], false),
+            "restart_needed",
+        ),
         (make_report(vec![receipt.clone()], false), "unverified"),
         (make_report(vec![], false), "unverified"),
         (make_report(vec![fixed_rec.clone()], true), "unverified"),
-        (make_report(vec![receipt.clone(), fixed_rec.clone()], false), "cleanup_needed"),
+        (
+            make_report(vec![receipt.clone(), fixed_rec.clone()], false),
+            "cleanup_needed",
+        ),
     ] {
         let mut queue = VecDeque::from([before.clone(), after]);
-        let res = apply_with(&ops, item["id"].as_str().unwrap(), fp, || queue.pop_front().unwrap());
+        let res = apply_with(&ops, item["id"].as_str().unwrap(), fp, || {
+            queue.pop_front().unwrap()
+        });
         assert_eq!(res["status"], expected);
     }
 
@@ -195,7 +243,13 @@ fn remediation_grouping_homebrew_preview_fingerprint_apply_and_cleanup() {
         calls: Mutex::new(Vec::new()),
         handler: Box::new(|argv| {
             if argv.iter().any(|a| a == "info") {
-                Ok(brew_info_json("26.12.1", false, "homebrew/core", Some("26.12.1"), &["26.0.0", "26.12.1"]))
+                Ok(brew_info_json(
+                    "26.12.1",
+                    false,
+                    "homebrew/core",
+                    Some("26.12.1"),
+                    &["26.0.0", "26.12.1"],
+                ))
             } else {
                 Ok("Would clean old versions".to_string())
             }
@@ -226,8 +280,15 @@ fn pillow_adapter_redaction_executable_check_timeout_and_console() {
     fs::set_permissions(&app_dir, fs::Permissions::from_mode(0o700)).unwrap();
 
     // Pillow adapter resolves hash-pinned wheel & rejects reverse dependency conflicts
-    let p_path = home.join(".pyenv/versions/3.12.4/lib/python3.12/site-packages/pillow-12.2.0.dist-info/METADATA");
-    let p_rec = make_record("pillow", "12.2.0", p_path.to_str().unwrap(), "package_metadata");
+    let p_path = home.join(
+        ".pyenv/versions/3.12.4/lib/python3.12/site-packages/pillow-12.2.0.dist-info/METADATA",
+    );
+    let p_rec = make_record(
+        "pillow",
+        "12.2.0",
+        p_path.to_str().unwrap(),
+        "package_metadata",
+    );
     let p_rep = make_report(vec![p_rec.clone()], false);
     let p_item = items_for_home(&p_rep, &home).remove(0);
     assert_eq!(p_item["adapter"], "pillow");
@@ -275,12 +336,9 @@ fn pillow_adapter_redaction_executable_check_timeout_and_console() {
         || scans.pop_front().unwrap(),
     );
     assert_eq!(p_res["status"], "restart_needed");
-    assert!(pillow_ops
-        .calls
-        .lock()
-        .unwrap()
+    assert!(pillow_ops.calls.lock().unwrap().iter().any(|c| c
         .iter()
-        .any(|c| c.iter().any(|a| a.ends_with(&format!("#sha256={}", "a".repeat(64))))));
+        .any(|a| a.ends_with(&format!("#sha256={}", "a".repeat(64))))));
 
     // Symlink executable escaping root is rejected
     let link = root.join("python3");
@@ -307,12 +365,17 @@ fn pillow_adapter_redaction_executable_check_timeout_and_console() {
     log.feed("stdout", b"https://user:pass");
     log.feed("stdout", b"word@example.com/?token=secret\n");
     log.finish("failed", "command failed");
-    let console_file = app_dir.join("software-console").join(format!("{}.json", "b".repeat(24)));
+    let console_file = app_dir
+        .join("software-console")
+        .join(format!("{}.json", "b".repeat(24)));
     let snap: Value = serde_json::from_slice(&fs::read(&console_file).unwrap()).unwrap();
     assert_eq!(snap["truncated"], true);
     let text = snap["text"].as_str().unwrap();
     assert!(!text.contains("password") && !text.contains("secret") && text.contains("[redacted]"));
-    assert_eq!(fs::metadata(&console_file).unwrap().permissions().mode() & 0o777, 0o600);
+    assert_eq!(
+        fs::metadata(&console_file).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
 
     // Symlinked software-console directory is refused
     let app_dir2 = root.join("boxcop2");

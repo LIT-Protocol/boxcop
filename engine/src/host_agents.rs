@@ -130,7 +130,8 @@ pub fn atomic_json(path: &Path, value: &Value) -> Result<(), String> {
     }
     let res = (|| -> Result<(), String> {
         let mut file = unsafe { File::from_raw_fd(raw_fd) };
-        file.write_all(encoded.as_bytes()).map_err(|e| e.to_string())?;
+        file.write_all(encoded.as_bytes())
+            .map_err(|e| e.to_string())?;
         file.flush().map_err(|e| e.to_string())?;
         file.sync_all().map_err(|e| e.to_string())?;
         drop(file);
@@ -207,7 +208,11 @@ fn resolve_nonstrict(path: &Path) -> PathBuf {
     abs
 }
 
-pub fn native_path(path: Option<&str>, cwd: &str, require_absolute: bool) -> Result<String, String> {
+pub fn native_path(
+    path: Option<&str>,
+    cwd: &str,
+    require_absolute: bool,
+) -> Result<String, String> {
     let path = path.ok_or_else(|| "invalid file path".to_string())?;
     if path.is_empty() || path.chars().count() > 1000 || path.contains('\0') {
         return Err("invalid file path".into());
@@ -384,11 +389,8 @@ pub fn normalize(harness: &str, payload: &Value) -> Result<Value, String> {
                 ) {
                     return Err("invalid attachment".into());
                 }
-                let attached = native_path(
-                    att_obj.get("file_path").and_then(|v| v.as_str()),
-                    "",
-                    true,
-                )?;
+                let attached =
+                    native_path(att_obj.get("file_path").and_then(|v| v.as_str()), "", true)?;
                 if is_credential_path(&attached, true) {
                     destination = attached;
                 }
@@ -704,7 +706,13 @@ pub fn hook_from_bytes(harness: &str, directory: &Path, raw: &[u8]) -> Value {
         extra.insert("session_id".to_string(), event["session_id"].clone());
         let elapsed_ms = (started.elapsed().as_secs_f64() * 1_000_000.0).round() / 1000.0;
         extra.insert("elapsed_ms".to_string(), json!(elapsed_ms));
-        write_receipt(directory, receipt_harness, "observed", tool.as_deref(), extra)?;
+        write_receipt(
+            directory,
+            receipt_harness,
+            "observed",
+            tool.as_deref(),
+            extra,
+        )?;
         Ok(())
     })();
 
@@ -722,9 +730,14 @@ pub fn hook_from_bytes(harness: &str, directory: &Path, raw: &[u8]) -> Value {
 
 pub fn hook(harness: &str, directory: &Path) -> i32 {
     let mut raw = Vec::new();
-    let _ = io::stdin().take((MAX_BYTES + 1) as u64).read_to_end(&mut raw);
+    let _ = io::stdin()
+        .take((MAX_BYTES + 1) as u64)
+        .read_to_end(&mut raw);
     let resp = hook_from_bytes(harness, directory, &raw);
-    println!("{}", serde_json::to_string(&resp).unwrap_or_else(|_| "{}".to_string()));
+    println!(
+        "{}",
+        serde_json::to_string(&resp).unwrap_or_else(|_| "{}".to_string())
+    );
     0
 }
 
@@ -772,7 +785,11 @@ pub fn registered_commands(group: &Value, harness: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-pub fn callback_state(last: &Value, configured_at: f64, now: Option<DateTime<Utc>>) -> &'static str {
+pub fn callback_state(
+    last: &Value,
+    configured_at: f64,
+    now: Option<DateTime<Utc>>,
+) -> &'static str {
     let Some(at_str) = last.get("at").and_then(|v| v.as_str()) else {
         return "callback_stale";
     };
@@ -846,11 +863,15 @@ pub fn action_details(
                     let valid = failure.get("schema_version").and_then(|v| v.as_i64()) == Some(1)
                         && failure.get("harness").and_then(|v| v.as_str()) == Some(harness)
                         && failure.get("state").and_then(|v| v.as_str()) == Some("error")
-                        && failure.get("source").and_then(|v| v.as_str()) == Some("native_supervisor");
+                        && failure.get("source").and_then(|v| v.as_str())
+                            == Some("native_supervisor");
                     if !valid {
                         state = "callback_unavailable".to_string();
                     } else if callback_state(&failure, configured_at, None) == "callback_error" {
-                        let fail_at = failure.get("at").and_then(|v| v.as_str()).and_then(|s| parse_timestamp(s).ok());
+                        let fail_at = failure
+                            .get("at")
+                            .and_then(|v| v.as_str())
+                            .and_then(|s| parse_timestamp(s).ok());
                         let last_at = last
                             .as_ref()
                             .and_then(|l| l.get("at"))
@@ -908,7 +929,10 @@ pub fn connection_details(harness: &str, row: &mut Map<String, Value>, now: Opti
         .unwrap_or("")
         .to_string();
     if matches!(state.as_str(), "callback_observed" | "callback_error") {
-        let last = row.get("last_callback").cloned().unwrap_or_else(|| json!({}));
+        let last = row
+            .get("last_callback")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
         state = callback_state(&last, 0.0, Some(now_dt)).to_string();
         row.insert("state".to_string(), Value::String(state.clone()));
     }
@@ -1013,7 +1037,10 @@ pub fn integrations(
                         .and_then(|r| r.get("command"))
                         .cloned()
                         .unwrap_or(Value::Null);
-                    conflict.as_object_mut().unwrap().insert("command".to_string(), prev_cmd);
+                    conflict
+                        .as_object_mut()
+                        .unwrap()
+                        .insert("command".to_string(), prev_cmd);
                 }
                 harnesses.insert(harness.to_string(), conflict);
                 continue;
@@ -1074,7 +1101,10 @@ pub fn integrations(
                     Some(Value::Array(arr)) => arr.clone(),
                     Some(_) => return Err("unsupported config shape".into()),
                 };
-                coverage.insert((*ev_name).to_string(), Value::Bool(groups.contains(ev_entry)));
+                coverage.insert(
+                    (*ev_name).to_string(),
+                    Value::Bool(groups.contains(ev_entry)),
+                );
                 let mut filtered = Vec::new();
                 for group in &groups {
                     let g_obj = group
@@ -1141,8 +1171,8 @@ pub fn integrations(
                         let mut hasher = Sha256::new();
                         hasher.update(orig_bytes);
                         let bhex = hex::encode(hasher.finalize());
-                        let backup = directory
-                            .join(format!("{harness}-{}.config-backup.json", &bhex[..16]));
+                        let backup =
+                            directory.join(format!("{harness}-{}.config-backup.json", &bhex[..16]));
                         if !backup.exists() {
                             let c_bak = CString::new(backup.as_os_str().as_bytes())
                                 .map_err(|e| e.to_string())?;
@@ -1305,11 +1335,7 @@ pub fn integrations(
     let parts: Vec<String> = HARNESS_ORDER
         .iter()
         .filter_map(|&k| {
-            let st = harnesses
-                .get(k)?
-                .get("state")?
-                .as_str()?
-                .replace('_', " ");
+            let st = harnesses.get(k)?.get("state")?.as_str()?.replace('_', " ");
             Some(format!("{k} {st}"))
         })
         .collect();

@@ -205,9 +205,9 @@ pub fn validate_context(context: &Value) -> Result<(), String> {
             .as_object()
             .ok_or_else(|| "Invalid event".to_string())?;
         if !required_event.iter().all(|k| ev.contains_key(*k))
-            || ev
-                .keys()
-                .any(|k| !required_event.contains(k.as_str()) && !optional_event.contains(k.as_str()))
+            || ev.keys().any(|k| {
+                !required_event.contains(k.as_str()) && !optional_event.contains(k.as_str())
+            })
         {
             return Err("Invalid event".into());
         }
@@ -260,10 +260,12 @@ pub fn validate_context(context: &Value) -> Result<(), String> {
                     return Err("Invalid field".into());
                 }
             }
-            if fobj
-                .keys()
-                .any(|k| !matches!(k.as_str(), "value" | "provenance" | "availability" | "truncated"))
-            {
+            if fobj.keys().any(|k| {
+                !matches!(
+                    k.as_str(),
+                    "value" | "provenance" | "availability" | "truncated"
+                )
+            }) {
                 return Err("Invalid field".into());
             }
             if let Some(v) = fobj.get("value") {
@@ -330,10 +332,12 @@ pub fn validate_context(context: &Value) -> Result<(), String> {
                 return Err("Invalid artifact".into());
             }
         }
-        if art
-            .keys()
-            .any(|k| !matches!(k.as_str(), "eventID" | "artifactID" | "mediaType" | "availability" | "localPath"))
-        {
+        if art.keys().any(|k| {
+            !matches!(
+                k.as_str(),
+                "eventID" | "artifactID" | "mediaType" | "availability" | "localPath"
+            )
+        }) {
             return Err("Invalid artifact".into());
         }
         let eid = check_event_id(&art["eventID"])?;
@@ -354,7 +358,11 @@ pub fn validate_context(context: &Value) -> Result<(), String> {
         let src = src_val
             .as_object()
             .ok_or_else(|| "Invalid source state".to_string())?;
-        if src.len() != 3 || !["source", "state", "detail"].iter().all(|k| src.contains_key(*k)) {
+        if src.len() != 3
+            || !["source", "state", "detail"]
+                .iter()
+                .all(|k| src.contains_key(*k))
+        {
             return Err("Invalid source state".into());
         }
         for val in src.values() {

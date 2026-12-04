@@ -110,15 +110,11 @@ fn cmp_decimal(a: &str, b: &str) -> std::cmp::Ordering {
 }
 
 fn valid_semver_num(s: &str) -> bool {
-    !s.is_empty()
-        && s.bytes().all(|b| b.is_ascii_digit())
-        && (s.len() == 1 || !s.starts_with('0'))
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && (s.len() == 1 || !s.starts_with('0'))
 }
 
 fn valid_semver_ident(s: &str) -> bool {
-    !s.is_empty()
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
 #[derive(Debug, Clone)]
@@ -245,12 +241,14 @@ impl Ord for NpmSemVer {
         cmp_decimal(&self.major, &other.major)
             .then_with(|| cmp_decimal(&self.minor, &other.minor))
             .then_with(|| cmp_decimal(&self.patch, &other.patch))
-            .then_with(|| match (self.prerelease.is_empty(), other.prerelease.is_empty()) {
-                (true, true) => std::cmp::Ordering::Equal,
-                (true, false) => std::cmp::Ordering::Greater,
-                (false, true) => std::cmp::Ordering::Less,
-                (false, false) => self.prerelease.cmp(&other.prerelease),
-            })
+            .then_with(
+                || match (self.prerelease.is_empty(), other.prerelease.is_empty()) {
+                    (true, true) => std::cmp::Ordering::Equal,
+                    (true, false) => std::cmp::Ordering::Greater,
+                    (false, true) => std::cmp::Ordering::Less,
+                    (false, false) => self.prerelease.cmp(&other.prerelease),
+                },
+            )
     }
 }
 
@@ -476,9 +474,7 @@ impl Selector {
                 }
                 let mut out = Vec::with_capacity(versions.len());
                 for item in versions {
-                    let s = item
-                        .as_str()
-                        .ok_or_else(|| "Invalid version".to_string())?;
+                    let s = item.as_str().ok_or_else(|| "Invalid version".to_string())?;
                     parse_version(ecosystem, s)?;
                     out.push(s.to_string().into_boxed_str());
                 }
@@ -758,7 +754,10 @@ impl PolicyRecord {
             "license".into(),
             Value::String(self.source.expected_license().into()),
         );
-        map.insert("url".into(), Value::String(self.url.resolve(self.source, &self.id)));
+        map.insert(
+            "url".into(),
+            Value::String(self.url.resolve(self.source, &self.id)),
+        );
         map.insert(
             "published".into(),
             self.published
@@ -784,7 +783,11 @@ pub fn validate_selector(ecosystem: &str, selector: &Value) -> Result<(), String
     Selector::from_value(ecosystem, selector).map(|_| ())
 }
 
-pub fn matches_selector(ecosystem: &str, selector: &Value, candidate: &str) -> Result<bool, String> {
+pub fn matches_selector(
+    ecosystem: &str,
+    selector: &Value,
+    candidate: &str,
+) -> Result<bool, String> {
     let parsed = parse_version(ecosystem, candidate)?;
     let sel = Selector::from_value(ecosystem, selector)?;
     sel.matches_parsed(ecosystem, &parsed)
@@ -881,8 +884,8 @@ impl Policy {
                 .get("ecosystem")
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| "Invalid package or source".to_string())?;
-            let ecosystem = EcosystemKind::parse(eco_str)
-                .ok_or_else(|| "Unsupported ecosystem".to_string())?;
+            let ecosystem =
+                EcosystemKind::parse(eco_str).ok_or_else(|| "Unsupported ecosystem".to_string())?;
             let name = r
                 .get("name")
                 .and_then(|v| v.as_str())
@@ -980,10 +983,7 @@ impl Policy {
                 classification_review,
             });
         }
-        let sources = obj
-            .get("sources")
-            .cloned()
-            .unwrap_or_else(|| json!({}));
+        let sources = obj.get("sources").cloned().unwrap_or_else(|| json!({}));
         let canon = canonical(&payload)?;
         let digest: [u8; 32] = Sha256::digest(&canon).into();
         Self::finalize(
@@ -1028,11 +1028,10 @@ impl Policy {
             if rec.ecosystem != eco_kind || rec.name.as_ref() != norm_name.as_str() {
                 break;
             }
-            let matched = rec
-                .selectors
-                .as_slice()
-                .iter()
-                .any(|sel| sel.matches_parsed(ecosystem, &parsed_candidate).unwrap_or(false));
+            let matched = rec.selectors.as_slice().iter().any(|sel| {
+                sel.matches_parsed(ecosystem, &parsed_candidate)
+                    .unwrap_or(false)
+            });
             if matched {
                 if rec.disposition == DispositionKind::Block {
                     has_block = true;
@@ -1203,9 +1202,7 @@ impl<'de> Deserialize<'de> for RawSelector {
                         }
                         let mut out = Vec::with_capacity(arr.len());
                         for item in arr {
-                            let s = item
-                                .as_str()
-                                .ok_or_else(|| val_err("Invalid version"))?;
+                            let s = item.as_str().ok_or_else(|| val_err("Invalid version"))?;
                             out.push(s.to_string().into_boxed_str());
                         }
                         Ok(RawSelector::Exact(out))
@@ -1322,24 +1319,24 @@ impl<'de> Deserialize<'de> for StreamingPolicyRecord {
                             }
                         }
                         "selectors" => {
-                            selectors = Some(
-                                map.next_value::<Vec<RawSelector>>()
-                                    .map_err(|e| {
-                                        let s = e.to_string();
-                                        if s.contains(VALIDATION_PREFIX) {
-                                            e
-                                        } else {
-                                            val_err("Invalid selectors")
-                                        }
-                                    })?,
-                            );
+                            selectors =
+                                Some(map.next_value::<Vec<RawSelector>>().map_err(|e| {
+                                    let s = e.to_string();
+                                    if s.contains(VALIDATION_PREFIX) {
+                                        e
+                                    } else {
+                                        val_err("Invalid selectors")
+                                    }
+                                })?);
                         }
                         "aliases" => {
                             let v: Value = map.next_value()?;
                             if let Some(arr) = v.as_array() {
                                 aliases = arr
                                     .iter()
-                                    .filter_map(|x| x.as_str().map(|s| s.to_string().into_boxed_str()))
+                                    .filter_map(|x| {
+                                        x.as_str().map(|s| s.to_string().into_boxed_str())
+                                    })
                                     .collect();
                             }
                         }
@@ -2037,12 +2034,12 @@ pub fn osv_records(
             selectors.clear();
             unsupported = true;
         }
-        let disposition = if reviewed_ids.contains(identifier) && !selectors.is_empty() && !unsupported
-        {
-            "block"
-        } else {
-            "review"
-        };
+        let disposition =
+            if reviewed_ids.contains(identifier) && !selectors.is_empty() && !unsupported {
+                "block"
+            } else {
+                "review"
+            };
         let url = format!("https://osv.dev/vulnerability/{identifier}");
         if let Ok(r) = report(
             "openssf",
@@ -2082,7 +2079,11 @@ pub fn github_records(document: &Value) -> Vec<Value> {
         .and_then(|v| v.as_array())
         .map(|arr| {
             arr.iter()
-                .filter_map(|item| item.get("value").and_then(|v| v.as_str()).map(|s| s.to_string()))
+                .filter_map(|item| {
+                    item.get("value")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string())
+                })
                 .collect()
         })
         .unwrap_or_default();
@@ -2092,9 +2093,9 @@ pub fn github_records(document: &Value) -> Vec<Value> {
         .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
         .unwrap_or_default();
     let is_imported_openssf = aliases.iter().any(|v| v.starts_with("MAL-"))
-        || references
-            .iter()
-            .any(|v| v.contains("ossf/malicious-packages") || v.contains("osv.dev/vulnerability/MAL-"));
+        || references.iter().any(|v| {
+            v.contains("ossf/malicious-packages") || v.contains("osv.dev/vulnerability/MAL-")
+        });
 
     let Some(vulns) = document.get("vulnerabilities").and_then(|v| v.as_array()) else {
         return rows;
@@ -2207,9 +2208,7 @@ pub fn build_payload(
         );
         if let Some(previous) = grouped.get_mut(&key) {
             if let (Some(prev_sels), Some(new_sels)) = (
-                previous
-                    .get_mut("selectors")
-                    .and_then(|v| v.as_array_mut()),
+                previous.get_mut("selectors").and_then(|v| v.as_array_mut()),
                 row.get("selectors").and_then(|v| v.as_array()),
             ) {
                 for s in new_sels {

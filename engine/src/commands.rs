@@ -78,8 +78,7 @@ static MSHTA: LazyLock<Regex> = LazyLock::new(|| {
 });
 static POWERSHELL: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\b(?:powershell|pwsh)(?:\.exe)?\b(.*)").unwrap());
-static PS_FLAG: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?:^|\s)-([A-Za-z]+)").unwrap());
+static PS_FLAG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?:^|\s)-([A-Za-z]+)").unwrap());
 static SUBST_MARKER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\$\(|<\(|`").unwrap());
 static CHMOD_EXEC: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\bchmod\b[^;\r\n]*\+x\b").unwrap());
@@ -108,7 +107,14 @@ static CREDENTIAL_FILES: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
     .collect()
 });
 
-const CREDENTIAL_DIRS: &[&str] = &[".ssh", ".aws", ".gnupg", ".kube", ".config/gcloud", ".azure"];
+const CREDENTIAL_DIRS: &[&str] = &[
+    ".ssh",
+    ".aws",
+    ".gnupg",
+    ".kube",
+    ".config/gcloud",
+    ".azure",
+];
 const CREDENTIAL_ROOT_COMPONENTS: &[&str] = &[
     ".aws", ".ssh", ".gnupg", ".kube", ".docker", ".config", ".azure",
 ];
@@ -159,7 +165,10 @@ fn wrapper_takes_value(wrapper: &str, option: &str) -> bool {
             "-u" | "-g" | "-h" | "-p" | "-C" | "-D" | "-R" | "-T" | "--user" | "--group" | "--host"
         ),
         "doas" => matches!(option, "-u" | "-C"),
-        "env" => matches!(option, "-u" | "--unset" | "-C" | "--chdir" | "-S" | "--split-string"),
+        "env" => matches!(
+            option,
+            "-u" | "--unset" | "-C" | "--chdir" | "-S" | "--split-string"
+        ),
         "time" => matches!(option, "-o" | "--output" | "-f" | "--format"),
         _ => false,
     }
@@ -397,9 +406,7 @@ pub fn is_credential_path(token: &str, include_dotenv: bool) -> bool {
         return true;
     }
     if let Some((directory, fname)) = normalized.rsplit_once('/') {
-        return directory == ".ssh"
-            && !SSH_NOT_SECRET.contains(&fname)
-            && !fname.ends_with(".pub");
+        return directory == ".ssh" && !SSH_NOT_SECRET.contains(&fname) && !fname.ends_with(".pub");
     }
     false
 }

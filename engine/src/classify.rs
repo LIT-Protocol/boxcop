@@ -41,7 +41,10 @@ static CLINICAL_MARKERS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
 });
 static PATIENT_WORD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\bpatient\b").unwrap());
 static PATIENT_CONTEXT: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(?:diagnosis|DOB|date\s+of\s+birth|MRN|prescription|medication|ICD-?10|symptom)\b").unwrap()
+    Regex::new(
+        r"(?i)\b(?:diagnosis|DOB|date\s+of\s+birth|MRN|prescription|medication|ICD-?10|symptom)\b",
+    )
+    .unwrap()
 });
 static HR: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
@@ -62,23 +65,27 @@ static OTP: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&pat).unwrap()
 });
 static BUSINESS_RESTRICTION: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(?:confidential|board[- ]only|nonpublic|unannounced|embargoed|unreleased)\b").unwrap()
+    Regex::new(r"(?i)\b(?:confidential|board[- ]only|nonpublic|unannounced|embargoed|unreleased)\b")
+        .unwrap()
 });
 static BUSINESS_DETAIL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b(?:acquisition|merger|takeover|offer|earnings|revenue forecast|financial results)\b").unwrap()
 });
-static BUSINESS_VALUE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)\$\s*\d|\b\d+(?:\.\d+)?\s*(?:million|billion|percent)\b").unwrap());
+static BUSINESS_VALUE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\$\s*\d|\b\d+(?:\.\d+)?\s*(?:million|billion|percent)\b").unwrap()
+});
 static URL_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?i)(?:[a-zA-Z][a-zA-Z0-9+.-]*://|//)[^\s<>"']+|[^\s/:<>"']+:[^\s/<>"']+@[^\s<>"']+|[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}[/?#][^\s<>"']*"#).unwrap()
 });
 static CONTROL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[\x00-\x1f\x7f-\x9f]").unwrap());
 
 static EQ_ONLY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[\w-]+[ \t]*={2,3}$").unwrap());
-static JS_TYPE_CHECK: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[\w-]+[ \t]*=[ \t]*typeof[ \t]+[A-Za-z_$][\w$]*[ \t]*={2,3}").unwrap());
+static JS_TYPE_CHECK: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^[\w-]+[ \t]*=[ \t]*typeof[ \t]+[A-Za-z_$][\w$]*[ \t]*={2,3}").unwrap()
+});
 static BEARER_REFERENCE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)^Authorization:\s*Bearer\s+\$(?:[A-Za-z_]\w*|\{[A-Za-z_]\w*\})(["'])$"#).unwrap()
+    Regex::new(r#"(?i)^Authorization:\s*Bearer\s+\$(?:[A-Za-z_]\w*|\{[A-Za-z_]\w*\})(["'])$"#)
+        .unwrap()
 });
 static BEARER_PREFIX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^Bearer\s+").unwrap());
 
@@ -123,13 +130,12 @@ fn replace_phones(text: &str, replacement: &str) -> String {
 }
 
 pub fn restricted_business(text: &str) -> bool {
-    text.split(['.', '!', '?', '\n'])
-        .any(|sentence| {
-            sentence.chars().count() <= 500
-                && BUSINESS_RESTRICTION.is_match(sentence)
-                && BUSINESS_DETAIL.is_match(sentence)
-                && BUSINESS_VALUE.is_match(sentence)
-        })
+    text.split(['.', '!', '?', '\n']).any(|sentence| {
+        sentence.chars().count() <= 500
+            && BUSINESS_RESTRICTION.is_match(sentence)
+            && BUSINESS_DETAIL.is_match(sentence)
+            && BUSINESS_VALUE.is_match(sentence)
+    })
 }
 
 fn redacted_assignment(matched: &str) -> bool {
@@ -183,10 +189,7 @@ pub fn classify(text: &str) -> Vec<String> {
     if SSN.is_match(text) {
         labels.push("ssn".to_string());
     }
-    let clinical_count = CLINICAL_MARKERS
-        .iter()
-        .filter(|m| m.is_match(text))
-        .count();
+    let clinical_count = CLINICAL_MARKERS.iter().filter(|m| m.is_match(text)).count();
     if MEDICAL.is_match(text)
         || (PATIENT_WORD.is_match(text) && PATIENT_CONTEXT.is_match(text))
         || clinical_count >= 2
@@ -232,10 +235,7 @@ fn parse_host_port(authority: &str) -> Result<(String, Option<u16>), ()> {
         return Err(());
     }
     // Strip any query/fragment attached directly to authority (no slash in URL).
-    let authority = authority
-        .split(['?', '#'])
-        .next()
-        .unwrap_or(authority);
+    let authority = authority.split(['?', '#']).next().unwrap_or(authority);
     if authority.is_empty() {
         return Err(());
     }

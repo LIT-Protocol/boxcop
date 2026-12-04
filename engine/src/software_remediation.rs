@@ -193,7 +193,8 @@ pub fn items_for_home(report: &Value, home: &Path) -> Vec<Value> {
             .to_string();
         let mut adapter = "review".to_string();
         let mut detail =
-            "Review vendor guidance; no verified automatic update handler is available.".to_string();
+            "Review vendor guidance; no verified automatic update handler is available."
+                .to_string();
         let path = Path::new(&location);
 
         if BREW_NAMES.contains(&name.as_str())
@@ -677,12 +678,7 @@ pub fn dependency_issues_with(
             if error.returncode != Some(1) || error.stdout.trim().is_empty() {
                 return Err(error);
             }
-            Ok(error
-                .stdout
-                .trim()
-                .lines()
-                .map(|s| s.to_string())
-                .collect())
+            Ok(error.stdout.trim().lines().map(|s| s.to_string()).collect())
         }
     }
 }
@@ -702,7 +698,10 @@ pub fn prepare_with(ops: &dyn RemediationOps, item: &Value, report: &Value) -> V
     base.insert("impact".to_string(), Value::String(String::new()));
     base.insert("fingerprint".to_string(), Value::String(String::new()));
 
-    let adapter = item.get("adapter").and_then(|v| v.as_str()).unwrap_or("review");
+    let adapter = item
+        .get("adapter")
+        .and_then(|v| v.as_str())
+        .unwrap_or("review");
     if adapter == "review" {
         let detail = item
             .get("detail")
@@ -781,12 +780,16 @@ pub fn prepare_with(ops: &dyn RemediationOps, item: &Value, report: &Value) -> V
                 Some(120.0),
             )?;
             let parsed_info: Value = serde_json::from_str(&raw_info).map_err(|_| {
-                UpdateError::new("Could not verify the update plan. Recheck the package manager and retry.")
+                UpdateError::new(
+                    "Could not verify the update plan. Recheck the package manager and retry.",
+                )
             })?;
             let formulae = parsed_info
                 .get("formulae")
                 .and_then(|v| v.as_array())
-                .ok_or_else(|| UpdateError::new("Only the official Homebrew formula is supported."))?;
+                .ok_or_else(|| {
+                    UpdateError::new("Only the official Homebrew formula is supported.")
+                })?;
             if formulae.len() != 1
                 || formulae[0].get("name").and_then(|v| v.as_str()) != Some(item_name)
                 || formulae[0].get("tap").and_then(|v| v.as_str()) != Some("homebrew/core")
@@ -796,14 +799,23 @@ pub fn prepare_with(ops: &dyn RemediationOps, item: &Value, report: &Value) -> V
                 ));
             }
             let formula = &formulae[0];
-            if formula.get("pinned").and_then(|v| v.as_bool()).unwrap_or(false)
-                || formula.get("deprecated").and_then(|v| v.as_bool()).unwrap_or(false)
-                || formula.get("disabled").and_then(|v| v.as_bool()).unwrap_or(false)
+            if formula
+                .get("pinned")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+                || formula
+                    .get("deprecated")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+                || formula
+                    .get("disabled")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
             {
-                return Err(UpdateError::new(
-                    "Pinned or unavailable formula needs manual review.",
-                )
-                .with_category("migration_needed"));
+                return Err(
+                    UpdateError::new("Pinned or unavailable formula needs manual review.")
+                        .with_category("migration_needed"),
+                );
             }
 
             if adapter == "homebrew_cleanup" {
@@ -926,7 +938,11 @@ pub fn prepare_with(ops: &dyn RemediationOps, item: &Value, report: &Value) -> V
             let pyenv_root = ops.home().join(".pyenv/versions");
             let rel = Path::new(item_location)
                 .strip_prefix(&pyenv_root)
-                .map_err(|_| UpdateError::new("Could not verify the update plan. Recheck the package manager and retry."))?;
+                .map_err(|_| {
+                    UpdateError::new(
+                        "Could not verify the update plan. Recheck the package manager and retry.",
+                    )
+                })?;
             let first_part = rel
                 .components()
                 .next()
@@ -945,14 +961,21 @@ pub fn prepare_with(ops: &dyn RemediationOps, item: &Value, report: &Value) -> V
             let tmp_dir = Builder::new()
                 .prefix("boxcop-pillow-")
                 .tempdir()
-                .map_err(|_| UpdateError::new("Could not verify the update plan. Recheck the package manager and retry."))?;
+                .map_err(|_| {
+                    UpdateError::new(
+                        "Could not verify the update plan. Recheck the package manager and retry.",
+                    )
+                })?;
             let report_path = tmp_dir.path().join("resolution.json");
             let mut resolve_cmd = pillow_command(&python, "Pillow>=13.0.0,<14.0.0");
             resolve_cmd.push("--dry-run".to_string());
             resolve_cmd.push("--report".to_string());
             resolve_cmd.push(report_path.to_string_lossy().into_owned());
             if let Err(error) = ops.run_cmd(&resolve_cmd, Some(120.0)) {
-                let cat = if error.diagnostics().contains("No matching distribution found") {
+                let cat = if error
+                    .diagnostics()
+                    .contains("No matching distribution found")
+                {
                     "migration_needed"
                 } else {
                     "needs_review"
@@ -964,16 +987,22 @@ pub fn prepare_with(ops: &dyn RemediationOps, item: &Value, report: &Value) -> V
                 .with_category(cat));
             }
             let meta = fs::metadata(&report_path).map_err(|_| {
-                UpdateError::new("Could not verify the update plan. Recheck the package manager and retry.")
+                UpdateError::new(
+                    "Could not verify the update plan. Recheck the package manager and retry.",
+                )
             })?;
             if meta.len() > 1024 * 1024 {
                 return Err(UpdateError::new("Package resolution report is too large."));
             }
             let report_text = fs::read_to_string(&report_path).map_err(|_| {
-                UpdateError::new("Could not verify the update plan. Recheck the package manager and retry.")
+                UpdateError::new(
+                    "Could not verify the update plan. Recheck the package manager and retry.",
+                )
             })?;
             let resolution_json: Value = serde_json::from_str(&report_text).map_err(|_| {
-                UpdateError::new("Could not verify the update plan. Recheck the package manager and retry.")
+                UpdateError::new(
+                    "Could not verify the update plan. Recheck the package manager and retry.",
+                )
             })?;
             let install = resolution_json
                 .get("install")
@@ -1031,13 +1060,11 @@ pub fn prepare_with(ops: &dyn RemediationOps, item: &Value, report: &Value) -> V
                 Some(120.0),
             )?;
             let conflicts: Value = serde_json::from_str(&conflicts_raw).map_err(|_| {
-                UpdateError::new("Could not verify the update plan. Recheck the package manager and retry.")
+                UpdateError::new(
+                    "Could not verify the update plan. Recheck the package manager and retry.",
+                )
             })?;
-            if conflicts
-                .as_array()
-                .map(|a| !a.is_empty())
-                .unwrap_or(true)
-            {
+            if conflicts.as_array().map(|a| !a.is_empty()).unwrap_or(true) {
                 return Err(UpdateError::new(
                     "Installed packages constrain Pillow to an incompatible version. Migrate this environment first.",
                 )
@@ -1076,7 +1103,10 @@ pub fn prepare_with(ops: &dyn RemediationOps, item: &Value, report: &Value) -> V
 
     if let Err(error) = step {
         base.insert("impact".to_string(), Value::String(error.message.clone()));
-        base.insert("diagnostics".to_string(), Value::String(error.diagnostics()));
+        base.insert(
+            "diagnostics".to_string(),
+            Value::String(error.diagnostics()),
+        );
         base.insert(
             "blocked_status".to_string(),
             Value::String(error.category.clone()),
@@ -1151,7 +1181,11 @@ where
                 .ok_or_else(|| UpdateError::new("Invalid Homebrew location."))?;
             executable = ops.check_executable(&prefix.join("bin/brew"), prefix)?;
             let command = if adapter == "homebrew_cleanup" {
-                vec![executable.clone(), "cleanup".to_string(), item_name.to_string()]
+                vec![
+                    executable.clone(),
+                    "cleanup".to_string(),
+                    item_name.to_string(),
+                ]
             } else {
                 vec![
                     executable.clone(),
@@ -1209,9 +1243,11 @@ where
                                 installation(r) == item_location
                             } else {
                                 r.get("name").and_then(|v| v.as_str()) == Some("pillow")
-                                    && Path::new(r.get("path").and_then(|v| v.as_str()).unwrap_or(""))
-                                        .parent()
-                                        .and_then(|p| p.parent())
+                                    && Path::new(
+                                        r.get("path").and_then(|v| v.as_str()).unwrap_or(""),
+                                    )
+                                    .parent()
+                                    .and_then(|p| p.parent())
                                         == loc_parent2
                             }
                         })
@@ -1385,7 +1421,10 @@ pub fn load_results_in(base_dir: &Path) -> Vec<Value> {
 }
 
 pub fn save_result(result: &Value) -> Result<Value, String> {
-    save_result_in(&home_dir().join("Library/Application Support/BoxCop"), result)
+    save_result_in(
+        &home_dir().join("Library/Application Support/BoxCop"),
+        result,
+    )
 }
 
 pub fn save_result_in(base_dir: &Path, result: &Value) -> Result<Value, String> {
@@ -1580,7 +1619,10 @@ pub fn main(argv: &[String]) -> i32 {
             }
             let mut in_prog = context.clone();
             in_prog.insert("id".to_string(), Value::String(id.to_string()));
-            in_prog.insert("status".to_string(), Value::String("in_progress".to_string()));
+            in_prog.insert(
+                "status".to_string(),
+                Value::String("in_progress".to_string()),
+            );
             in_prog.insert(
                 "detail".to_string(),
                 Value::String(
@@ -1594,7 +1636,10 @@ pub fn main(argv: &[String]) -> i32 {
             *ACTIVE_CONSOLE.lock().unwrap() = Some(console);
             let outcome = apply(id, fp, || Scan::new().run(None));
             if let Some(mut c) = ACTIVE_CONSOLE.lock().unwrap().take() {
-                let st = outcome.get("status").and_then(|v| v.as_str()).unwrap_or("failed");
+                let st = outcome
+                    .get("status")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("failed");
                 let dt = outcome.get("detail").and_then(|v| v.as_str()).unwrap_or("");
                 c.finish(st, dt);
             }
@@ -1615,7 +1660,10 @@ pub fn main(argv: &[String]) -> i32 {
 
     match outcome {
         Ok(val) => {
-            println!("{}", serde_json::to_string(&val).unwrap_or_else(|_| "{}".to_string()));
+            println!(
+                "{}",
+                serde_json::to_string(&val).unwrap_or_else(|_| "{}".to_string())
+            );
             0
         }
         Err(_) => {

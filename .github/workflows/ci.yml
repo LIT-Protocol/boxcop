@@ -1,10 +1,11 @@
 name: CI
 
-# Pull requests and pushes to main run the Python tests on Linux and, on a
-# GitHub-hosted Mac, the Swift tests plus an ad-hoc signed limited-development
-# build with a first-launch smoke test. No signing secrets are used here. The
-# limited-development build has no network extension; the signed build that
-# includes it is made by build.sh locally or by the Release workflow.
+# Pull requests and pushes to main run the Rust engine/tools tests and Python
+# packaging/script tests on Linux and, on a GitHub-hosted Mac, the Rust tests,
+# Swift tests, and an ad-hoc signed limited-development build with a first-launch
+# smoke test. No signing secrets are used here. The limited-development build
+# has no network extension; the signed build that includes it is made by
+# build.sh locally or by the Release workflow.
 
 on:
   push:
@@ -20,8 +21,25 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  rust:
+    name: Rust tests (Linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Toolchain
+        run: |
+          rustc --version
+          cargo --version
+      - name: Tests
+        run: cargo test --workspace --locked
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
   python:
-    name: Python tests (Linux)
+    name: Packaging & script tests (Linux)
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -35,8 +53,9 @@ jobs:
         run: |
           python -m venv .venv
           .venv/bin/python -m pip install --disable-pip-version-check -r requirements.txt
+      - name: Build engine for packaging smoke
+        run: cargo build --locked --bin boxcop-engine
       - name: Tests
-        # Tests that need macOS, npm, pnpm or uv skip themselves when the tool is absent.
         run: env -u PYTHONPATH -u PYTHONHOME .venv/bin/python -m pytest -q tests
 
   macos:
@@ -56,7 +75,11 @@ jobs:
           uname -m
           xcodebuild -version
           swift --version
+          rustc --version
+          cargo --version
           python3.12 --version
+      - name: Rust tests
+        run: cargo test --workspace --locked
       - name: Swift tests (streamed, 120 s deadline per run)
         run: bash desktop/macos/scripts/ci_swift_tests.sh 120 "$RUNNER_TEMP/out/swift-diagnostics"
       - name: Build limited-development app (ad-hoc signed, no network extension)

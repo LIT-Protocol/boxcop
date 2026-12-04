@@ -17,9 +17,10 @@ Update documentation when behavior or protection coverage changes. Add regressio
 coverage for fixes and meaningful tests for new enforcement behavior. Use inert
 fixtures rather than live malware.
 
-Run the relevant Python tests with `.venv/bin/python -m pytest -q tests` and Swift
-tests with `swift test --package-path desktop/macos`. Note any checks you could
-not run. Test system-changing features in a dedicated macOS VM; see
+Run the Rust tests with `cargo test --workspace`, Swift tests with
+`swift test --package-path desktop/macos`, and packaging/script tests with
+`.venv/bin/python -m pytest -q tests`. Note any checks you could not run. Test
+system-changing features in a dedicated macOS VM; see
 [the VM guide](docs/vm-lab.md).
 
 Security claims must match tested coverage. Model output must never loosen policy

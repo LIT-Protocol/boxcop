@@ -6,10 +6,11 @@ How to work on BoxCop from a checkout. For building the app see
 
 ## Setup
 
-You need a Mac running macOS 14 or later, Xcode Command Line Tools and
-Python 3.12.
+You need a Mac running macOS 14 or later, Xcode Command Line Tools, Rust (`cargo`), and
+Python 3.12 (for DMG packaging and release/script tests).
 
 ```sh
+cargo build --workspace
 python3.12 -m venv .venv
 .venv/bin/python -m pip install -r requirements.txt
 ```
@@ -20,27 +21,27 @@ python3.12 -m venv .venv
 ## Tests
 
 ```sh
-.venv/bin/python -m pytest -q tests          # the engine and the build pipeline
+cargo test --workspace                       # the Rust engine and CLI tools
 swift test --package-path desktop/macos      # the app core and the network filter
+.venv/bin/python -m pytest -q tests          # packaging, signing, release and feed-review scripts
 ```
 
-The Python tests use temporary directories and never touch
+The test suites use temporary directories and never touch
 `~/Library/Application Support/BoxCop`, your `~/.npmrc` or your agent settings.
-Tests that need npm, pnpm, uv or the macOS sandbox skip themselves when the tool
-is missing. They also run on Linux, where the macOS-only ones skip.
+Tests that need macOS-only tools skip themselves on Linux.
 
-CI runs both suites on every pull request and push to `main`, then builds a
+CI runs all suites on every pull request and push to `main`, then builds a
 limited-development app and runs the first-launch smoke test; see
 `.github/workflows/ci.yml`.
 
 ## Running the engine from source
 
-The engine is the Python package in `server/`. The app talks to it over a pipe,
-and each one-shot job is a command-line mode. `desktop/macos/scripts/engine_entry.py`
-runs it from the checkout exactly as the frozen `boxcop-engine` runs in the app.
+The engine is the Rust crate in `engine/` (`boxcop-engine`). The app talks to it over a pipe,
+and each one-shot job is a command-line mode.
 
 ```sh
-engine() { .venv/bin/python -I -B desktop/macos/scripts/engine_entry.py "$@"; }
+cargo build --bin boxcop-engine
+engine() { target/debug/boxcop-engine "$@"; }
 
 engine --self-test                                   # offline check; one JSON line
 engine --protection-status --data-dir /tmp/boxcop-dev-data
@@ -71,10 +72,10 @@ Mac.
 ## Command-line tools
 
 ```sh
-.venv/bin/python tools/skill_scan.py /path/to/downloaded/skill    # check a skill before use
-.venv/bin/python tools/supply_inventory.py --root /path/to/project  # inventory one folder
-.venv/bin/python -m tools.package_feed --help                     # build a signed malware feed
-./update_from_feed.sh --fetch-only                                # fetch the security feeds
+cargo run --bin boxcop-skill-scan -- /path/to/downloaded/skill      # check a skill before use
+cargo run --bin boxcop-supply-inventory -- --root /path/to/project  # inventory one folder
+cargo run --bin boxcop-package-feed -- --help                       # build a signed malware feed
+./update_from_feed.sh --fetch-only                                  # fetch the security feeds
 ```
 
 See [skill-security.md](skill-security.md), [software-exposure.md](software-exposure.md),
@@ -99,10 +100,10 @@ See [skill-security.md](skill-security.md), [software-exposure.md](software-expo
 
 | Path | Contents |
 | --- | --- |
-| `server/` | The engine |
-| `tools/` | Command-line tools that use the engine's modules |
+| `engine/` | The Rust engine (`boxcop-engine`) |
+| `tools/` | Rust command-line tools that use the engine's library |
 | `scripts/security_feed_review.py`, `update_from_feed.sh` | The security feed review |
-| `tests/` | Python tests |
+| `tests/` | Packaging/script Python tests and VM acceptance tools |
 | `desktop/macos/Sources/` | Swift targets `BoxCopCore`, `BoxCop`, `BoxCopNetworkFilter`, `BoxCopProbe` |
 | `desktop/macos/scripts/` | Build, signing, release and lab scripts |
 | `desktop/macos/Resources/` | `Info.plist`, icon, DMG artwork, the bundled threat list |

@@ -147,14 +147,14 @@ class FeedTests(unittest.TestCase):
                          [dict(row, status='partial', evidence=['missing.py'])]]:
                 with self.assertRaises(ValueError):
                     check(rows)
-            (root / 'tests').mkdir()
-            (root / 'tests/check.py').write_text('')
-            check([dict(row, status='covered', evidence=['tests/check.py'])])
+            (root / 'engine/tests').mkdir(parents=True)
+            (root / 'engine/tests/check.rs').write_text('')
+            check([dict(row, status='covered', evidence=['engine/tests/check.rs'])])
             with self.assertRaises(ValueError):
                 check([dict(row, evidence=['../outside.py'])])
 
     def test_changed_scope_rejects_workflow_changes(self):
-        with patch.object(review, 'output', side_effect=['server/rule.py', '.github/workflows/run.yml']):
+        with patch.object(review, 'output', side_effect=['engine/src/rule.rs', '.github/workflows/run.yml']):
             with self.assertRaises(ValueError):
                 review.changed_paths(Path('.'))
 
@@ -189,7 +189,7 @@ class FeedTests(unittest.TestCase):
                 argv = ['review'] + (['--no-publish'] if mode == 'no-publish' else [])
                 with patch.object(review, 'ROOT', root), patch.object(review, 'collect', return_value=[]), \
                         patch.object(review, 'run', side_effect=fake_run), patch.object(review, 'output', side_effect=fake_output), \
-                        patch.object(review, 'validate_review'), patch.object(review, 'changed_paths', return_value=['server/rule.py']), \
+                        patch.object(review, 'validate_review'), patch.object(review, 'changed_paths', return_value=['engine/src/rule.rs']), \
                         patch.object(sys, 'argv', argv):
                     if mode == 'test-failure':
                         with self.assertRaises(subprocess.CalledProcessError):

@@ -27,10 +27,11 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
-        with:
-          python-version: '3.12'
-      - run: python -m pip install -r requirements.txt
+      - name: Build feed publisher
+        run: |
+          rustc --version
+          cargo --version
+          cargo build --release --locked --bin boxcop-github-package-feed
       - name: Restore the latest publisher state
         run: |
           ref=refs/heads/package-feed
@@ -57,7 +58,7 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
           BOXCOP_FEED_SIGNING_KEY_BASE64: ${{ secrets.BOXCOP_FEED_SIGNING_KEY_BASE64 }}
           APPROVE_DIGEST: ${{ inputs.approve_digest }}
-        run: python -m tools.github_package_feed
+        run: target/release/boxcop-github-package-feed
       - name: Save checkpoints for retry after a source failure
         if: failure() && steps.refresh.outcome == 'failure'
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830

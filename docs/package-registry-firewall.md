@@ -149,18 +149,18 @@ assertions, process withdrawals, and preserve any still-active independent repor
 
 This section is for whoever publishes a feed. Using BoxCop does not require it.
 
-Use Python 3.12 and the repository dependencies. Run this on the publisher, not on
+Use Rust (`cargo`) to build and run the publisher tools. Run this on the publisher, not on
 every endpoint. Full initial GitHub ingestion can exceed unauthenticated rate
 limits; supply a GitHub API token through `GITHUB_TOKEN`, never a command argument.
 Only GitHub API requests receive it; dependency names from installs are never sent
 to an intelligence provider.
 
 ```sh
-python -m tools.package_feed keygen \
+cargo run --release --bin boxcop-package-feed -- keygen \
   --private-key .context/package-publisher/private.key \
   --public-key .context/package-publisher/public.key
 
-python -m tools.package_feed build \
+cargo run --release --bin boxcop-package-feed -- build \
   --private-key .context/package-publisher/private.key \
   --state-dir .context/package-publisher/state \
   --output .context/package-publisher/policy.json \
@@ -279,9 +279,8 @@ are not advertised; clients obtain metadata from the authenticated artifact.
 ## Validation
 
 ```sh
-python -m pytest -q tests/test_package_intelligence.py \
-  tests/test_package_proxy.py tests/test_package_installs.py tests/test_package_routing.py \
-  tests/test_package_runtime.py tests/test_supply_chain.py
+cargo test -p boxcop-engine --test package_firewall --test inventory_and_advisories
+cargo test -p boxcop-tools --test publisher
 ```
 
 The real npm/pip tests use only locally generated inert archives and a simulated

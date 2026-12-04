@@ -1,0 +1,45 @@
+[package]
+name = "boxcop-tools"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "boxcop-package-feed"
+path = "src/bin/package_feed.rs"
+
+[[bin]]
+name = "boxcop-package-publisher"
+path = "src/bin/package_publisher.rs"
+
+[[bin]]
+name = "boxcop-github-package-feed"
+path = "src/bin/github_package_feed.rs"
+
+[[bin]]
+name = "boxcop-skill-scan"
+path = "src/bin/skill_scan.rs"
+
+[[bin]]
+name = "boxcop-supply-inventory"
+path = "src/bin/supply_inventory.rs"
+
+[dependencies]
+boxcop-engine = { path = "../engine" }
+base64.workspace = true
+chrono.workspace = true
+csv.workspace = true
+ed25519-dalek.workspace = true
+flate2.workspace = true
+hex.workspace = true
+libc.workspace = true
+rand.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+ureq.workspace = true
+url.workspace = true
+zip.workspace = true

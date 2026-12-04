@@ -1,6 +1,6 @@
 # Data formats
 
-BoxCop has two processes that exchange data: the Swift app and the Python engine
+BoxCop has two processes that exchange data: the Swift app and the Rust engine
 (`boxcop-engine`). This page describes the protocol between them, the security
 event format the app shows, and the files BoxCop writes.
 
@@ -170,11 +170,11 @@ decision.
 
 | Schema | Where |
 | --- | --- |
-| `boxcop.self-test.v1` | `server/self_test.py` |
-| `boxcop.protection-status.v1` | `server/self_test.py`, `BoxCopCore/ProtectionStatus.swift` |
+| `boxcop.self-test.v1` | `engine/src/self_test.rs` |
+| `boxcop.protection-status.v1` | `engine/src/self_test.rs`, `BoxCopCore/ProtectionStatus.swift` |
 | `boxcop.status.v1` | `BoxCop --status --json`, `BoxCopCore/ProtectionStatus.swift` |
-| `boxcop.software-inventory.v2` | `server/software_inventory.py` |
-| `boxcop.workflow-context.v1` | `server/workflow_context.py`, `BoxCopCore/WorkflowContext.swift` |
-| `boxcop.package-channel.v1` | `server/package_channel.py`: the feed URL and key pinned in a build |
-| `boxcop.package-policy.v1` | `server/package_intelligence.py`: the signed malware list. Publisher and client use the BoxCop wire format. |
+| `boxcop.software-inventory.v2` | `engine/src/software_inventory.rs` |
+| `boxcop.workflow-context.v1` | `engine/src/workflow_context.rs`, `BoxCopCore/WorkflowContext.swift` |
+| `boxcop.package-channel.v1` | `engine/src/package_channel.rs`: the feed URL and key pinned in a build |
+| `boxcop.package-policy.v1` | `engine/src/package_intelligence.rs`: the signed malware list. Publisher and client use the BoxCop wire format. |
 | `boxcop.encrypted.v1` | `BoxCopCore/JournalEncryption.swift`: one encrypted journal record |

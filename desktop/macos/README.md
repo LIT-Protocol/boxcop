@@ -12,9 +12,9 @@ The Swift package for the BoxCop app. The product is described in the
 | `BoxCopNetworkFilter` | Executable | The network system extension: records new connections and blocks hosts on the threat list. |
 | `BoxCopProbe` | Executable | A small command-line client for the engine, used by tests. |
 
-The Python engine is not part of this package. The app runs it as a child
-process: `Contents/Resources/engine/boxcop-engine` in a built app, or the engine
-you point it at when running from source.
+The Rust engine is not part of this package. The app runs it as a child
+process: `Contents/Resources/engine/boxcop-engine` in a built app, or the compiled
+engine you point it at when running from source.
 
 Requirements: macOS 14 or later, Xcode Command Line Tools (Swift 5.9 or later).
 Sparkle 2.10.1 is the only package dependency.
@@ -39,10 +39,9 @@ variables are honored only outside an `.app` bundle; a built app always uses its
 own engine and ignores them.
 
 ```sh
-python3.12 -m venv .venv && .venv/bin/python -m pip install -r requirements.txt
+cargo build --bin boxcop-engine
 
-export BOXCOP_ENGINE_EXECUTABLE="$PWD/.venv/bin/python"
-export BOXCOP_ENGINE_ARGUMENTS="[\"-I\",\"-B\",\"$PWD/desktop/macos/scripts/engine_entry.py\"]"
+export BOXCOP_ENGINE_EXECUTABLE="$PWD/target/debug/boxcop-engine"
 export BOXCOP_DATA_DIR="$PWD/.context/dev-data"     # optional: keep development data out of ~/Library
 
 swift run --package-path desktop/macos BoxCop
@@ -51,7 +50,7 @@ swift run --package-path desktop/macos BoxCop
 | Variable | Meaning |
 | --- | --- |
 | `BOXCOP_ENGINE_EXECUTABLE` | Absolute path of the program to run as the engine. Required when running from source. |
-| `BOXCOP_ENGINE_ARGUMENTS` | Optional JSON array of arguments placed before the engine's own, here the source launcher. |
+| `BOXCOP_ENGINE_ARGUMENTS` | Optional JSON array of arguments placed before the engine's own. |
 | `BOXCOP_DATA_DIR` | Optional absolute data directory instead of `~/Library/Application Support/BoxCop`. |
 
 A source run has no network extension, because macOS only loads one from a
@@ -108,8 +107,7 @@ python3.12 desktop/macos/scripts/build_app.py --profile limited-development --ou
 
 | Script | Purpose |
 | --- | --- |
-| `build_app.py` | The whole build: freezes the engine, builds and tests the Swift products, assembles, signs, checks, notarizes and packages. |
-| `engine_entry.py` | Entry point of the frozen engine; also runs the engine from source. |
+| `build_app.py` | The whole build: compiles the Rust engine, builds and tests the Swift products, assembles, signs, checks, notarizes and packages. |
 | `smoke_engine.py` | Runs the built engine's self-test and a short pipe session from an unrelated directory. |
 | `protected_bundle.py` | Validates provisioning profiles and embeds the network extension. |
 | `refresh_threat_domains.py` | Updates the bundled threat list in `Resources/ThreatDomains`. |
@@ -121,7 +119,7 @@ What the build puts in `BoxCop.app`:
 
 ```text
 Contents/MacOS/BoxCop
-Contents/Resources/engine/boxcop-engine      the frozen Python engine
+Contents/Resources/engine/boxcop-engine      the compiled Rust engine
 Contents/Frameworks/Sparkle.framework
 Contents/Library/SystemExtensions/local.sentinel.endpoint.network-filter.systemextension   distribution builds only
 ```

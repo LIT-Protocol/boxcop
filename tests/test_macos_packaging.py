@@ -79,9 +79,9 @@ def test_package_channel_defaults_to_official_feed_and_supports_custom_pin(tmp_p
         builder.prepare_package_channel(tmp_path)
     public = base64.b64encode(b'p' * 32).decode()
     monkeypatch.setenv('BOXCOP_PACKAGE_FEED_PUBLIC_KEY_BASE64', public)
-    options = builder.prepare_package_channel(tmp_path)
-    assert options[0] == '--add-data'
-    channel = json.loads((tmp_path / 'channel.json').read_text())
+    channel_path = builder.prepare_package_channel(tmp_path)
+    assert channel_path == tmp_path / 'channel.json'
+    channel = json.loads(channel_path.read_text())
     assert channel['public_key'] == public
     assert set(channel) == {'schema', 'url', 'public_key', 'minimum_sequence'}
 
@@ -149,81 +149,36 @@ def test_internal_bundle_links_allowed(tmp_path):
     builder.check_bundle_links(bundle)
 
 
-def test_build_runtime_dependencies_are_hash_locked_and_small():
-    path = MAC / "requirements-build.txt"
-    assert path.is_file(), "Pinned bundler requirements missing"
-    text = path.read_text()
-    for name in ("pydantic", "pyinstaller", "macholib", "pyinstaller-hooks-contrib"):
-        assert name + "==" in text
-    assert "--hash=sha256:" in text
-    for unnecessary in ("fastapi==", "uvicorn==", "onnxruntime==", "httpx==", "numpy=="):
-        assert unnecessary not in text
+def rust_engine_binary():
+    for profile in ("debug", "release"):
+        candidate = ROOT / "target" / profile / "boxcop-engine"
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return candidate
+    subprocess.run(["cargo", "build", "--locked", "--bin", "boxcop-engine"], cwd=ROOT, check=True)
+    return ROOT / "target" / "debug" / "boxcop-engine"
 
 
-def engine_tree(tmp_path, modules, pins=("pydantic==2.0.0 \\",)):
-    """A small fake checkout: server/ and tools/ sources plus requirement pins."""
-    root = tmp_path / "checkout"
-    for name, source in modules.items():
-        path = root / name
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(source)
-    (root / "server/assets").mkdir(parents=True, exist_ok=True)
-    mac = tmp_path / "mac"
-    mac.mkdir()
-    (mac / "requirements-build.txt").write_text("\n".join(pins) + "\n")
-    (mac / "requirements-packages.txt").write_text("")
-    return root, mac
-
-
-def test_engine_imports_follow_lazy_relative_and_namespace_imports(tmp_path):
-    builder = load_builder()
-    root, _ = engine_tree(tmp_path, {
-        "server/__init__.py": "",
-        "server/desktop.py": "import json\nfrom . import store\nfrom .models import Row\n"
-                             "def lazy():\n    from tools.helper import run\n    import yaml\n",
-        "server/store.py": "import sqlite3\ntry:\n    import orjson\nexcept ImportError:\n    orjson = None\n",
-        "server/models.py": "from pydantic import BaseModel\n",
-        "server/unused.py": "import numpy\n",
-        "tools/helper.py": "import httpx\n",
-        "tools/publisher.py": "import boto3\n",
-    })
-    local, required, optional = builder.engine_imports(root)
-    assert local == {"server", "server.desktop", "server.store", "server.models", "tools", "tools.helper"}
-    # Modules the engine never imports do not add dependencies to the app.
-    assert required == {"pydantic", "yaml", "httpx"}
-    assert optional == {"orjson"}
-
-
-def test_freeze_options_derive_from_engine_imports(tmp_path):
-    builder = load_builder()
-    root, mac = engine_tree(tmp_path, {
-        "server/__init__.py": "", "server/desktop.py": "from .models import Row\nimport yaml\n",
-        "server/models.py": "from pydantic import BaseModel\n",
-    }, pins=("pydantic==2.0.0 \\", "PyYAML==6.0 \\"))
-    options = builder.engine_freeze_options(root, mac)
-    assert options[:2] == ["--add-data", str(root / "server/assets/package-intelligence") + ":server/assets/package-intelligence"]
-    hidden = [options[index + 1] for index, value in enumerate(options) if value == "--hidden-import"]
-    assert hidden == ["pydantic", "server", "server.desktop", "server.models", "yaml"]
-
-
-def test_unpinned_engine_dependency_stops_the_build(tmp_path):
-    """A module that imports fine in a developer venv must not be missing from the frozen engine."""
-    builder = load_builder()
-    root, mac = engine_tree(tmp_path, {"server/__init__.py": "", "server/desktop.py": "import yaml\nimport pydantic\n"})
-    with pytest.raises(builder.BuildError, match="not pinned.*yaml"):
-        builder.engine_freeze_options(root, mac)
-
-
-def test_checked_in_engine_freezes_from_pinned_requirements_only():
-    builder = load_builder()
-    options = builder.engine_freeze_options()
-    hidden = {options[index + 1] for index, value in enumerate(options) if value == "--hidden-import"}
-    assert "server.desktop" in hidden
-    assert not hidden & {"server.local_inference", "server.workflow_judgment"}
-    # Removed with the clipboard classifier; they must not return to the bundle.
-    assert not hidden & {"onnxruntime", "tokenizers", "numpy", "huggingface_hub", "fastapi", "uvicorn"}
-    assert not any("models/minilm" in str(option) for option in options)
+def test_build_runtime_dependencies_are_locked_and_pyinstaller_removed():
+    assert (ROOT / "Cargo.toml").is_file()
+    assert (ROOT / "Cargo.lock").is_file()
+    assert not (MAC / "requirements-build.txt").exists()
+    assert not (MAC / "requirements-packages.txt").exists()
+    assert not (MAC / "scripts" / "engine_entry.py").exists()
     assert not list(MAC.glob("requirements-classifier.*"))
+
+
+def test_verify_engine_dylibs_allows_system_only_and_rejects_third_party():
+    builder = load_builder()
+    ok_otool = (
+        "/tmp/boxcop-engine:\n"
+        "\t/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation (compatibility version 150.0.0)\n"
+        "\t/usr/lib/libiconv.2.dylib (compatibility version 7.0.0)\n"
+        "\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0)\n"
+    )
+    builder.verify_engine_dylibs(Path("/tmp/boxcop-engine"), otool_output=ok_otool)
+    bad_otool = ok_otool + "\t/opt/homebrew/opt/openssl@3/lib/libcrypto.3.dylib (compatibility version 3.0.0)\n"
+    with pytest.raises(builder.BuildError, match="non-system"):
+        builder.verify_engine_dylibs(Path("/tmp/boxcop-engine"), otool_output=bad_otool)
 
 
 def load_smoke():
@@ -270,12 +225,10 @@ def test_frozen_smoke_rejects_invalid_protection_status(tmp_path, monkeypatch, r
 
 
 def test_source_engine_passes_the_same_smoke_as_the_frozen_one(tmp_path):
-    """The build runs this smoke against the frozen engine; run it here against the sources."""
+    """The build runs this smoke against the bundled engine; run it here against the compiled Rust engine."""
     smoke = load_smoke()
-    launcher = tmp_path / 'boxcop-engine'
-    launcher.write_text(f'#!/bin/sh\nexec {sys.executable!r} -I -B {str(MAC / "scripts/engine_entry.py")!r} "$@"\n')
-    launcher.chmod(0o755)
-    report = smoke.smoke(launcher, tmp_path / 'scratch')
+    engine = rust_engine_binary()
+    report = smoke.smoke(engine, tmp_path.resolve() / 'scratch')
     assert report['self_test']['ok'] is True
     assert report['protection_status']['schema'] == 'boxcop.protection-status.v1'
 
@@ -292,26 +245,18 @@ def test_packaged_lab_switches_are_read_from_the_swift_sources(tmp_path):
         assert removed not in sources
 
 
-def test_engine_launcher_does_not_start_http_or_import_model():
-    entry = MAC / "scripts" / "engine_entry.py"
-    assert entry.is_file(), "Frozen helper launcher missing"
-    source = entry.read_text()
-    assert "from server.desktop import main" in source
-    assert "server.app" not in source
-    assert "uvicorn" not in source
-
-
-def test_source_launcher_runs_isolated_from_unrelated_directory(tmp_path):
-    """Development path for `swift run`: real interpreter in isolated mode, no PYTHONPATH."""
-    entry = MAC / "scripts" / "engine_entry.py"
-    work = tmp_path / "unrelated-cwd"
+def test_rust_engine_runs_isolated_from_unrelated_directory(tmp_path):
+    """Development path for `swift run`: standalone Rust binary, minimal environment."""
+    engine = rust_engine_binary()
+    root = tmp_path.resolve()
+    work = root / "unrelated-cwd"
     work.mkdir()
     requests = [{"version": 1, "id": "status", "op": "status"}, {"version": 1, "id": "stop", "op": "shutdown"}]
-    result = subprocess.run([sys.executable, "-I", "-B", str(entry), "--data-dir", str(tmp_path / "data")],
-                            cwd=work, env={"PATH": "/usr/bin:/bin", "HOME": str(tmp_path)},
+    result = subprocess.run([str(engine), "--data-dir", str(root / "data")],
+                            cwd=work, env={"PATH": "/usr/bin:/bin", "HOME": str(root)},
                             input="".join(json.dumps(item) + "\n" for item in requests),
                             capture_output=True, text=True, timeout=30)
-    assert result.returncode == 0, "Source launcher could not start the real desktop service"
+    assert result.returncode == 0, "Rust engine could not start the desktop service"
     responses = [json.loads(line) for line in result.stdout.splitlines()]
     assert [item["id"] for item in responses] == ["status", "stop"]
     assert all(item["ok"] is True for item in responses)
@@ -502,6 +447,7 @@ def test_distribution_wrapper_requires_signing_and_notarization(tmp_path, case):
     capture = tmp_path / 'arguments.json'
     feed_capture = tmp_path / 'feed.json'
     scripts = {
+        'cargo': '#!/bin/sh\nexit 0\n',
         'date': '#!/bin/sh\nprintf "1793748000\\n"\n',
         'uname': '#!/bin/sh\nprintf "Darwin\\n"\n',
         'security': '#!/bin/sh\ncat <<\'IDENTITIES\'\n' + identity_output + 'IDENTITIES\n',

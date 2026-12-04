@@ -72,7 +72,7 @@ and benign cases. Large engineering gaps and unavailable sources remain explicit
 No news URL is automatically made a blocked domain; no feed prompt or exploit is
 executed. Tests distinguish inventory advice from prevention at an actual boundary.
 The wrapper validates ledger completeness and fingerprints, requires repository
-evidence for coverage claims, reruns its fixed Python regression suite and changed Python test files, runs Swift
+evidence for coverage claims, reruns `cargo test --workspace` and its Python tests, runs Swift
 tests for native changes, and checks the diff before committing. It cannot prove
 that a model's reasoning or cited evidence is correct: inspect the draft PR.
 

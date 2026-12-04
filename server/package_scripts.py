@@ -272,25 +272,25 @@ class Guard:
 
     def _record(self, run, host, port):
         key = (run.get('package'), run.get('version'), host, port)
-        for item in self.blocked:
-            if item['key'] == key:
-                item['count'] += 1
-                item['time'] = datetime.now(timezone.utc).isoformat(timespec='seconds')
-                return
         name = (run['package'] + ('@' + run['version'] if run.get('version') else '')) if run.get('package') else None
         script = (run.get('event') or 'install') + ' script'
         subject = (f"{run['agent']} started an install of {name}, whose {script}" if run.get('agent') and name
                    else f"The {script} of {name}" if name else 'A package install script')
         message = (f'{subject} tried to connect to {host or "an unnamed destination"}. BoxCop blocked the connection because '
                    'package install scripts can only reach approved destinations.')
-        self.blocked.appendleft(dict(key=key, id=secrets.token_hex(8), time=datetime.now(timezone.utc).isoformat(timespec='seconds'),
-            package=run.get('package'), package_version=run.get('version'), event=run.get('event'), agent=run.get('agent'),
-            project=run.get('project'), host=host, port=port, count=1, message=message))
         if self.log is not None:
             # Durable copy for the activity list: names and hosts only.
             self.log.append(dict(kind='script', package=run.get('package'), package_version=run.get('version'),
                                  agent=run.get('agent'), host=host, port=port, message=message),
                             repeat_of='|'.join(str(part) for part in ('script', *key)))
+        for item in self.blocked:
+            if item['key'] == key:
+                item['count'] += 1
+                item['time'] = datetime.now(timezone.utc).isoformat(timespec='seconds')
+                return
+        self.blocked.appendleft(dict(key=key, id=secrets.token_hex(8), time=datetime.now(timezone.utc).isoformat(timespec='seconds'),
+            package=run.get('package'), package_version=run.get('version'), event=run.get('event'), agent=run.get('agent'),
+            project=run.get('project'), host=host, port=port, count=1, message=message))
 
     def change(self, action, package, host):
         host = host.lower().rstrip('.')

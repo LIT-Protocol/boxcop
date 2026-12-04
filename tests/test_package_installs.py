@@ -249,6 +249,7 @@ def test_real_npm_names_boxcop_for_a_blocked_version_and_falls_back_for_ranges_a
         result, version = install('mixed@1.2.0')
         assert result.returncode != 0 and version is None
         assert REPORTED in result.stdout + result.stderr and 'No matching version' not in result.stdout + result.stderr
+        assert 'update the dependency or its parent to an unaffected release' in result.stdout + result.stderr
         result, version = install('fixture@1.0.0')
         assert result.returncode != 0 and CONFIRMED in result.stdout + result.stderr
         # A range whose highest match is blocked, and the `latest` tag that points at it.
@@ -285,6 +286,7 @@ def test_real_pnpm_names_boxcop_for_a_blocked_version_and_falls_back_for_ranges_
         result, version = install('mixed@1.2.0')
         assert result.returncode != 0 and version is None
         assert REPORTED in result.stdout + result.stderr
+        assert 'update the dependency or its parent to an unaffected release' in result.stdout + result.stderr
         result, version = install('fixture@1.0.0')
         assert result.returncode != 0 and CONFIRMED in result.stdout + result.stderr
         assert install('mixed@^1.0.0')[1] == '1.1.0'

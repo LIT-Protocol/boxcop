@@ -55,7 +55,14 @@ link points back at the proxy, which answers 403 with the BoxCop error code.
 | A package whose every version is blocked | The whole request is refused with the same 403. |
 
 Each refused download is recorded as a block in Events with the package, the
-version and the tier.
+version and the tier. The HTTP 403 status text and JSON message identify the
+release and suggest updating the dependency or its parent to an unaffected
+release. If none is available, remove or replace the dependency.
+
+Package requests that fail because the proxy is busy, the upstream registry is
+unavailable, or the response exceeds a limit or fails validation appear as
+warnings under Events → All. Retries of the same failure update a single recent
+entry. A missing package returns HTTP 404.
 
 ## Test it
 

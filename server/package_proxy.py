@@ -37,6 +37,20 @@ NOTICES = {'confirmed': 'Blocked by BoxCop: confirmed malware. Open BoxCop for d
 SEMVER = re.compile(r'(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?')
 
 
+class RegistrySizeLimit(ValueError):
+    """Only fixed, locally generated messages may be shown to clients."""
+
+
+def refusal_message(verdict):
+    name = verdict['name']
+    if verdict.get('self_test'):
+        return f'BoxCop blocked {name}. This test package is always refused. The install gate is working.'
+    release = name + ('@' + verdict['version'] if verdict.get('version') else '')
+    reason = 'confirmed malware' if verdict['refused'] == 'confirmed' else 'reported as malware, not yet confirmed'
+    return (f'BoxCop blocked {release} ({reason}). Check the publisher advisory and update the dependency '
+            'or its parent to an unaffected release. If none is available, remove or replace the dependency.')
+
+
 class Upstream:
     """Fixed HTTPS origins; no credentials, environment proxies or redirects."""
     def __init__(self):
@@ -57,7 +71,7 @@ class Upstream:
             for chunk in response.iter_bytes():
                 data.extend(chunk)
                 if len(data) > limit:
-                    raise ValueError('Registry metadata exceeds limit')
+                    raise RegistrySizeLimit(f'Registry metadata exceeds limit of {limit // (1024 * 1024)} MiB')
             return json.loads(data)
 
 
@@ -345,9 +359,9 @@ class Handler(BaseHTTPRequestHandler):
         super().setup()
         self.connection.settimeout(30)
 
-    def respond(self, status, value, content_type='application/json'):
+    def respond(self, status, value, content_type='application/json', *, reason=None):
         body = canonical(value)
-        self.send_response(status)
+        self.send_response(status, reason)
         self.send_header('Content-Type', content_type)
         self.send_header('Content-Length', str(len(body)))
         self.send_header('Cache-Control', 'no-store')
@@ -355,6 +369,31 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         if self.command != 'HEAD':
             self.wfile.write(body)
+
+    def registry_failure(self, status, message, item=None, *, respond=True):
+        # Persist only a validated package identity, never a raw URL or upstream error.
+        ecosystem, name = None, None
+        if item:
+            ecosystem, name = item['ecosystem'], item['name']
+        else:
+            path = unquote(self.path)
+            if path.startswith('/pypi/simple/'):
+                ecosystem, name = 'PyPI', path[len('/pypi/simple/'):].rstrip('/')
+            else:
+                path = re.sub(r'^/(?:npm|pnpm)/', '/', path)
+                match = re.fullmatch(r'/((?:@[^/]+/)?[^/]+)(?:/-/[^/]+|/[^/]+)?', path)
+                if match and (self.path.startswith(('/npm/', '/pnpm/')) or '/-/' in path):
+                    ecosystem, name = 'npm', match[1]
+        try:
+            name = package_name(ecosystem, name)
+        except ValueError:
+            name = None
+        log = self.server.firewall.log
+        if name and log is not None:
+            log.append(dict(kind='registry_failure', ecosystem=ecosystem, package=name, message=message),
+                       repeat_of=f'failure|{ecosystem}|{name}|{message}')
+        if respond:
+            self.respond(status, {'error': message, 'package': name}, reason=message)
 
     def do_HEAD(self):
         self.do_GET()
@@ -370,10 +409,11 @@ class Handler(BaseHTTPRequestHandler):
             self.respond(400, {'error': 'Unsupported request target'})
             return
         if not self.server.slots.acquire(blocking=False):
-            self.respond(503, {'error': 'Registry firewall is busy'})
+            self.registry_failure(503, 'BoxCop registry is busy. Retry the install shortly.')
             return
         firewall = self.server.firewall
         base = 'http://' + expected
+        item = None
         try:
             if self.path == '/status':
                 self.respond(200, dict(firewall.store.status(), blocked_requests=firewall.blocks,
@@ -384,7 +424,8 @@ class Handler(BaseHTTPRequestHandler):
                     raise Blocked(verdict)
                 self.respond(409, {'error': 'This release is no longer blocked. Run the install again.'})
             elif '/-/' in unquote(self.path):
-                self.artifact(firewall.npm_artifact(self.path))
+                item = firewall.npm_artifact(self.path)
+                self.artifact(item)
             elif self.path.startswith(('/npm/', '/pnpm/')):
                 # npm sends its preferred install format with an explicit q=1.0.
                 preferred = self.headers.get('Accept', '').split(',', 1)[0]
@@ -406,14 +447,23 @@ class Handler(BaseHTTPRequestHandler):
         except Blocked as error:
             firewall.blocked(error.verdict)
             tier = error.verdict.get('refused') or 'confirmed'
-            self.respond(403, {'error': CODES[tier], 'message': NOTICES[tier],
-                'reports': [{key: row[key] for key in ('source', 'id', 'url')} for row in error.verdict['reports']]})
+            message = refusal_message(error.verdict)
+            self.respond(403, {'error': CODES[tier], 'message': message,
+                'reports': [{key: row[key] for key in ('source', 'id', 'url')} for row in error.verdict['reports']]},
+                reason=CODES[tier] + ' - ' + re.sub(r'[^ -~]', '?', message)[:500])
         except Missing:
             self.respond(404, {'error': 'Release not found'})
         except httpx.HTTPStatusError as error:
-            self.respond(404 if error.response.status_code == 404 else 502, {'error': 'Upstream registry unavailable'})
-        except (httpx.HTTPError, ValueError, KeyError, TypeError):
-            self.respond(502, {'error': 'Registry response or request could not be validated'})
+            if error.response.status_code == 404:
+                self.respond(404, {'error': 'Package or artifact not found upstream'})
+            else:
+                self.registry_failure(502, 'Upstream registry unavailable. Retry the install shortly.', item)
+        except RegistrySizeLimit as error:
+            self.registry_failure(502, str(error) + '. Check for a BoxCop update.', item)
+        except httpx.HTTPError:
+            self.registry_failure(502, 'Registry connection failed. Retry the install shortly.', item)
+        except (ValueError, KeyError, TypeError):
+            self.registry_failure(502, 'BoxCop could not validate the registry request or response. Check for a BoxCop update.', item)
         except (BrokenPipeError, ConnectionResetError, TimeoutError):
             pass
         finally:
@@ -425,7 +475,7 @@ class Handler(BaseHTTPRequestHandler):
             response.raise_for_status()
             size = response.headers.get('Content-Length')
             if size and int(size) > ARTIFACT_LIMIT:
-                raise ValueError('Artifact exceeds size limit')
+                raise RegistrySizeLimit('Artifact exceeds size limit of 1 GiB')
             # Recheck after opening upstream; an update may have arrived while
             # waiting. Once streaming starts, already-sent bytes cannot be revoked.
             verdict = self.server.firewall.verdict(item['ecosystem'], item['name'], item['version'])
@@ -444,9 +494,12 @@ class Handler(BaseHTTPRequestHandler):
                 for chunk in response.iter_bytes():
                     total += len(chunk)
                     if total > ARTIFACT_LIMIT:
+                        self.registry_failure(502, 'Artifact exceeds size limit of 1 GiB.', item, respond=False)
+                        self.close_connection = True
                         break
                     self.wfile.write(chunk)
             except httpx.HTTPError:
+                self.registry_failure(502, 'Registry download interrupted. Retry the install.', item, respond=False)
                 # Headers have been sent. Close the response; don't append JSON
                 # to package bytes. Client integrity checks detect truncation.
                 self.close_connection = True

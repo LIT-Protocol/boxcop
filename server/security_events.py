@@ -102,6 +102,11 @@ def firewall_events(directory, limit):
             continue
         version = row.get('version') if isinstance(row.get('version'), str) else None
         ecosystem = row.get('ecosystem') if row.get('ecosystem') in ('npm', 'PyPI') else None
+        if row.get('kind') == 'registry_failure':
+            events.append(_event(row['id'], when, 'install_gate', 'warned', 'Registry request failed for ' + name,
+                                 str(row.get('message', 'Registry request failed.'))[:600],
+                                 subject=name, package=name, ecosystem=ecosystem))
+            continue
         sources = [source for source in row.get('sources', []) if isinstance(source, str)][:3]
         named = ' by ' + ', '.join(sources) if sources else ''
         reported = row.get('tier') == 'reported' and not row.get('self_test')

@@ -14,6 +14,7 @@ import time
 import httpx
 import pytest
 
+from server.event_log import EventLog
 from server import package_routing
 from server.desktop import _validate
 from server.package_scripts import (BEGIN, Guard, ProxyServer, ScriptRuntime, disable_routing, enable_routing,
@@ -100,7 +101,8 @@ def test_routing_preserves_existing_shell_and_rejects_edits_and_unsafe_paths(tmp
 
 
 def test_policy_scopes_destinations_to_the_registered_package(tmp_path):
-    guard = Guard(tmp_path)
+    log = EventLog(tmp_path / 'blocked-connections.json')
+    guard = Guard(tmp_path, log=log)
     electron = guard.register('electron', '30.0.0', 'postinstall', '/work/app', 'Claude Code')
     other = guard.register('left-pad', '1.0.0', 'postinstall', '/work/app')
     assert guard.decide(other, 'registry.npmjs.org', 443)[0]
@@ -121,6 +123,7 @@ def test_policy_scopes_destinations_to_the_registered_package(tmp_path):
     assert unknown['message'].startswith('A package install script tried to connect to github.com')
     # Repeats update one row rather than growing the list.
     guard.decide(electron, 'collector.example', 443)
+    assert [row['count'] for row in log.read() if row['host'] == 'collector.example'] == [2]
     assert [item['count'] for item in guard.snapshot()[0] if item['host'] == 'collector.example'] == [2]
 
 

@@ -181,7 +181,8 @@ def test_reported_tier_is_refused_like_confirmed_with_its_own_code(tmp_path):
         assert 'not yet confirmed' in document['versions']['1.1.0']['deprecated']
         reply = client.get(document['versions']['1.1.0']['dist']['tarball'])
         assert reply.status_code == 403 and reply.json()['error'] == 'BOXCOP_REPORTED_MALWARE'
-        assert reply.json()['message'] == 'Blocked by BoxCop: reported as malware, not yet confirmed. Open BoxCop for details.'
+        assert 'mixed@1.1.0 (reported as malware, not yet confirmed)' in reply.json()['message']
+        assert 'update the dependency' in reply.reason_phrase
         assert reply.json()['reports'][0]['id'] == 'GHSA-reported-npm'
         reply = client.get(document['versions']['1.2.0']['dist']['tarball'])
         assert reply.status_code == 403 and reply.json()['error'] == 'BOXCOP_KNOWN_MALWARE'
@@ -349,3 +350,22 @@ def test_npm_install_accept_header(firewall, monkeypatch):
                        'application/json'):
             assert httpx.get(base + '/npm/fixture', headers={'Accept': accept}).status_code == 200
     assert calls == [True, False]
+
+
+def test_registry_failure_reaches_activity_without_marking_package_malicious(firewall, tmp_path, monkeypatch):
+    from server.package_proxy import RegistrySizeLimit
+
+    def too_large(url, **kwargs):
+        raise RegistrySizeLimit('Registry metadata exceeds limit of 64 MiB')
+
+    firewall.log = EventLog(tmp_path / 'blocks.json')
+    monkeypatch.setattr(firewall.upstream, 'metadata', too_large)
+    with serving(firewall) as base, httpx.Client(trust_env=False) as client:
+        for _ in range(2):
+            reply = client.get(base + '/npm/@scope%2ffixture')
+            assert reply.status_code == 502 and '64 MiB' in reply.reason_phrase
+        assert client.get(base + '/status').json()['blocked_requests'] == 0
+    event, = firewall_events(tmp_path, 10)
+    assert event['package'] == '@scope/fixture' and event['outcome'] == 'warned'
+    assert '64 MiB' in event['reason'] and not event['allowable']
+    assert firewall.log.read()[0]['count'] == 2

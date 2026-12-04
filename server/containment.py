@@ -87,7 +87,7 @@ class RunGuard(Guard):
                 first = (host, port) not in self.blocked and len(self.blocked) < 256
                 if first:
                     self.blocked.append((host, port))
-            if first and self.log is not None:
+            if self.log is not None:
                 self.log.append(dict(
                     kind='run', program=self.program, agent=self.agent, host=host, port=port,
                     message=f'A contained run of {self.program} tried to connect to {host or "an unnamed destination"}. '

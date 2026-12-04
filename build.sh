@@ -10,7 +10,7 @@ Build the current working tree as a Developer ID signed, notarized BoxCop.app wi
 the network extension embedded. Defaults to a new BoxCop-CHANNEL-TIMESTAMP directory
 in ~/Downloads. Share BoxCop.dmg from that directory after a successful build.
 
-Requires macOS 14+, Xcode/Command Line Tools, Python 3.12, a Developer ID
+Requires macOS 14+, Xcode/Command Line Tools, Rust (cargo), Python 3.12, a Developer ID
 Application certificate with its private key, app and network Developer ID
 provisioning profiles, and saved notarytool credentials.
 
@@ -49,6 +49,7 @@ repo_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 python="${BOXCOP_PYTHON:-python3.12}"
 command -v "$python" >/dev/null || fail 'Install Python 3.12 or set BOXCOP_PYTHON to its executable.'
 "$python" -c 'import sys; sys.exit(0 if sys.version_info[:2] == (3, 12) else "Python 3.12 is required")'
+command -v cargo >/dev/null || fail 'Install Rust (cargo) to build the engine.'
 command -v security >/dev/null || fail 'macOS security tool is unavailable.'
 command -v xcrun >/dev/null || fail 'Install Xcode Command Line Tools.'
 

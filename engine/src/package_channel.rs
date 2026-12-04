@@ -1,0 +1,224 @@
+//! Release-provisioned feed URL and verification key, plus one-shot `--package-setup`.
+
+use crate::fs_util::{atomic_write, home_dir};
+use crate::json_util::as_exact_i64;
+use crate::local_package_policy::state_directory;
+use crate::package_intelligence::{verify, Policy, PolicyStore};
+use crate::package_routing;
+use crate::package_transport::download_default;
+use base64::Engine as _;
+use serde_json::{json, Value};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+use url::Url;
+
+pub fn validate_channel(value: &Value) -> Result<Value, String> {
+    let obj = value
+        .as_object()
+        .ok_or_else(|| "Invalid package channel schema".to_string())?;
+    if obj.get("schema").and_then(|v| v.as_str()) != Some("boxcop.package-channel.v1") {
+        return Err("Invalid package channel schema".into());
+    }
+    let url_str = obj
+        .get("url")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "Package feed URL must be credential-free HTTPS".to_string())?;
+    let parsed = Url::parse(url_str)
+        .map_err(|_| "Package feed URL must be credential-free HTTPS".to_string())?;
+    if parsed.scheme() != "https"
+        || parsed.host_str().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err("Package feed URL must be credential-free HTTPS".into());
+    }
+    let pk_b64 = obj
+        .get("public_key")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "Invalid feed trust pin".to_string())?;
+    let public = base64::engine::general_purpose::STANDARD
+        .decode(pk_b64)
+        .map_err(|_| "Invalid feed trust pin".to_string())?;
+    let min_seq = obj
+        .get("minimum_sequence")
+        .and_then(as_exact_i64)
+        .ok_or_else(|| "Invalid feed trust pin".to_string())?;
+    if public.len() != 32 || min_seq < 1 {
+        return Err("Invalid feed trust pin".into());
+    }
+    Ok(value.clone())
+}
+
+pub fn bundled_channel_from(base_dir: &Path) -> Result<Option<Value>, String> {
+    let candidates = [
+        base_dir.join("assets/package-intelligence/channel.json"),
+        base_dir.join("server/assets/package-intelligence/channel.json"),
+        base_dir.join("channel.json"),
+    ];
+    for path in candidates {
+        if path.is_file() {
+            let data = fs::read(&path).map_err(|e| e.to_string())?;
+            let val: Value = serde_json::from_slice(&data).map_err(|e| e.to_string())?;
+            return validate_channel(&val).map(Some);
+        }
+    }
+    Ok(None)
+}
+
+pub fn bundled_channel() -> Result<Option<Value>, String> {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(PathBuf::from));
+    if let Some(dir) = exe_dir {
+        if let Some(ch) = bundled_channel_from(&dir)? {
+            return Ok(Some(ch));
+        }
+    }
+    Ok(None)
+}
+
+pub fn provision(directory: &Path, signed_policy: &[u8], public_key: &[u8]) -> Result<(), String> {
+    let pinned = directory.join("public.key");
+    if pinned.exists() {
+        let existing = fs::read(&pinned).map_err(|e| e.to_string())?;
+        if existing != public_key {
+            return Err("Pinned key differs; explicit key rotation is required".into());
+        }
+    }
+    let mut store = PolicyStore::open(directory.join("policy.json"), public_key.to_vec())?;
+    store.install(signed_policy)?;
+    if !pinned.exists() {
+        atomic_write(&pinned, public_key).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+pub fn bootstrap_store_with_fetcher<F>(
+    channel: &Value,
+    directory: &Path,
+    fetch: F,
+) -> Result<PolicyStore, String>
+where
+    F: FnOnce(&str) -> Result<Vec<u8>, String>,
+{
+    let validated = validate_channel(channel)?;
+    let url = validated["url"].as_str().unwrap();
+    let data = fetch(url)?;
+    let public = base64::engine::general_purpose::STANDARD
+        .decode(validated["public_key"].as_str().unwrap())
+        .map_err(|_| "Invalid feed trust pin".to_string())?;
+    let policy = verify(&data, &public)?;
+    let min_seq = validated["minimum_sequence"].as_i64().unwrap_or(1);
+    if policy.sequence() < min_seq || policy.status()["stale"].as_bool().unwrap_or(true) {
+        return Err("Bootstrap snapshot is stale or below release sequence floor".into());
+    }
+    let pinned = directory.join("public.key");
+    if pinned.exists() {
+        let existing = fs::read(&pinned).map_err(|e| e.to_string())?;
+        if existing != public {
+            return Err("Pinned key differs; explicit key rotation is required".into());
+        }
+    }
+    let mut store = PolicyStore::open(directory.join("policy.json"), public.clone())?;
+    store.install_verified_bytes(&data, policy)?;
+    if !pinned.exists() {
+        atomic_write(&pinned, &public).map_err(|e| e.to_string())?;
+    }
+    Ok(store)
+}
+
+pub fn bootstrap_with_fetcher<F>(
+    channel: &Value,
+    directory: &Path,
+    fetch: F,
+) -> Result<Policy, String>
+where
+    F: FnOnce(&str) -> Result<Vec<u8>, String>,
+{
+    let store = bootstrap_store_with_fetcher(channel, directory, fetch)?;
+    store
+        .policy
+        .ok_or_else(|| "Bootstrap produced no policy".to_string())
+}
+
+pub fn bootstrap_store(channel: &Value, directory: &Path) -> Result<PolicyStore, String> {
+    bootstrap_store_with_fetcher(channel, directory, download_default)
+}
+
+pub fn bootstrap(channel: &Value, directory: &Path) -> Result<Policy, String> {
+    bootstrap_with_fetcher(channel, directory, download_default)
+}
+
+pub fn management_status(home: &Path, channel_override: Option<Option<Value>>) -> Value {
+    let channel = channel_override.unwrap_or_else(|| bundled_channel().ok().flatten());
+    let routing = package_routing::status(home).unwrap_or(package_routing::RoutingStatus {
+        configured: false,
+        managed: true,
+        scope: package_routing::SCOPE.to_string(),
+    });
+    let helper: Option<Value> = (|| {
+        let agent = ureq::AgentBuilder::new()
+            .redirects(0)
+            .timeout(Duration::from_secs(2))
+            .build();
+        let resp = agent.get("http://127.0.0.1:8794/status").call().ok()?;
+        let body = resp.into_string().ok()?;
+        serde_json::from_str(&body).ok()
+    })();
+    let available = helper
+        .as_ref()
+        .and_then(|h| h.get("available").and_then(|v| v.as_bool()))
+        .unwrap_or(false);
+    let summary = if routing.configured && available {
+        "npm/pnpm routing enabled"
+    } else if routing.configured {
+        "Routing enabled; helper unavailable"
+    } else if routing.managed {
+        "BoxCop routing was overridden or edited; review or disable it"
+    } else if channel.is_some() {
+        "Ready to enable"
+    } else {
+        "Feed not configured in this build"
+    };
+    json!({
+        "configured": channel.is_some(),
+        "routed": routing.managed,
+        "helper_available": available,
+        "stale": helper.as_ref().and_then(|h| h.get("stale").and_then(|v| v.as_bool())).unwrap_or(true),
+        "generated_at": helper.as_ref().and_then(|h| h.get("generated_at")).cloned().unwrap_or(Value::Null),
+        "update_error": helper.as_ref().and_then(|h| h.get("update_error")).cloned().unwrap_or(Value::Null),
+        "summary": summary,
+        "coverage": routing.scope,
+    })
+}
+
+pub fn management_main(args: &[String]) -> i32 {
+    if args.len() != 1 || !matches!(args[0].as_str(), "status" | "enable" | "disable") {
+        eprintln!("Usage: --package-setup status|enable|disable");
+        return 2;
+    }
+    let home = home_dir();
+    let op = args[0].as_str();
+    let res: Result<(), String> = match op {
+        "enable" => Err("Turn on package protection in the BoxCop app".into()),
+        "disable" => package_routing::disable(&home, &state_directory()),
+        _ => Ok(()),
+    };
+    match res {
+        Ok(()) => {
+            println!("{}", management_status(&home, None));
+            0
+        }
+        Err(err) => {
+            let mut val = management_status(&home, None);
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("summary".into(), Value::String(err));
+            }
+            println!("{val}");
+            1
+        }
+    }
+}

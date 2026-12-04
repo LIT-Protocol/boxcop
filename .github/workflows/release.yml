@@ -78,6 +78,10 @@ jobs:
       - name: Toolchain and tests
         run: |
           test "$(uname -m)" = arm64
+          rustc --version
+          cargo --version
+          cargo test --workspace --locked
+          cargo build --locked --bin boxcop-engine
           .venv/bin/python -m pytest -q tests
       - name: Install signing credentials
         env:

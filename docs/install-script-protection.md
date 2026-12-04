@@ -97,7 +97,7 @@ folder; remove the marked block from `~/.npmrc` to stop using it.
   that something else later executes). Only the paths listed above are denied.
 - **Coverage.** Tested with npm 11. pnpm documents the same setting but is not
   yet tested. Yarn, Bun and Python installers are not covered.
-- **Built-in package list.** `PACKAGE_HOSTS` in `server/package_scripts.py` is a
+- **Built-in package list.** `PACKAGE_HOSTS` in `engine/src/package_scripts.rs` is a
   short starting list. Packages that download binaries and are not on it will be
   blocked until approved.
 - `sandbox-exec` is marked deprecated by Apple. It is present and working on
@@ -130,7 +130,7 @@ to agent-written scripts and downloads is on the [roadmap](roadmap.md).
 ## Validation
 
 ```sh
-python -m pytest -q tests/test_package_scripts.py tests/test_desktop.py -k "script"
+cargo test -p boxcop-engine --test scripts_and_containment --test desktop_and_modes
 ```
 
 On macOS with npm installed, `test_real_npm_install_script_is_contained_including_subprocesses`

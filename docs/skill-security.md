@@ -38,7 +38,7 @@ is not guaranteed to trigger a Read hook.
 From the repository root:
 
 ```sh
-.venv/bin/python tools/skill_scan.py /path/to/downloaded/skill
+cargo run --bin boxcop-skill-scan -- /path/to/downloaded/skill
 ```
 
 The explicit local-root CLI scans all regular UTF-8 files in the bundle, including

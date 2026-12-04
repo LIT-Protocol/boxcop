@@ -10,11 +10,11 @@ and never overwrite an existing build.
 | Limited development | `python3.12 desktop/macos/scripts/build_app.py --profile limited-development --output DIR` | Ad-hoc | Not included |
 | Release | the **Release BoxCop** workflow | Developer ID, notarized | Included |
 
-Every build needs macOS 14 or later, Xcode Command Line Tools and
-Python 3.12. The build creates its own virtual environment from hash-locked
-requirement files, freezes the Python engine with PyInstaller, runs the Swift
-tests, signs the bundle and checks the engine self-test, the
-packaged release profile and channel, and the updater startup check.
+Every build needs macOS 14 or later, Xcode Command Line Tools, Rust (`cargo`) and
+Python 3.12 (for DMG packaging). The build compiles the Rust engine (`boxcop-engine`)
+with `--release --locked`, runs the Swift tests, signs the bundle and checks the
+engine self-test, linked system dylibs, the packaged release profile and channel,
+and the updater startup check.
 
 ## Local distribution build
 
@@ -115,7 +115,7 @@ The workflow is manual only. It:
 2. Confirms it runs from `main` in `LIT-Protocol/boxcop` (repository ID
    `1455881957`; forks have a different ID) and that the version is new.
 3. Refreshes the bundled threat list and fails if upstream is older than two days.
-4. Runs the Python tests, then `./build.sh` with temporary signing credentials.
+4. Runs the Rust and Python tests, then `./build.sh` with temporary signing credentials.
 5. Runs the first-launch smoke test on the signed app.
 6. Generates, signs and verifies the appcast and DMG, then publishes GitHub release
    `v<VERSION>` with the DMG, appcast, debug symbols, `SHA256SUMS`,

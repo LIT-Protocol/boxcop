@@ -38,7 +38,7 @@ and 96 KiB. Selection keeps a mix of sources during a burst of network events an
 then trims to the byte budget. It is bounded evidence, not a complete recording.
 
 The engine validates every packet against these bounds (`validate_context` in
-`server/workflow_context.py`) and rejects anything else. The app sends a packet
+`engine/src/workflow_context.rs`) and rejects anything else. The app sends a packet
 through the `workflow_context` pipe operation at most once every three seconds.
 The engine keeps only the latest packet, in memory, and treats it as expired
 after 15 seconds without a refresh. `workflow_clear` drops it and any review in

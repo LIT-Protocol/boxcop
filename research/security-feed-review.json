@@ -7,10 +7,10 @@
       "status": "partial",
       "rationale": "Local metadata advisory gap addressed on 2026-11-03 through Composer product-community-edition/product-enterprise-edition metadata, with primary-reviewed ranges/baselines and discovery, fixed/unknown and hostile-input regressions. Findings remain advisory only. Ordinary numeric and -p releases remain unresolved because isolated patches can leave product metadata unchanged; live stores and patch provenance are not verified.",
       "evidence": [
-        "server/feed_advisories.py",
-        "server/inventory_metadata.py",
-        "server/software_inventory.py",
-        "tests/test_feed_advisories_extended.py",
+        "engine/src/feed_advisories.rs",
+        "engine/src/inventory_metadata.rs",
+        "engine/src/software_inventory.rs",
+        "engine/tests/inventory_and_advisories.rs",
         "research/security-feed-next-dozen-coverage.md",
         "https://www.adobe.com/trust/security/products/commerce/apsb26-153.html"
       ]
@@ -21,8 +21,8 @@
       "status": "out_of_scope",
       "rationale": "Android telephony is outside this macOS endpoint product. Carrier/device patch verification requires an Android control plane; no BoxCop prevention is asserted.",
       "evidence": [
-        "server/software_inventory.py",
-        "server/exposure_advisories.py",
+        "engine/src/software_inventory.rs",
+        "engine/src/exposure_advisories.rs",
         "https://source.android.com/docs/security/bulletin/2026/2026-11-01"
       ]
     },
@@ -32,9 +32,9 @@
       "status": "partial",
       "rationale": "Local installation advisory gap addressed on 2026-11-03 via Homebrew core Atlantis receipts, with primary-reviewed version checks and discovery/update/unknown/benign regressions. Findings are advisory only; no exploit prevention is asserted. Webhook secrets, workflows and remote/container deployments are not inspected; upgrade breaking changes need operator review.",
       "evidence": [
-        "server/feed_advisories.py",
-        "server/software_inventory.py",
-        "tests/test_feed_advisories.py",
+        "engine/src/feed_advisories.rs",
+        "engine/src/software_inventory.rs",
+        "engine/tests/inventory_and_advisories.rs",
         "research/security-feed-dozen-coverage.md",
         "https://github.com/runatlantis/atlantis/releases/tag/v0.49.0"
       ]
@@ -45,10 +45,10 @@
       "status": "partial",
       "rationale": "Local metadata advisory gap addressed on 2026-11-03 through Avada theme header candidates with vendor URI and child-theme exclusion, with primary-reviewed ranges/baselines and discovery, fixed/unknown and hostile-input regressions. Findings remain advisory only. Theme headers remain untrusted; active forms, upload execution, remote sites and prior persistence are not verified.",
       "evidence": [
-        "server/feed_advisories.py",
-        "server/inventory_metadata.py",
-        "server/software_inventory.py",
-        "tests/test_feed_advisories_extended.py",
+        "engine/src/feed_advisories.rs",
+        "engine/src/inventory_metadata.rs",
+        "engine/src/software_inventory.rs",
+        "engine/tests/inventory_and_advisories.rs",
         "research/security-feed-next-dozen-coverage.md",
         "https://avada.com/blog/version-7-16-4-security-update/"
       ]
@@ -70,9 +70,9 @@
       "status": "partial",
       "rationale": "Local installation advisory gap addressed on 2026-11-03 via Homebrew core Bitcoin receipts, with primary-reviewed version checks and discovery/update/unknown/benign regressions. Findings are advisory only; no exploit prevention is asserted. This check covers the non-Linux TCP urgent-data update baseline only; the other feed-reported bugs, app bundles, running nodes and filesystem/architecture constraints remain separate.",
       "evidence": [
-        "server/feed_advisories.py",
-        "server/software_inventory.py",
-        "tests/test_feed_advisories.py",
+        "engine/src/feed_advisories.rs",
+        "engine/src/software_inventory.rs",
+        "engine/tests/inventory_and_advisories.rs",
         "research/security-feed-dozen-coverage.md",
         "https://bitcoincore.org/en/2026/10/28/disclose-tcp-oom/"
       ]
@@ -83,9 +83,9 @@
       "status": "partial",
       "rationale": "Updated the macOS Chrome inventory baseline to 156.0.8078.79/.80 against Google's October 29 release note. App metadata regressions cover old/fixed builds; this does not mediate browser exploitation or verify running processes.",
       "evidence": [
-        "server/software_inventory.py",
-        "server/exposure_advisories.py",
-        "tests/test_software_inventory.py",
+        "engine/src/software_inventory.rs",
+        "engine/src/exposure_advisories.rs",
+        "engine/tests/inventory_and_advisories.rs",
         "https://chromereleases.googleblog.com/2026/10/stable-channel-update-for-desktop_02107719452.html",
         "https://pwn.watch/i/chrome-156-security-update-oct-2026"
       ]
@@ -96,10 +96,10 @@
       "status": "partial",
       "rationale": "Local metadata advisory gap addressed on 2026-11-03 through Homebrew cask install receipts, with primary-reviewed ranges/baselines and discovery, fixed/unknown and hostile-input regressions. Findings remain advisory only. Server mode, running binaries, container/remote deployments and cloud status are not verified.",
       "evidence": [
-        "server/feed_advisories.py",
-        "server/inventory_metadata.py",
-        "server/software_inventory.py",
-        "tests/test_feed_advisories_extended.py",
+        "engine/src/feed_advisories.rs",
+        "engine/src/inventory_metadata.rs",
+        "engine/src/software_inventory.rs",
+        "engine/tests/inventory_and_advisories.rs",
         "research/security-feed-next-dozen-coverage.md",
         "https://clickhouse.com/docs/resources/changelogs/security-changelog"
       ]
@@ -110,9 +110,9 @@
       "status": "partial",
       "rationale": "Local installation advisory gap addressed on 2026-11-03 via Python sglang metadata, with primary-reviewed version checks and discovery/update/unknown/benign regressions. Findings are advisory only; no exploit prevention is asserted. Only local dependencies are assessed; GPU KV-pool configuration, remote deployments and Cloudflare tenant isolation are outside this check.",
       "evidence": [
-        "server/feed_advisories.py",
-        "server/software_inventory.py",
-        "tests/test_feed_advisories.py",
+        "engine/src/feed_advisories.rs",
+        "engine/src/software_inventory.rs",
+        "engine/tests/inventory_and_advisories.rs",
         "research/security-feed-dozen-coverage.md",
         "https://blog.cloudflare.com/kv-cache-exposure-remediation/"
       ]
@@ -123,10 +123,10 @@
       "status": "partial",
       "rationale": "Local metadata advisory gap addressed on 2026-11-03 through Composer drupal/commerce installed metadata, with primary-reviewed ranges/baselines and discovery, fixed/unknown and hostile-input regressions. Findings remain advisory only. Active routes, remote stores and order integrity still need operator review; Drupal core updates alone do not fix Commerce.",
       "evidence": [
-        "server/feed_advisories.py",
-        "server/inventory_metadata.py",
-        "server/software_inventory.py",
-        "tests/test_feed_advisories_extended.py",
+        "engine/src/feed_advisories.rs",
+        "engine/src/inventory_metadata.rs",
+        "engine/src/software_inventory.rs",
+        "engine/tests/inventory_and_advisories.rs",
         "research/security-feed-next-dozen-coverage.md",
         "https://www.drupal.org/sa-contrib-2026-254"
       ]
@@ -137,9 +137,9 @@
       "status": "partial",
       "rationale": "Local installation advisory gap addressed on 2026-11-03 via Composer vendor/composer/installed.json, with primary-reviewed version checks and discovery/update/unknown/benign regressions. Findings are advisory only; no exploit prevention is asserted. Enabled Field UI/contributed modules, custom vendor directories, Drupal 12 prereleases and deployed sites require separate review.",
       "evidence": [
-        "server/feed_advisories.py",
-        "server/software_inventory.py",
-        "tests/test_feed_advisories.py",
+        "engine/src/feed_advisories.rs",
+        "engine/src/software_inventory.rs",
+        "engine/tests/inventory_and_advisories.rs",
         "research/security-feed-dozen-coverage.md",
         "https://www.drupal.org/sa-core-2026-014"
       ]
@@ -150,8 +150,8 @@
       "status": "out_of_scope",
       "rationale": "UEFI PXE pre-boot execution is outside BoxCop's macOS user-space and agent-hook boundary. Follow the hardware vendor's firmware guidance; application rules cannot establish firmware remediation.",
       "evidence": [
-        "server/software_inventory.py",
-        "server/exposure_advisories.py",
+        "engine/src/software_inventory.rs",
+        "engine/src/exposure_advisories.rs",
         "https://raw.githubusercontent.com/CVEProject/cvelistV5/main/cves/2026/97xxx/CVE-2026-97631.json"
       ]
     },
@@ -161,9 +161,9 @@
       "status": "partial",
       "rationale": "Electrum app inventory advises upgrading before the reviewed fee-bump fix. BoxCop does not validate signed transaction outputs or mediate wallet signing; independently verify the transaction.",
       "evidence": [
-        "server/software_inventory.py",
-        "server/exposure_advisories.py",
-        "tests/test_software_inventory.py",
+        "engine/src/software_inventory.rs",
+        "engine/src/exposure_advisories.rs",
+        "engine/tests/inventory_and_advisories.rs",
         "https://github.com/spesmilo/electrum/security/advisories/GHSA-6jp4-8v48-cc5v"
       ]
     },
@@ -173,10 +173,10 @@
       "status": "partial",
       "rationale": "Reviewed 2026-11-03: Exact app-bundle discovery adds an unresolved embedded-browser review for Cursor, VS Code, Claude Desktop and Codex. Browser navigation, local-file reads and Copilot extension patch status remain unmediated and unverified.",
       "evidence": [
-        "server/remaining_advisories.py",
-        "server/deployment_metadata.py",
-        "server/software_inventory.py",
-        "tests/test_feed_advisories_remaining.py",
+        "engine/src/remaining_advisories.rs",
+        "engine/src/deployment_metadata.rs",
+        "engine/src/software_inventory.rs",
+        "engine/tests/inventory_and_advisories.rs",
         "research/security-feed-remaining-coverage.md"
       ]
     },
@@ -186,10 +186,10 @@
       "status": "partial",
       "rationale": "Local metadata advisory gap addressed on 2026-11-03 through Homebrew core EPICS Base receipts, with primary-reviewed ranges/baselines and discovery, fixed/unknown and hostile-input regressions. Findings remain advisory only. Running control systems, embedded consumers and network isolation are outside the scan.",
       "evidence": [
-        "server/feed_advisories.py",
-        "server/inventory_metadata.py",
-        "server/software_inventory.py",
-        "tests/test_feed_advisories_extended.py",
+        "engine/src/feed_advisories.rs",
+        "engine/src/inventory_metadata.rs",
+        "engine/src/software_inventory.rs",
+        "engine/tests/inventory_and_advisories.rs",
         "research/security-feed-next-dozen-coverage.md",
         "https://www.cisa.gov/news-events/ics-advisories/icsa-26-300-01"
       ]
@@ -222,9 +222,9 @@
       "status": "partial",
       "rationale": "Local installation advisory gap addressed on 2026-11-03 via Homebrew core FreeSWITCH receipts, with primary-reviewed version checks and discovery/update/unknown/benign regressions. Findings are advisory only; no exploit prevention is asserted. The reviewed SIP MESSAGE advisory is assessed, not every module/configuration issue in the feed. Verify restart, chat settings and prior compromise.",
       "evidence": [
-        "server/feed_advisories.py",
-        "server/software_inventory.py",
-        "tests/test_feed_advisories.py",
+        "engine/src/feed_advisories.rs",
+        "engine/src/software_inventory.rs",
+        "engine/tests/inventory_and_advisories.rs",
         "research/security-feed-dozen-coverage.md",
         "https://github.com/signalwire/freeswitch/security/advisories/GHSA-mg63-h38w-8p9p"
       ]
@@ -235,10 +235,10 @@
       "status": "partial",
       "rationale": "Local metadata advisory gap addressed on 2026-11-03 through GitLab Rails VERSION files in explicitly scanned deployment trees, with primary-reviewed ranges/baselines and discovery, fixed/unknown and hostile-input regressions. Findings remain advisory only. This does not discover remote or running GitLab. A separately built Ruby runtime needs independent verification and remediation.",
       "evidence": [
-        "server/feed_advisories.py",
-        "server/inventory_metadata.py",
-        "server/software_inventory.py",
-        "tests/test_feed_advisories_extended.py",
+        "engine/src/feed_advisories.rs",
+        "engine/src/inventory_metadata.rs",
+        "engine/src/software_inventory.rs",
+        "engine/tests/inventory_and_advisories.rs",
         "research/security-feed-next-dozen-coverage.md",
         "https://docs.gitlab.com/releases/patches/patch-release-gitlab-19-5-1-released/"
       ]
@@ -249,10 +249,10 @@
       "status": "partial",
       "rationale": "Reviewed 2026-11-03: Vendor source metadata identity and 6.1.1 update baseline are implemented. Source declarations never prove installed firmware or a running server fixed.",
       "evidence": [
-        "server/remaining_advisories.py",
-        "server/deployment_metadata.py",
-        "server/software_inventory.py",
-        "tests/test_feed_advisories_remaining.py",
+        "engine/src/remaining_advisories.rs",
+        "engine/src/deployment_metadata.rs",
+        "engine/src/software_inventory.rs",
+        "engine/tests/inventory_and_advisories.rs",
         "research/security-feed-remaining-coverage.md",
         "https://github.com/embedthis/goahead/releases/tag/v6.1.1"
       ]
@@ -263,9 +263,9 @@
       "status": "partial",
       "rationale": "Local installation advisory gap addressed on 2026-11-03 via Homebrew core BIND receipts, with primary-reviewed version checks and discovery/update/unknown/benign regressions. Findings are advisory only; no exploit prevention is asserted. GSS-TSIG configuration and a running named service are not verified; 9.18 has no encoded fix and vendor/SPE builds remain unresolved.",
       "evidence": [
-        "server/feed_advisories.py",
-        "server/software_inventory.py",
-        "tests/test_feed_advisories.py",
+        "engine/src/feed_advisories.rs",
+        "engine/src/software_inventory.rs",
+        "engine/tests/inventory_and_advisories.rs",
         "research/security-feed-dozen-coverage.md",
         "https://kb.isc.org/docs/cve-2026-94300"
       ]
@@ -287,10 +287,10 @@
       "status": "partial",
       "rationale": "Local metadata advisory gap addressed on 2026-11-03 through bounded Maven properties in Jackson 2/3 JAR files, with primary-reviewed ranges/baselines and discovery, fixed/unknown and hostile-input regressions. Findings remain advisory only. Shaded/nested/renamed JARs, polymorphism settings, classpaths and running JVMs remain unverified.",
       "evidence": [
-        "server/feed_advisories.py",
-        "server/inventory_metadata.py",
-        "server/software_inventory.py",
-        "tests/test_feed_advisories_extended.py",
+        "engine/src/feed_advisories.rs",
+        "engine/src/inventory_metadata.rs",
+        "engine/src/software_inventory.rs",
+        "engine/tests/inventory_and_advisories.rs",
         "research/security-feed-next-dozen-coverage.md",
         "https://github.com/FasterXML/jackson-databind/security/advisories/GHSA-m8xf-2cr7-77ph"
       ]
@@ -301,9 +301,9 @@
       "status": "partial",
       "rationale": "Local installation advisory gap addressed on 2026-11-03 via separate Homebrew core Jenkins weekly/LTS receipts, with primary-reviewed version checks and discovery/update/unknown/benign regressions. Findings are advisory only; no exploit prevention is asserted. WAR/plugin installs, controller permissions, setup state and running/remote controllers are not inventoried.",
       "evidence": [
-        "server/feed_advisories.py",
-        "server/software_inventory.py",
-        "tests/test_feed_advisories.py",
+        "engine/src/feed_advisories.rs",
+        "engine/src/software_inventory.rs",
+        "engine/tests/inventory_and_advisories.rs",
         "research/security-feed-dozen-coverage.md",
         "https://www.jenkins.io/security/advisory/2026-10-28/"
       ]
@@ -314,10 +314,10 @@
       "status": "partial",
       "rationale": "Local metadata advisory gap addressed on 2026-11-03 through bounded Maven properties in keycloak-services JAR files, with primary-reviewed ranges/baselines and discovery, fixed/unknown and hostile-input regressions. Findings remain advisory only. Reset-flow configuration, vendor backports, shaded/nested/renamed artifacts and running/remote controllers remain unverified.",
       "evidence": [
-        "server/feed_advisories.py",
-        "server/inventory_metadata.py",
-        "server/software_inventory.py",
-        "tests/test_feed_advisories_extended.py",
+        "engine/src/feed_advisories.rs",
+        "engine/src/inventory_metadata.rs",
+        "engine/src/software_inventory.rs",
+        "engine/tests/inventory_and_advisories.rs",
         "research/security-feed-next-dozen-coverage.md",
         "https://github.com/advisories/GHSA-4gv3-mc9p-5wqc"
       ]
@@ -328,10 +328,10 @@
       "status": "partial",
       "rationale": "Reviewed 2026-11-03: Exact frontend image references in bounded local Compose/Kubernetes declarations now surface the volume-artifact advisory. Running frontend/artifact services and companion CVEs remain unverified.",
       "evidence": [
-        "server/remaining_advisories.py",
-        "server/deployment_metadata.py",
-        "server/software_inventory.py",
-        "tests/test_feed_advisories_remaining.py",
+        "engine/src/remaining_advisories.rs",
+        "engine/src/deployment_metadata.rs",
+        "engine/src/software_inventory.rs",
+        "engine/tests/inventory_and_advisories.rs",
         "research/security-feed-remaining-coverage.md",
         "https://github.com/kubeflow/pipelines/security/advisories/GHSA-2fg9-fx2f-439r"
       ]
@@ -342,10 +342,10 @@
       "status": "partial",
       "rationale": "Reviewed 2026-11-03: Exact Echo v4/v5 go.mod requirements now surface branch-specific advisories. Replacements/exclusions are unresolved; workspaces, selected transitive modules and compiled binaries are not resolved.",
       "evidence": [
-        "server/remaining_advisories.py",
-        "server/deployment_metadata.py",
-        "server/software_inventory.py",
-        "tests/test_feed_advisories_remaining.py",
+        "engine/src/remaining_advisories.rs",
+        "engine/src/deployment_metadata.rs",
+        "engine/src/software_inventory.rs",
+        "engine/tests/inventory_and_advisories.rs",
         "research/security-feed-remaining-coverage.md",
         "https://github.com/labstack/echo/security/advisories/GHSA-cxf3-9h37-7rr8"
       ]
@@ -356,9 +356,9 @@
       "status": "partial",
       "rationale": "Local installation advisory gap addressed on 2026-11-03 via Python langflow metadata, with primary-reviewed version checks and discovery/update/unknown/benign regressions. Findings are advisory only; no exploit prevention is asserted. MCP/authentication configuration and running or remote services remain unverified.",
       "evidence": [
-        "server/feed_advisories.py",
-        "server/software_inventory.py",
-        "tests/test_feed_advisories.py",
+        "engine/src/feed_advisories.rs",
+        "engine/src/software_inventory.rs",
+        "engine/tests/inventory_and_advisories.rs",
         "research/security-feed-dozen-coverage.md",
         "https://www.ibm.com/support/pages/node/7294467"
       ]
@@ -369,9 +369,9 @@
       "status": "partial",
       "rationale": "Local installation advisory gap addressed on 2026-11-03 via Composer vendor/composer/installed.json, with primary-reviewed version checks and discovery/update/unknown/benign regressions. Findings are advisory only; no exploit prevention is asserted. TokenGuard/database settings, custom vendor directories and deployed/running workers are not verified.",
       "evidence": [
-        "server/feed_advisories.py",
-        "server/software_inventory.py",
-        "tests/test_feed_advisories.py",
+        "engine/src/feed_advisories.rs",
+        "engine/src/software_inventory.rs",
+        "engine/tests/inventory_and_advisories.rs",
         "research/security-feed-dozen-coverage.md",
         "https://github.com/laravel/framework/security/advisories/GHSA-f9x3-7vq9-cph6"
       ]
@@ -382,8 +382,8 @@
       "status": "out_of_scope",
       "rationale": "The described Linux kernel issue is outside this macOS endpoint product. No remote/container-host kernel inventory, reboot verification or kernel exploit prevention exists; operators must assess their Linux hosts separately.",
       "evidence": [
-        "server/software_inventory.py",
-        "server/exposure_advisories.py",
+        "engine/src/software_inventory.rs",
+        "engine/src/exposure_advisories.rs",
         "https://pwn.watch/i/linux-kernel-infinity-core-lpes-cve-2026-98260"
       ]
     },
@@ -393,8 +393,8 @@
       "status": "out_of_scope",
       "rationale": "The described Linux kernel issue is outside this macOS endpoint product. No remote/container-host kernel inventory, reboot verification or kernel exploit prevention exists; operators must assess their Linux hosts separately.",
       "evidence": [
-        "server/software_inventory.py",
-        "server/exposure_advisories.py",
+        "engine/src/software_inventory.rs",
+        "engine/src/exposure_advisories.rs",
         "https://aws.amazon.com/security/security-bulletins/2026-160-aws/"
       ]
     },
@@ -404,10 +404,10 @@
       "status": "partial",
       "rationale": "Local metadata advisory gap addressed on 2026-11-03 through the LM Studio app bundle identifier and version, with primary-reviewed ranges/baselines and discovery, fixed/unknown and hostile-input regressions. Findings remain advisory only. Bare 0.4.22 stays unresolved because its build is unknown. No model download containment or removal of previously installed persistence is claimed.",
       "evidence": [
-        "server/feed_advisories.py",
-        "server/inventory_metadata.py",
-        "server/software_inventory.py",
-        "tests/test_feed_advisories_extended.py",
+        "engine/src/feed_advisories.rs",
+        "engine/src/inventory_metadata.rs",
+        "engine/src/software_inventory.rs",
+        "engine/tests/inventory_and_advisories.rs",
         "research/security-feed-next-dozen-coverage.md",
         "https://www.vulncheck.com/advisories/lm-studio-before-0.4.22-1-path-traversal-via-model-downloader"
       ]
@@ -418,9 +418,9 @@
       "status": "partial",
       "rationale": "Local installation advisory gap addressed on 2026-11-03 via Python lmdeploy metadata, with primary-reviewed version checks and discovery/update/unknown/benign regressions. Findings are advisory only; no exploit prevention is asserted. No fixed release is verified; future versions remain unresolved and reachable servers must be isolated/reviewed.",
       "evidence": [
-        "server/feed_advisories.py",
-        "server/software_inventory.py",
-        "tests/test_feed_advisories.py",
+        "engine/src/feed_advisories.rs",
+        "engine/src/software_inventory.rs",
+        "engine/tests/inventory_and_advisories.rs",
         "research/security-feed-dozen-coverage.md",
         "https://www.vulncheck.com/advisories/lmdeploy-0.9.0-through-0.18.0-unauthenticated-rce-via-update-weights-pickle-deserialization"
       ]
@@ -431,10 +431,10 @@
       "status": "partial",
       "rationale": "Local metadata advisory gap addressed on 2026-11-03 through Nextcloud appinfo/info.xml identifying richdocumentscode, with primary-reviewed ranges/baselines and discovery, fixed/unknown and hostile-input regressions. Findings remain advisory only. This assesses local source/deployment metadata only; the Linux-only runtime, containers and remote servers are not scanned. Disabling the app alone is not remediation.",
       "evidence": [
-        "server/feed_advisories.py",
-        "server/inventory_metadata.py",
-        "server/software_inventory.py",
-        "tests/test_feed_advisories_extended.py",
+        "engine/src/feed_advisories.rs",
+        "engine/src/inventory_metadata.rs",
+        "engine/src/software_inventory.rs",
+        "engine/tests/inventory_and_advisories.rs",
         "research/security-feed-next-dozen-coverage.md",
         "https://www.cve.org/CVERecord?id=CVE-2026-110447"
       ]
@@ -445,9 +445,9 @@
       "status": "partial",
       "rationale": "Local installation advisory gap addressed on 2026-11-03 via npm next metadata, with primary-reviewed version checks and discovery/update/unknown/benign regressions. Findings are advisory only; no exploit prevention is asserted. Feature flags, resolved sharp, deployed/running applications and the Linux-only SVG exploit remain unverified.",
       "evidence": [
-        "server/feed_advisories.py",
-        "server/software_inventory.py",
-        "tests/test_feed_advisories.py",
+        "engine/src/feed_advisories.rs",
+        "engine/src/software_inventory.rs",
+        "engine/tests/inventory_and_advisories.rs",
         "research/security-feed-dozen-coverage.md",
         "https://nextjs.org/blog/nextjs-security-update-october-14-2026"
       ]
@@ -458,9 +458,9 @@
       "status": "partial",
       "rationale": "Node branch baselines and standalone Brotli advice exist. Inventory cannot locate every embedded decoder, HTTP/2 dependency or server-side fetch path; verify each vendor fix and restart/rebuild consumers.",
       "evidence": [
-        "server/software_inventory.py",
-        "server/exposure_advisories.py",
-        "tests/test_software_inventory.py",
+        "engine/src/software_inventory.rs",
+        "engine/src/exposure_advisories.rs",
+        "engine/tests/inventory_and_advisories.rs",
         "https://nodejs.org/en/blog/vulnerability/october-2026-security-releases"
       ]
     },
@@ -481,8 +481,8 @@
       "status": "out_of_scope",
       "rationale": "The feed describes Windows/WSL PowerShell injection, outside this macOS product. Shared MCP trust remains a broader gap; BoxCop has no universal MCP gateway. Verify platform applicability before creating any Mac rule.",
       "evidence": [
-        "server/software_inventory.py",
-        "server/exposure_advisories.py",
+        "engine/src/software_inventory.rs",
+        "engine/src/exposure_advisories.rs",
         "https://github.com/modelcontextprotocol/inspector/security/advisories/GHSA-q978-78c7-phqw"
       ]
     },
@@ -492,9 +492,9 @@
       "status": "partial",
       "rationale": "Local installation advisory gap addressed on 2026-11-03 via Python pgadmin4 metadata, with primary-reviewed version checks and discovery/update/unknown/benign regressions. Findings are advisory only; no exploit prevention is asserted. Packaged desktop apps, server-mode migration, permissions and running processes still need independent verification.",
       "evidence": [
-        "server/feed_advisories.py",
-        "server/software_inventory.py",
-        "tests/test_feed_advisories.py",
+        "engine/src/feed_advisories.rs",
+        "engine/src/software_inventory.rs",
+        "engine/tests/inventory_and_advisories.rs",
         "research/security-feed-dozen-coverage.md",
         "https://www.pgadmin.org/docs/pgadmin4/9.19/release_notes_9_19.html"
       ]
@@ -505,9 +505,9 @@
       "status": "partial",
       "rationale": "PHP branch baselines plus a separate session-upload configuration review exist. BoxCop cannot determine live web-server settings, verify remote hosts or replace PHP patching/WAF controls.",
       "evidence": [
-        "server/software_inventory.py",
-        "server/exposure_advisories.py",
-        "tests/test_software_inventory.py",
+        "engine/src/software_inventory.rs",
+        "engine/src/exposure_advisories.rs",
+        "engine/tests/inventory_and_advisories.rs",
         "https://www.php.net/archive/2026.php"
       ]
     },
@@ -517,9 +517,9 @@
       "status": "partial",
       "rationale": "Pillow FPX version checks exist for discovered Python metadata. Optional olefile, live image-processing exposure and embedded environments remain unverified; this is advisory only.",
       "evidence": [
-        "server/software_inventory.py",
-        "server/exposure_advisories.py",
-        "tests/test_software_inventory.py",
+        "engine/src/software_inventory.rs",
+        "engine/src/exposure_advisories.rs",
+        "engine/tests/inventory_and_advisories.rs",
         "https://github.com/python-pillow/Pillow/security/advisories/GHSA-5x8w-8jj5-q52h"
       ]
     },
@@ -529,10 +529,10 @@
       "status": "partial",
       "rationale": "Reviewed 2026-11-03: Exact vendor image declarations now surface the 2.25.3 update baseline. The misleading root package version is excluded; runtime, mutable tags, credentials and prior compromise remain unverified.",
       "evidence": [
-        "server/remaining_advisories.py",
-        "server/deployment_metadata.py",
-        "server/software_inventory.py",
-        "tests/test_feed_advisories_remaining.py",
+        "engine/src/remaining_advisories.rs",
+        "engine/src/deployment_metadata.rs",
+        "engine/src/software_inventory.rs",
+        "engine/tests/inventory_and_advisories.rs",
         "research/security-feed-remaining-coverage.md",
         "https://github.com/gitroomhq/postiz-app/releases/tag/v2.25.3"
       ]
@@ -543,10 +543,10 @@
       "status": "partial",
       "rationale": "Reviewed 2026-11-03: Separate Rancher/Fleet image declarations now surface reviewed branch update baselines. Desired tags do not verify deployed controllers, agent versions or management-cluster state.",
       "evidence": [
-        "server/remaining_advisories.py",
-        "server/deployment_metadata.py",
-        "server/software_inventory.py",
-        "tests/test_feed_advisories_remaining.py",
+        "engine/src/remaining_advisories.rs",
+        "engine/src/deployment_metadata.rs",
+        "engine/src/software_inventory.rs",
+        "engine/tests/inventory_and_advisories.rs",
         "research/security-feed-remaining-coverage.md"
       ]
     },
@@ -556,9 +556,9 @@
       "status": "partial",
       "rationale": "Ruby compiler fix thresholds exist in software inventory. This is metadata advice, not GitLab deployment discovery or protection against regex compilation; verify vendor backports and running workers.",
       "evidence": [
-        "server/software_inventory.py",
-        "server/exposure_advisories.py",
-        "tests/test_software_inventory.py",
+        "engine/src/software_inventory.rs",
+        "engine/src/exposure_advisories.rs",
+        "engine/tests/inventory_and_advisories.rs",
         "https://www.ruby-lang.org/en/news/2026/10/23/regexp-fixes-for-gitlab-cves/"
       ]
     },
@@ -570,10 +570,10 @@
       "evidence": [
         "https://github.com/juanfont/headscale/releases/tag/v0.29.7",
         "https://tailscale.com/security-bulletins",
-        "server/november_advisories.py",
-        "server/feed_advisories.py",
-        "server/software_inventory.py",
-        "tests/test_feed_advisories_november.py",
+        "engine/src/november_advisories.rs",
+        "engine/src/feed_advisories.rs",
+        "engine/src/software_inventory.rs",
+        "engine/tests/inventory_and_advisories.rs",
         "research/security-feed-review-november.md"
       ]
     },
@@ -584,10 +584,10 @@
       "rationale": "TV-2026-1011 now supports tested macOS Full Client/Host update findings, including macOS legacy builds; Windows fixes are not treated as Mac fixes. TV-2026-1012 add-ons, loaded decoders and helper execution remain unverified. Update/relaunch clients and verify each Remote Management component separately; inventory does not prevent the helper race or malicious sessions.",
       "evidence": [
         "https://www.teamviewer.com/en/resources/trust-center/security-bulletins/tv-2026-1011/",
-        "server/november_advisories.py",
-        "server/feed_advisories.py",
-        "server/software_inventory.py",
-        "tests/test_feed_advisories_november.py",
+        "engine/src/november_advisories.rs",
+        "engine/src/feed_advisories.rs",
+        "engine/src/software_inventory.rs",
+        "engine/tests/inventory_and_advisories.rs",
         "research/security-feed-review-november.md"
       ]
     },
@@ -597,8 +597,8 @@
       "status": "out_of_scope",
       "rationale": "The feed describes a Windows SYSTEM service in Thales Sentinel Keys Server, a different product from this repository. BoxCop has no Windows service inventory or prevention; assess affected hosts with vendor guidance.",
       "evidence": [
-        "server/software_inventory.py",
-        "server/exposure_advisories.py",
+        "engine/src/software_inventory.rs",
+        "engine/src/exposure_advisories.rs",
         "https://pwn.watch/i/thales-sentinel-keys-server-unauth-rce-cve-2026-78403"
       ]
     },
@@ -608,9 +608,9 @@
       "status": "partial",
       "rationale": "Separate SSA and ARM64 advisory ranges exist. Architecture is deliberately unknown without verified evidence; embedded engines and compiled modules need independent rebuild/restart verification.",
       "evidence": [
-        "server/software_inventory.py",
-        "server/exposure_advisories.py",
-        "tests/test_software_inventory.py",
+        "engine/src/software_inventory.rs",
+        "engine/src/exposure_advisories.rs",
+        "engine/tests/inventory_and_advisories.rs",
         "https://github.com/bytecodealliance/wasmtime/security/advisories/GHSA-897f-g5gm-fmxm",
         "https://github.com/bytecodealliance/wasmtime/security/advisories/GHSA-mghf-wjfp-p5xm"
       ]
@@ -621,10 +621,10 @@
       "status": "partial",
       "rationale": "Local metadata advisory gap addressed on 2026-11-03 through literal WordPress wp-includes/version.php metadata, with primary-reviewed ranges/baselines and discovery, fixed/unknown and hostile-input regressions. Findings remain advisory only. The reviewed 7.1 branch has an October update baseline; older branch backports, live update windows, deployed files and remote sites remain unverified.",
       "evidence": [
-        "server/feed_advisories.py",
-        "server/inventory_metadata.py",
-        "server/software_inventory.py",
-        "tests/test_feed_advisories_extended.py",
+        "engine/src/feed_advisories.rs",
+        "engine/src/inventory_metadata.rs",
+        "engine/src/software_inventory.rs",
+        "engine/tests/inventory_and_advisories.rs",
         "research/security-feed-next-dozen-coverage.md",
         "https://wordpress.org/news/2026/10/wordpress-7-1-4/"
       ]
@@ -635,10 +635,10 @@
       "status": "partial",
       "rationale": "Reviewed 2026-11-03: Exact ZITADEL image declarations now surface Login V2/device authorization version findings. Separate login images, proxy headers, runtime rollout and prior account compromise remain unverified.",
       "evidence": [
-        "server/remaining_advisories.py",
-        "server/deployment_metadata.py",
-        "server/software_inventory.py",
-        "tests/test_feed_advisories_remaining.py",
+        "engine/src/remaining_advisories.rs",
+        "engine/src/deployment_metadata.rs",
+        "engine/src/software_inventory.rs",
+        "engine/tests/inventory_and_advisories.rs",
         "research/security-feed-remaining-coverage.md",
         "https://github.com/zitadel/zitadel/security/advisories/GHSA-qj3q-235g-qr6w"
       ]
@@ -660,10 +660,10 @@
       "status": "partial",
       "rationale": "Reviewed 2026-11-03: Local cloudflared core receipt and macOS WARP bundle checks add reviewed client-update baselines. This is a narrow update advisory, not certificate-chain/trust-store inspection, revocation or universal TLS interception protection.",
       "evidence": [
-        "server/remaining_advisories.py",
-        "server/deployment_metadata.py",
-        "server/software_inventory.py",
-        "tests/test_feed_advisories_remaining.py",
+        "engine/src/remaining_advisories.rs",
+        "engine/src/deployment_metadata.rs",
+        "engine/src/software_inventory.rs",
+        "engine/tests/inventory_and_advisories.rs",
         "research/security-feed-remaining-coverage.md",
         "https://blog.cloudflare.com/emudhra-certificate-compromise/"
       ]
@@ -685,9 +685,9 @@
       "status": "partial",
       "rationale": "Node branch baselines and standalone Brotli advice exist. Inventory cannot locate every embedded decoder, HTTP/2 dependency or server-side fetch path; verify each vendor fix and restart/rebuild consumers.",
       "evidence": [
-        "server/software_inventory.py",
-        "server/exposure_advisories.py",
-        "tests/test_software_inventory.py",
+        "engine/src/software_inventory.rs",
+        "engine/src/exposure_advisories.rs",
+        "engine/tests/inventory_and_advisories.rs",
         "https://nodejs.org/en/blog/vulnerability/october-2026-security-releases"
       ]
     },
@@ -697,9 +697,9 @@
       "status": "partial",
       "rationale": "PHP branch baselines plus a separate session-upload configuration review exist. BoxCop cannot determine live web-server settings, verify remote hosts or replace PHP patching/WAF controls.",
       "evidence": [
-        "server/software_inventory.py",
-        "server/exposure_advisories.py",
-        "tests/test_software_inventory.py",
+        "engine/src/software_inventory.rs",
+        "engine/src/exposure_advisories.rs",
+        "engine/tests/inventory_and_advisories.rs",
         "https://www.php.net/archive/2026.php"
       ]
     },
@@ -709,10 +709,10 @@
       "status": "partial",
       "rationale": "Local metadata advisory gap addressed on 2026-11-03 through literal WordPress wp-includes/version.php metadata, with primary-reviewed ranges/baselines and discovery, fixed/unknown and hostile-input regressions. Findings remain advisory only. July and October findings remain separate. Feature prerequisites, deployed files, unreviewed branches and remote sites remain unverified.",
       "evidence": [
-        "server/feed_advisories.py",
-        "server/inventory_metadata.py",
-        "server/software_inventory.py",
-        "tests/test_feed_advisories_extended.py",
+        "engine/src/feed_advisories.rs",
+        "engine/src/inventory_metadata.rs",
+        "engine/src/software_inventory.rs",
+        "engine/tests/inventory_and_advisories.rs",
         "research/security-feed-next-dozen-coverage.md",
         "https://wordpress.org/news/2026/07/wordpress-7-0-2-release/"
       ]
@@ -757,10 +757,10 @@
       "rationale": "Installed npm @better-auth/expo and better-auth now have separate tested stable/beta version findings. Plugin registration, companion-version pairing, reachable endpoints and secret rotation remain unknown; update both packages, redeploy and rotate exposed application secrets. This is metadata advice, not account-takeover prevention.",
       "evidence": [
         "https://github.com/better-auth/better-auth/security/advisories/GHSA-4wq4-2ppv-q3hg",
-        "server/november_advisories.py",
-        "server/feed_advisories.py",
-        "server/software_inventory.py",
-        "tests/test_feed_advisories_november.py",
+        "engine/src/november_advisories.rs",
+        "engine/src/feed_advisories.rs",
+        "engine/src/software_inventory.rs",
+        "engine/tests/inventory_and_advisories.rs",
         "research/security-feed-review-november.md"
       ]
     },
@@ -771,9 +771,9 @@
       "rationale": "Chrome app metadata now reports the November stable update baseline separately from October, with old/fixed/unknown and unrelated-browser regressions. Relaunch and running-build verification remain manual; Chromium/Electron copies and browser exploitation are not mediated.",
       "evidence": [
         "https://chromereleases.googleblog.com/2026/11/stable-channel-update-for-desktop.html",
-        "server/exposure_advisories.py",
-        "server/software_inventory.py",
-        "tests/test_feed_advisories_november.py",
+        "engine/src/exposure_advisories.rs",
+        "engine/src/software_inventory.rs",
+        "engine/tests/inventory_and_advisories.rs",
         "research/security-feed-review-november.md"
       ]
     },
@@ -784,7 +784,7 @@
       "rationale": "UCS Central web-management requests execute on the remote management appliance, outside BoxCop agent hooks and Mac inventory. The asset owner must verify the UCS Central update and authorized access; no Mac application version substitutes for that assessment.",
       "evidence": [
         "https://sec.cloudapps.cisco.com/security/center/content/CiscoSecurityAdvisory/cisco-sa-cucs-rce-LzHSFRDQ",
-        "server/host_agents.py",
+        "engine/src/host_agents.rs",
         "docs/software-exposure.md",
         "research/security-feed-review-november.md"
       ]
@@ -796,7 +796,7 @@
       "rationale": "APT download verification and privileged package installation occur on Debian hosts or Linux guests. BoxCop does not inspect their package manager or mediate its post-verification file handling. Update APT through the distribution and verify the host package; Mac download reputation is not a fix.",
       "evidence": [
         "https://lists.debian.org/debian-security-announce/2026/msg00526.html",
-        "server/supply_chain.py",
+        "engine/src/supply_chain.rs",
         "docs/software-exposure.md",
         "research/security-feed-review-november.md"
       ]
@@ -808,9 +808,9 @@
       "rationale": "Docker confirms host Git execution from sandbox-controlled repository configuration, but BoxCop has no Sandboxes-specific offline version discovery or hook on Docker host-side Git. Add a bounded vendor-verified sbx metadata reader and affected/fixed/unknown fixtures, distinct from Docker Desktop versions. Upgrade Sandboxes and review writable mounts; ordinary Git commands and skill scanning do not establish prevention.",
       "evidence": [
         "https://github.com/docker/sbx-releases/releases/tag/v0.50.0",
-        "server/software_inventory.py",
-        "server/host_agents.py",
-        "server/skill_security.py",
+        "engine/src/software_inventory.rs",
+        "engine/src/host_agents.rs",
+        "engine/src/skill_security.rs",
         "research/security-feed-review-november.md"
       ]
     },
@@ -822,10 +822,10 @@
       "evidence": [
         "https://github.com/FreeRDP/FreeRDP/releases/tag/3.32.2",
         "https://raw.githubusercontent.com/Homebrew/homebrew-core/master/Formula/f/freerdp.rb",
-        "server/november_advisories.py",
-        "server/feed_advisories.py",
-        "server/software_inventory.py",
-        "tests/test_feed_advisories_november.py",
+        "engine/src/november_advisories.rs",
+        "engine/src/feed_advisories.rs",
+        "engine/src/software_inventory.rs",
+        "engine/tests/inventory_and_advisories.rs",
         "research/security-feed-review-november.md"
       ]
     },
@@ -837,10 +837,10 @@
       "evidence": [
         "https://cert-portal.siemens.com/productcert/html/ssa-834709.html",
         "https://nodered.org/docs/user-guide/runtime/securing-node-red",
-        "server/november_advisories.py",
-        "server/feed_advisories.py",
-        "server/software_inventory.py",
-        "tests/test_feed_advisories_november.py",
+        "engine/src/november_advisories.rs",
+        "engine/src/feed_advisories.rs",
+        "engine/src/software_inventory.rs",
+        "engine/tests/inventory_and_advisories.rs",
         "research/security-feed-review-november.md"
       ]
     },
@@ -851,8 +851,8 @@
       "rationale": "NoMachine confirms an all-platform web-player issue, but the inventory has no verified Web Player component identity/version reader. Add bounded edition/component metadata discovery and branch-specific fixtures after verifying macOS packaging; do not infer nxwebrunner from an arbitrary NoMachine display name or a client cask. Restrict web-player access and apply the vendor fix independently.",
       "evidence": [
         "https://kb.nomachine.com/TR07X11893",
-        "server/software_inventory.py",
-        "server/inventory_metadata.py",
+        "engine/src/software_inventory.rs",
+        "engine/src/inventory_metadata.rs",
         "research/security-feed-review-november.md"
       ]
     },
@@ -863,8 +863,8 @@
       "rationale": "The vulnerable report deserialization and certificate-name authorization run on Puppet/OpenVox servers. A managed Mac agent can receive malicious actions from a compromised controller, but its local version cannot establish server remediation and BoxCop has no controller/CA integration. Server owners must update server components, verify authorization rules and investigate exposed CA keys and managed nodes.",
       "evidence": [
         "https://voxpupuli.org/blog/2026/11/03/critical-cve-updates/",
-        "server/software_inventory.py",
-        "server/host_agents.py",
+        "engine/src/software_inventory.rs",
+        "engine/src/host_agents.rs",
         "research/security-feed-review-november.md"
       ]
     },
@@ -875,8 +875,8 @@
       "rationale": "Ruby runtime inventory does not discover the activestorage gem or verify ImageMagick policy, MiniMagick environment overrides and Disk-service exposure. Add a bounded non-evaluating installed-gem metadata reader with four-component version tests and discovery fixtures; never execute gemspecs. Application owners must update Active Storage/MiniMagick, verify effective policy and rotate exposed secrets.",
       "evidence": [
         "https://github.com/rails/rails/security/advisories/GHSA-f3w6-w445-fwh9",
-        "server/software_inventory.py",
-        "server/exposure_advisories.py",
+        "engine/src/software_inventory.rs",
+        "engine/src/exposure_advisories.rs",
         "research/security-feed-review-november.md"
       ]
     },
@@ -900,8 +900,8 @@
       "evidence": [
         "https://www.solarwinds.com/trust-center/security-advisories/CVE-2026-28336",
         "https://raw.githubusercontent.com/CVEProject/cvelistV5/main/cves/2026/28xxx/CVE-2026-28336.json",
-        "server/software_inventory.py",
-        "server/host_agents.py",
+        "engine/src/software_inventory.rs",
+        "engine/src/host_agents.rs",
         "research/security-feed-review-november.md"
       ]
     },

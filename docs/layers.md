@@ -54,11 +54,11 @@ through the proxy is opt-in and reversible.
 
 | | |
 | --- | --- |
-| Registry proxy | `server/package_proxy.py`, `server/package_runtime.py` |
-| Feed format, signatures, version matching | `server/package_intelligence.py`, `server/package_channel.py` |
-| npm and pnpm routing | `server/package_routing.py`, `tools/package_service.py` |
-| Feed publisher | `tools/package_feed.py`, `tools/package_publisher.py` |
-| Skill and instruction checks | `server/skill_security.py`, `tools/skill_scan.py` |
+| Registry proxy | `engine/src/package_proxy.rs`, `engine/src/package_runtime.rs` |
+| Feed format, signatures, version matching | `engine/src/package_intelligence.rs`, `engine/src/package_channel.rs` |
+| npm and pnpm routing | `engine/src/package_routing.rs`, `engine/src/package_service.rs` |
+| Feed publisher | `tools/src/package_feed.rs`, `tools/src/package_publisher.rs` |
+| Skill and instruction checks | `engine/src/skill_security.rs`, `tools/src/bin/skill_scan.rs` |
 | Docs | [package-registry-firewall.md](package-registry-firewall.md), [skill-security.md](skill-security.md) |
 
 **Limits.** The reported tier includes research and borderline packages, so a
@@ -97,8 +97,8 @@ mode applies the same sandbox and proxy to one command given on the command line
 
 | | |
 | --- | --- |
-| Wrapper, sandbox profile, allowlist proxy | `server/package_scripts.py` |
-| Contained single command | `server/containment.py` |
+| Wrapper, sandbox profile, allowlist proxy | `engine/src/package_scripts.rs` |
+| Contained single command | `engine/src/containment.rs` |
 | Docs | [install-script-protection.md](install-script-protection.md) |
 
 **Limits.** Automatic containment covers npm install scripts only. It limits
@@ -161,8 +161,8 @@ decision to wait for.
 
 | | |
 | --- | --- |
-| Hook installation, callbacks, health | `server/host_agents.py`, `server/host_agent_verification.py` |
-| Command and path rules | `server/commands.py`, `server/classify.py`, `server/engine.py` |
+| Hook installation, callbacks, health | `engine/src/host_agents.rs`, `engine/src/host_agent_verification.rs` |
+| Command and path rules | `engine/src/commands.rs`, `engine/src/classify.rs`, `engine/src/engine.rs` |
 | Native hook launcher | `desktop/macos/Sources/BoxCopCore/HostHookSupervisor.swift` |
 | Docs | [host-agent-protection.md](host-agent-protection.md) |
 
@@ -193,9 +193,9 @@ BoxCop prepares an update, shows the plan, applies it after approval and rescans
 
 | | |
 | --- | --- |
-| Inventory | `server/software_inventory.py`, `server/inventory_metadata.py`, `server/deployment_metadata.py`, `tools/supply_inventory.py` |
-| Reviewed advisories | `server/exposure_advisories.py`, `server/feed_advisories.py`, `server/november_advisories.py`, `server/remaining_advisories.py` |
-| Guided updates | `server/software_remediation.py`, `server/remediation_console.py` |
+| Inventory | `engine/src/software_inventory.rs`, `engine/src/inventory_metadata.rs`, `engine/src/deployment_metadata.rs`, `tools/src/bin/supply_inventory.rs` |
+| Reviewed advisories | `engine/src/exposure_advisories.rs`, `engine/src/feed_advisories.rs`, `engine/src/november_advisories.rs`, `engine/src/remaining_advisories.rs` |
+| Guided updates | `engine/src/software_remediation.rs`, `engine/src/remediation_console.rs` |
 | Feed review workflow | `scripts/security_feed_review.py`, `update_from_feed.sh` |
 | Docs | [software-exposure.md](software-exposure.md), [software-remediation.md](software-remediation.md), [security-feed-review.md](security-feed-review.md) |
 
@@ -230,8 +230,8 @@ remove the downloaded model.
 
 | | |
 | --- | --- |
-| Model runtime management | `server/local_inference.py` |
-| Linked-activity review | `server/workflow_judgment.py`, `server/workflow_context.py` |
+| Model runtime management | `engine/src/local_inference.rs` |
+| Linked-activity review | `engine/src/workflow_judgment.rs`, `engine/src/workflow_context.rs` |
 | Runtime build | `desktop/macos/scripts/bundle_inference.py` |
 | Docs | [workflow-judgment.md](workflow-judgment.md), [workflow-context.md](workflow-context.md) |
 

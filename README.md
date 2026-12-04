@@ -31,14 +31,12 @@ signed VM acceptance before release; see [coverage and setup](docs/credential-pr
 
 ## Build from source
 
-Requires macOS 14 or later, Xcode Command Line Tools, and Python 3.12.
+Requires macOS 14 or later, Xcode Command Line Tools, Rust (`cargo`), and Python 3.12 (for DMG packaging).
 
 ```sh
 git clone https://github.com/LIT-Protocol/boxcop.git
 cd boxcop
-python3.12 -m venv .venv
-.venv/bin/python -m pip install -r requirements.txt
-.venv/bin/python desktop/macos/scripts/build_app.py --profile limited-development --output /tmp/boxcop-dev
+python3.12 desktop/macos/scripts/build_app.py --profile limited-development --output /tmp/boxcop-dev
 ```
 
 The development build is ad-hoc signed and excludes outbound control. That layer
@@ -67,18 +65,19 @@ for setup, checks, and pull request guidance. For larger changes, open an issue
 first to discuss scope and the protection boundary.
 
 ```sh
-.venv/bin/python -m pytest -q tests
+cargo test --workspace
 swift test --package-path desktop/macos
+.venv/bin/python -m pytest -q tests
 ```
 
 ## Repository guide
 
 | Directory | Contents |
 | --- | --- |
-| `server/` | Python protection engine and local triage |
+| `engine/` | Rust protection engine (`boxcop-engine`) and local triage |
 | `desktop/macos/` | Swift app, network extension, build scripts, and Swift tests |
-| `tools/` | Feed publisher, skill scanner, and inventory tools |
-| `tests/` | Python tests and VM acceptance tools |
+| `tools/` | Rust CLI tools: feed publisher, skill scanner, and inventory |
+| `tests/` | Packaging/script Python tests and VM acceptance tools |
 | `docs/` | Protection, setup, build, and release guides |
 | `website/` | Product website |
 | `brand/` | Icons and artwork |

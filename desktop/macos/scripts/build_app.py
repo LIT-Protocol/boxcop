@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Build a real macOS-only application; Linux tests exercise guards, not signing."""
 import argparse
-import ast
 import base64
 from datetime import datetime, timezone
 import json
@@ -97,138 +96,77 @@ def run(command, *, cwd=ROOT, env=None, timeout=600):
             time.sleep(2 ** attempt)
 
 
-# Import name -> pinned distribution name, where the two differ.
-DISTRIBUTIONS = {"yaml": "pyyaml", "semantic_version": "semantic-version", "pydantic_core": "pydantic-core"}
-ENTRY_MODULE = "server.desktop"
+CHANNEL_SCHEMA = "boxcop.package-channel.v1"
+DEFAULT_PACKAGE_FEED_URL = "https://raw.githubusercontent.com/LIT-Protocol/boxcop/package-feed/policy.json"
 
 
-def pinned_distributions(mac=MAC):
-    """Distributions the build installs from its hash-locked requirement files."""
-    names = set()
-    for filename in ("requirements-build.txt", "requirements-packages.txt"):
-        for line in (mac / filename).read_text().splitlines():
-            match = re.match(r"([A-Za-z0-9][A-Za-z0-9._-]*)==", line)
-            if match:
-                names.add(re.sub(r"[-_.]+", "-", match.group(1)).lower())
-    return names
-
-
-def _module_file(root, name):
-    """The source file of a checkout module, its directory for a namespace package, or None."""
-    if not name:
-        return None
-    base = root.joinpath(*name.split("."))
-    for candidate in (base.with_suffix(".py"), base / "__init__.py"):
-        if candidate.is_file():
-            return candidate
-    return base if base.is_dir() and any(base.glob("*.py")) else None
-
-
-def _imports(tree):
-    """Yield (level, module, names, optional) for every import, including lazy ones."""
-    def visit(node, optional):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                yield 0, alias.name, [], optional
-        elif isinstance(node, ast.ImportFrom):
-            yield node.level, node.module or "", [alias.name for alias in node.names], optional
-        elif isinstance(node, ast.Try):
-            caught = {name.id for handler in node.handlers for name in ast.walk(handler.type or ast.Name("BaseException"))
-                      if isinstance(name, ast.Name)}
-            guarded = optional or bool(caught & {"ImportError", "ModuleNotFoundError", "Exception", "BaseException"})
-            for child in node.body:
-                yield from visit(child, guarded)
-            for child in (*node.handlers, *node.orelse, *node.finalbody):
-                yield from visit(child, optional)
-        else:
-            for child in ast.iter_child_nodes(node):
-                yield from visit(child, optional)
-    yield from visit(tree, False)
-
-
-def engine_imports(root=None, entry=ENTRY_MODULE):
-    """Follow the engine's own imports from its entry module.
-
-    Returns (local modules, required third-party modules, optional third-party modules).
-    Optional means the import sits in a try block that handles ImportError.
-    """
-    root = ROOT if root is None else Path(root)
-    local, required, optional = set(), set(), set()
-    queue = [entry]
-    while queue:
-        name = queue.pop()
-        if name in local:
-            continue
-        path = _module_file(root, name)
-        if path is None:
-            raise BuildError(f"Engine module not found: {name}")
-        local.add(name)
-        if path.is_dir():
-            continue
-        package = name if path.name == "__init__.py" else name.rpartition(".")[0]
-        for level, module, names, guarded in _imports(ast.parse(path.read_text(), filename=str(path))):
-            if level:
-                parts = package.split(".") if package else []
-                parts = parts[:len(parts) - (level - 1)]
-                module = ".".join(parts + ([module] if module else []))
-            top = module.split(".")[0]
-            if _module_file(root, top) is None:
-                if top and top not in sys.stdlib_module_names and top != "__future__":
-                    (optional if guarded else required).add(top)
-                continue
-            # `from package import name` may name a submodule or an attribute.
-            targets = [module] + [module + "." + item for item in names]
-            for target in targets:
-                if _module_file(root, target) is not None:
-                    # Importing a.b.c also imports a and a.b.
-                    pieces = target.split(".")
-                    queue.extend(".".join(pieces[:index]) for index in range(1, len(pieces) + 1))
-    return local, required, optional - required
-
-
-def engine_freeze_options(root=None, mac=MAC):
-    """PyInstaller options derived from what the engine imports.
-
-    Fails when the engine imports a third-party module that no hash-locked
-    requirement file installs: such a build would pass here and crash on a user's Mac.
-    """
-    root = ROOT if root is None else Path(root)
-    local, required, optional = engine_imports(root)
-    pinned = pinned_distributions(mac)
-    def distribution(module):
-        return re.sub(r"[-_.]+", "-", DISTRIBUTIONS.get(module, module)).lower()
-    missing = sorted(module for module in required if distribution(module) not in pinned)
-    if missing:
-        raise BuildError("The engine imports modules that are not pinned in requirements-build.txt or "
-                         "requirements-packages.txt: " + ", ".join(missing))
-    options = ["--add-data", str(root / "server/assets/package-intelligence") + ":server/assets/package-intelligence"]
-    files = {name for name in local if _module_file(root, name).is_file()}
-    for module in sorted(files | required | {name for name in optional if distribution(name) in pinned}):
-        options += ["--hidden-import", module]
-    return options
+def validate_channel(value):
+    """Validate a boxcop.package-channel.v1 pin without importing the engine."""
+    if not isinstance(value, dict) or value.get("schema") != CHANNEL_SCHEMA:
+        raise ValueError("Invalid package channel schema")
+    url = value.get("url")
+    if not isinstance(url, str) or not url or url != url.strip() or any(ch.isspace() for ch in url):
+        raise ValueError("Invalid package channel URL")
+    parsed = urlsplit(url)
+    if (parsed.scheme != "https" or not parsed.hostname or parsed.username
+            or parsed.password or parsed.query or parsed.fragment
+            or not parsed.path.endswith(".json")):
+        raise ValueError("Package channel URL must be a credential-free HTTPS .json URL")
+    public = value.get("public_key")
+    if not isinstance(public, str):
+        raise ValueError("Invalid package channel public key")
+    try:
+        decoded = base64.b64decode(public, validate=True)
+    except ValueError as exc:
+        raise ValueError("Invalid package channel public key") from exc
+    if len(decoded) != 32:
+        raise ValueError("Package channel public key must decode to 32 bytes")
+    minimum_sequence = value.get("minimum_sequence")
+    if type(minimum_sequence) is not int or minimum_sequence < 1:
+        raise ValueError("Invalid package channel minimum_sequence")
+    return {
+        "schema": CHANNEL_SCHEMA,
+        "url": url,
+        "public_key": public,
+        "minimum_sequence": minimum_sequence,
+    }
 
 
 def prepare_package_channel(work):
     """Embed the official trust pin or an explicitly configured custom channel."""
-    import importlib.util
-    spec = importlib.util.spec_from_file_location('boxcop_package_channel', ROOT / 'server/package_channel.py')
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    url = os.environ.get('BOXCOP_PACKAGE_FEED_URL') or None
-    public = os.environ.get('BOXCOP_PACKAGE_FEED_PUBLIC_KEY_BASE64') or None
+    url = os.environ.get("BOXCOP_PACKAGE_FEED_URL") or None
+    public = os.environ.get("BOXCOP_PACKAGE_FEED_PUBLIC_KEY_BASE64") or None
     if not url and not public:
-        url = 'https://raw.githubusercontent.com/LIT-Protocol/boxcop/package-feed/policy.json'
-        public = (MAC / 'Resources/package-feed-public-key.txt').read_text().strip()
+        url = DEFAULT_PACKAGE_FEED_URL
+        public = (MAC / "Resources/package-feed-public-key.txt").read_text().strip()
     if not url or not public:
-        raise BuildError('Package feed URL and public key must be configured together')
+        raise BuildError("Package feed URL and public key must be configured together")
     try:
-        value = module.validate_channel(dict(schema='boxcop.package-channel.v1', url=url, public_key=public,
-            minimum_sequence=int(os.environ.get('BOXCOP_PACKAGE_FEED_MINIMUM_SEQUENCE') or '1')))
+        value = validate_channel({
+            "schema": CHANNEL_SCHEMA,
+            "url": url,
+            "public_key": public,
+            "minimum_sequence": int(os.environ.get("BOXCOP_PACKAGE_FEED_MINIMUM_SEQUENCE") or "1"),
+        })
     except (ValueError, KeyError) as exc:
-        raise BuildError('Invalid package feed configuration: ' + str(exc)) from exc
-    path = work / 'channel.json'
+        raise BuildError("Invalid package feed configuration: " + str(exc)) from exc
+    path = Path(work) / "channel.json"
     path.write_text(json.dumps(value))
-    return ['--add-data', str(path) + ':server/assets/package-intelligence']
+    return path
+
+
+def verify_engine_dylibs(engine, *, otool_output=None):
+    """Ensure the Rust engine links only Apple system libraries (no Homebrew/local dylibs)."""
+    if otool_output is None:
+        otool_output = subprocess.check_output(["/usr/bin/otool", "-L", str(engine)], text=True)
+    lines = otool_output.splitlines()
+    for line in lines[1:]:
+        stripped = line.strip()
+        if not stripped:
+            continue
+        lib = stripped.split(" (", 1)[0].strip()
+        if not lib.startswith(("/System/Library/", "/usr/lib/")):
+            raise BuildError(f"Bundled engine links non-system dynamic library: {lib}")
 
 
 def sign_bundle(bundle, identity="-", *, hardened=False, provisioned=None):
@@ -447,16 +385,16 @@ def build(output, *, host_system=None, signing_identity="-", profile="distributi
             profiles = load_profiles(protection_profiles or {}, signing_identity)
         except (ValueError, subprocess.SubprocessError, OSError) as exc:
             raise BuildError(str(exc)) from exc
-    # Fail on an unpinned engine dependency before any filesystem write.
-    freeze_options = engine_freeze_options()
+    if not (ROOT / "Cargo.toml").is_file() or not (ROOT / "Cargo.lock").is_file():
+        raise BuildError("Missing Cargo.toml or Cargo.lock for the Rust engine")
     output = validate_output(output)
     if sys.version_info[:2] != (3, 12):
-        raise BuildError("Use Python 3.12 to build the pinned standalone runtime")
+        raise BuildError("Use Python 3.12 to run the pinned DMG packaging environment")
     if int(platform.mac_ver()[0].split(".")[0]) < 14:
         raise BuildError("Build on macOS 14 or newer")
     if platform.machine() not in {"arm64", "x86_64"}:
         raise BuildError("Unsupported native Mac architecture")
-    for tool in ("swift", "xcrun", "codesign", "ditto", "lipo", "hdiutil", "SetFile"):
+    for tool in ("cargo", "swift", "xcrun", "codesign", "ditto", "lipo", "hdiutil", "SetFile"):
         if shutil.which(tool) is None:
             raise BuildError(f"Required macOS build tool missing: {tool}")
     artifacts = MAC / ".build-artifacts"
@@ -470,13 +408,11 @@ def build(output, *, host_system=None, signing_identity="-", profile="distributi
     # executable; copying it into the venv breaks that path on macOS.
     venv.EnvBuilder(with_pip=True, symlinks=True).create(build_venv)
     python = build_venv / "bin" / "python"
-    run([python, "-m", "pip", "install", "--require-hashes", "--only-binary=:all:", "-r", MAC / "requirements-build.txt"], env=env)
     run([python, "-m", "pip", "install", "--require-hashes", "--only-binary=:all:", "-r", MAC / "requirements-dmg.txt"], env=env)
-    run([python, "-m", "pip", "install", "--require-hashes", "--only-binary=:all:",
-         "-r", MAC / "requirements-packages.txt"], env=env)
-    run([python, "-m", "PyInstaller", "--noconfirm", "--clean", "--onedir", "--name", "boxcop-engine", "--paths", ROOT,
-         "--distpath", work / "frozen", "--workpath", work / "pyinstaller-work", "--specpath", work,
-         *freeze_options, *prepare_package_channel(work), MAC / "scripts" / "engine_entry.py"], env=env)
+    channel_path = prepare_package_channel(work)
+    cargo_env = dict(env, CARGO_TARGET_DIR=str(work / "cargo-target"))
+    run(["cargo", "build", "--release", "--locked", "--manifest-path", ROOT / "Cargo.toml", "--bin", "boxcop-engine"], env=cargo_env)
+    built_engine = work / "cargo-target" / "release" / "boxcop-engine"
     run(["swift", "test", "--scratch-path", work / "swift"], cwd=MAC, env=env)
     run(["swift", "build", "--scratch-path", work / "swift", "-c", "release", "-Xswiftc", "-g", "--product", "BoxCop"], cwd=MAC, env=env)
     bin_path = subprocess.check_output(["swift", "build", "--scratch-path", str(work / "swift"), "-c", "release", "--show-bin-path"], cwd=MAC, env=env, text=True).strip()
@@ -498,11 +434,17 @@ def build(output, *, host_system=None, signing_identity="-", profile="distributi
     (contents / "Info.plist").write_bytes(plistlib.dumps(info))
     shutil.copy2(MAC / "Resources" / "BoxCop.icns", contents / "Resources" / "BoxCop.icns")
     shutil.copy2(MAC / "Resources" / "BoxCopMark.svg", contents / "Resources" / "BoxCopMark.svg")
-    shutil.copytree(work / "frozen" / "boxcop-engine", contents / "Resources" / "engine", symlinks=True)
+    engine_dir = contents / "Resources" / "engine"
+    engine_dir.mkdir(parents=True)
+    shutil.copy2(built_engine, engine_dir / "boxcop-engine")
+    assets_dest = engine_dir / "assets" / "package-intelligence"
+    shutil.copytree(ROOT / "engine" / "assets" / "package-intelligence", assets_dest)
+    shutil.copy2(channel_path, assets_dest / "channel.json")
     native, engine = validate_bundle_layout(staged)
     for binary in (native, engine):
         # lipo's -verify_arch takes a variadic arch list, so the input file must come first.
         run(["/usr/bin/lipo", binary, "-verify_arch", platform.machine()], env=env)
+    verify_engine_dylibs(engine)
     # Smoke uses an unrelated cwd and no installed Python or PYTHONPATH fallback.
     run([python, MAC / "scripts" / "smoke_engine.py", "--engine", engine, "--scratch", work / "smoke"], cwd=work, env=env, timeout=60)
     provisioned = None

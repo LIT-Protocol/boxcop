@@ -1,0 +1,36 @@
+[package]
+name = "boxcop-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "boxcop-engine"
+path = "src/main.rs"
+
+[dependencies]
+base64.workspace = true
+chrono.workspace = true
+ed25519-dalek.workspace = true
+flate2.workspace = true
+hex.workspace = true
+hmac.workspace = true
+libc.workspace = true
+node-semver.workspace = true
+pep440_rs.workspace = true
+percent-encoding.workspace = true
+plist.workspace = true
+rand.workspace = true
+regex.workspace = true
+roxmltree.workspace = true
+rusqlite.workspace = true
+saphyr-parser.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+ureq.workspace = true
+url.workspace = true
+uuid.workspace = true
+zip.workspace = true

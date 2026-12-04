@@ -7,7 +7,7 @@ whether coverage was incomplete or the result is stale. Recheck runs a fresh sca
 The scan is a separate background process, so nothing else waits for it. Closing
 the app stops scheduled scans.
 
-The same implementation powers `tools/supply_inventory.py ROOT` and the engine's
+The same implementation powers `boxcop-supply-inventory` (`tools/src/bin/supply_inventory.rs`) and the engine's
 `--software-inventory [--cache] [--root ABSOLUTE_PATH]` mode. It reads metadata;
 it never starts an inspected interpreter, imports a package, runs an installer,
 executes a launch daemon or follows instructions in a feed.
@@ -63,7 +63,7 @@ Project-local Python, npm and Composer installs outside the default roots need a
 explicit scan, for example:
 
 ```sh
-.venv/bin/python tools/supply_inventory.py --root /absolute/path/to/project
+cargo run --bin boxcop-supply-inventory -- --root /absolute/path/to/project
 ```
 
 The new package names are ecosystem-specific. Composer reads only bounded
@@ -81,10 +81,10 @@ packages and rotating exposed application secrets; a fixed metadata finding cann
 verify those actions.
 
 The reviewed snapshot and primary URLs are in
-[`server/exposure_advisories.py`](../server/exposure_advisories.py), initially dated 2026-10-27,
+[`engine/src/exposure_advisories.rs`](../engine/src/exposure_advisories.rs), initially dated 2026-10-27,
 with per-advisory review dates (Chrome November baseline reviewed 2026-11-04),
-[`server/feed_advisories.py`](../server/feed_advisories.py), reviewed 2026-11-03, and
-[`server/november_advisories.py`](../server/november_advisories.py), reviewed 2026-11-04.
+[`engine/src/feed_advisories.rs`](../engine/src/feed_advisories.rs), reviewed 2026-11-03, and
+[`engine/src/november_advisories.rs`](../engine/src/november_advisories.rs), reviewed 2026-11-04.
 The pwn.watch feed is a discovery source, not live policy input.
 The [local daily review](security-feed-review.md) checks it and Cloudflare Zero Wire
 and proposes tested additions through draft PRs. Feed text never changes policy
@@ -175,9 +175,7 @@ not disable root helpers.
 ## Validation
 
 ```sh
-python -m pytest -q tests/test_software_inventory.py tests/test_feed_advisories.py \
-  tests/test_feed_advisories_extended.py tests/test_feed_advisories_november.py \
-  tests/test_feed_advisories_remaining.py tests/test_supply_chain.py
+cargo test -p boxcop-engine --test inventory_and_advisories
 ```
 
 The tests build fixture installation layouts in temporary directories. They cover
@@ -191,8 +189,8 @@ the inventory CLI can emit actionable findings and a grouped fix plan, or a
 ready-to-use repair prompt:
 
 ```sh
-python3 tools/supply_inventory.py --root "$PWD" --format findings
-python3 tools/supply_inventory.py --root "$PWD" --format agent
+cargo run --bin boxcop-supply-inventory -- --root "$PWD" --format findings
+cargo run --bin boxcop-supply-inventory -- --root "$PWD" --format agent
 ```
 
 Both commands perform a fresh, offline scan. Omit `--root` to check the default

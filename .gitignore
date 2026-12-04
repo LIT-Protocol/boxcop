@@ -6,6 +6,9 @@ __pycache__/
 node_modules/
 .env
 
+# Rust build output
+/target/
+
 # Swift and app build output
 desktop/macos/.build/
 desktop/macos/.build-artifacts/

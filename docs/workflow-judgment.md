@@ -66,7 +66,7 @@ minutes without work.
 Developers need CMake to build the runtime. CI packages the runtime and never
 downloads the model. The runtime pin is in
 `desktop/macos/scripts/bundle_inference.py`; the model pin is in
-`server/local_inference.py`.
+`engine/src/local_inference.rs`.
 
 ## Evidence and results
 
@@ -98,7 +98,7 @@ activity text and no model output.
 
 ## Validation and limits
 
-`tests/test_workflow_judgment.py` covers evidence binding, byte budgets,
+`engine/tests/workflow.rs` covers evidence binding, byte budgets,
 scheduling, clear and shutdown, stale-result labeling and transport restrictions,
 without a model.
 

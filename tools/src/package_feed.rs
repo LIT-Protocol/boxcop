@@ -890,7 +890,7 @@ pub fn cli_main(args: &[String]) -> i32 {
                     }
                 };
             if let Some(ref pol) = store.policy {
-                let prev_seq = pol.payload["sequence"].as_i64().unwrap_or(0);
+                let prev_seq = pol.sequence();
                 if seq <= prev_seq {
                     eprintln!("Sequence must increase");
                     return 2;

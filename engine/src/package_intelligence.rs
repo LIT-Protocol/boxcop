@@ -11,10 +11,14 @@ use flate2::Compression;
 use node_semver::{Range as NpmRange, Version as NpmVersion};
 use pep440_rs::{Version as PyVersion, VersionSpecifiers as PySpecifiers};
 use regex::Regex;
+use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
+use serde::Deserialize;
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::fmt;
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::LazyLock;
@@ -353,289 +357,690 @@ pub fn parse_specifier(ecosystem: &str, value: &str) -> Result<ParsedSpecifier, 
     }
 }
 
-pub fn validate_selector(ecosystem: &str, selector: &Value) -> Result<(), String> {
-    let obj = selector
-        .as_object()
-        .ok_or_else(|| "Unsupported selector".to_string())?;
-    let kind = obj
-        .get("kind")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| "Unsupported selector".to_string())?;
-    match kind {
-        "all" if obj.len() == 1 => Ok(()),
-        "exact" if obj.len() == 2 && obj.contains_key("versions") => {
-            let versions = obj["versions"]
-                .as_array()
-                .ok_or_else(|| "Empty exact selector".to_string())?;
-            if versions.is_empty() {
-                return Err("Empty exact selector".into());
-            }
-            for item in versions {
-                let s = item
-                    .as_str()
-                    .ok_or_else(|| "Invalid version".to_string())?;
-                parse_version(ecosystem, s)?;
-            }
-            Ok(())
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SourceKind {
+    Openssf,
+    Github,
+    Datadog,
+}
+
+impl SourceKind {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "openssf" => Some(Self::Openssf),
+            "github" => Some(Self::Github),
+            "datadog" => Some(Self::Datadog),
+            _ => None,
         }
-        "range" if obj.len() == 2 && obj.contains_key("value") => {
-            let val = obj["value"]
-                .as_str()
-                .ok_or_else(|| "Invalid version range".to_string())?;
-            parse_specifier(ecosystem, val)?;
-            Ok(())
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Openssf => "openssf",
+            Self::Github => "github",
+            Self::Datadog => "datadog",
         }
-        "interval"
-            if obj.len() == 4
-                && obj.contains_key("introduced")
-                && obj.contains_key("end")
-                && obj.contains_key("inclusive") =>
-        {
-            let start = match &obj["introduced"] {
-                Value::Null => None,
-                Value::String(s) => Some(parse_version(ecosystem, s)?),
-                _ => return Err("Invalid interval".into()),
-            };
-            let end = match &obj["end"] {
-                Value::Null => None,
-                Value::String(s) => Some(parse_version(ecosystem, s)?),
-                _ => return Err("Invalid interval".into()),
-            };
-            if !obj["inclusive"].is_boolean() {
-                return Err("Invalid interval".into());
-            }
-            if let (Some(s), Some(e)) = (start, end) {
-                if s > e {
-                    return Err("Reversed interval".into());
-                }
-            }
-            Ok(())
+    }
+
+    pub fn expected_license(self) -> &'static str {
+        match self {
+            Self::Openssf | Self::Datadog => "Apache-2.0",
+            Self::Github => "CC-BY-4.0",
         }
-        _ => Err("Unsupported selector".into()),
+    }
+
+    pub fn default_url(self) -> &'static str {
+        match self {
+            Self::Openssf => "https://github.com/ossf/malicious-packages",
+            Self::Github => "https://github.com/github/advisory-database",
+            Self::Datadog => "https://github.com/DataDog/malicious-software-packages-dataset",
+        }
     }
 }
 
-pub fn matches_selector(ecosystem: &str, selector: &Value, candidate: &str) -> Result<bool, String> {
-    let parsed = parse_version(ecosystem, candidate)?;
-    let obj = selector
-        .as_object()
-        .ok_or_else(|| "Unsupported selector".to_string())?;
-    let kind = obj
-        .get("kind")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| "Unsupported selector".to_string())?;
-    match kind {
-        "all" => Ok(true),
-        "exact" => {
-            let versions = obj["versions"]
-                .as_array()
-                .ok_or_else(|| "Invalid exact selector".to_string())?;
-            for item in versions {
-                let s = item.as_str().ok_or_else(|| "Invalid version".to_string())?;
-                if parsed == parse_version(ecosystem, s)? {
-                    return Ok(true);
-                }
-            }
-            Ok(false)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum EcosystemKind {
+    Npm,
+    PyPI,
+}
+
+impl EcosystemKind {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "npm" => Some(Self::Npm),
+            "PyPI" => Some(Self::PyPI),
+            _ => None,
         }
-        "range" => {
-            let val = obj["value"]
-                .as_str()
-                .ok_or_else(|| "Invalid range".to_string())?;
-            let spec = parse_specifier(ecosystem, val)?;
-            match (spec, parsed) {
-                (ParsedSpecifier::PyPI(s), ParsedVersion::PyPI(v)) => {
-                    // Match Python packaging SpecifierSet.contains(parsed, prereleases=True).
-                    Ok(s.iter().all(|item| item.contains(&v)))
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Npm => "npm",
+            Self::PyPI => "PyPI",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DispositionKind {
+    Block,
+    Review,
+}
+
+impl DispositionKind {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "block" => Some(Self::Block),
+            "review" => Some(Self::Review),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Block => "block",
+            Self::Review => "review",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Selector {
+    All,
+    Exact(Box<[Box<str>]>),
+    Range(Box<str>),
+    Interval {
+        introduced: Option<Box<str>>,
+        end: Option<Box<str>>,
+        inclusive: bool,
+    },
+}
+
+impl Selector {
+    fn from_value(ecosystem: &str, selector: &Value) -> Result<Self, String> {
+        let obj = selector
+            .as_object()
+            .ok_or_else(|| "Unsupported selector".to_string())?;
+        let kind = obj
+            .get("kind")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| "Unsupported selector".to_string())?;
+        match kind {
+            "all" if obj.len() == 1 => Ok(Self::All),
+            "exact" if obj.len() == 2 && obj.contains_key("versions") => {
+                let versions = obj["versions"]
+                    .as_array()
+                    .ok_or_else(|| "Empty exact selector".to_string())?;
+                if versions.is_empty() {
+                    return Err("Empty exact selector".into());
                 }
-                (ParsedSpecifier::Npm(r, normalized), ParsedVersion::Npm(v)) => {
-                    if let Ok(nv) = NpmVersion::parse(&v.raw) {
-                        Ok(r.satisfies(&nv))
-                    } else if let Ok(clauses) = parse_big_npm_clauses(&normalized) {
-                        Ok(matches_big_npm_clauses(&clauses, &v))
-                    } else {
-                        Ok(false)
+                let mut out = Vec::with_capacity(versions.len());
+                for item in versions {
+                    let s = item
+                        .as_str()
+                        .ok_or_else(|| "Invalid version".to_string())?;
+                    parse_version(ecosystem, s)?;
+                    out.push(s.to_string().into_boxed_str());
+                }
+                Ok(Self::Exact(out.into_boxed_slice()))
+            }
+            "range" if obj.len() == 2 && obj.contains_key("value") => {
+                let val = obj["value"]
+                    .as_str()
+                    .ok_or_else(|| "Invalid version range".to_string())?;
+                parse_specifier(ecosystem, val)?;
+                Ok(Self::Range(val.to_string().into_boxed_str()))
+            }
+            "interval"
+                if obj.len() == 4
+                    && obj.contains_key("introduced")
+                    && obj.contains_key("end")
+                    && obj.contains_key("inclusive") =>
+            {
+                let (introduced, start) = match &obj["introduced"] {
+                    Value::Null => (None, None),
+                    Value::String(s) => (
+                        Some(s.clone().into_boxed_str()),
+                        Some(parse_version(ecosystem, s)?),
+                    ),
+                    _ => return Err("Invalid interval".into()),
+                };
+                let (end_str, end) = match &obj["end"] {
+                    Value::Null => (None, None),
+                    Value::String(s) => (
+                        Some(s.clone().into_boxed_str()),
+                        Some(parse_version(ecosystem, s)?),
+                    ),
+                    _ => return Err("Invalid interval".into()),
+                };
+                let inclusive = obj["inclusive"]
+                    .as_bool()
+                    .ok_or_else(|| "Invalid interval".to_string())?;
+                if let (Some(s), Some(e)) = (start, end) {
+                    if s > e {
+                        return Err("Reversed interval".into());
                     }
                 }
-                (ParsedSpecifier::NpmBig(BigNpmSpec(clauses)), ParsedVersion::Npm(v)) => {
-                    Ok(matches_big_npm_clauses(&clauses, &v))
+                Ok(Self::Interval {
+                    introduced,
+                    end: end_str,
+                    inclusive,
+                })
+            }
+            _ => Err("Unsupported selector".into()),
+        }
+    }
+
+    pub fn matches_parsed(&self, ecosystem: &str, parsed: &ParsedVersion) -> Result<bool, String> {
+        match self {
+            Self::All => Ok(true),
+            Self::Exact(versions) => {
+                for item in versions.iter() {
+                    if parsed == &parse_version(ecosystem, item)? {
+                        return Ok(true);
+                    }
                 }
-                _ => Ok(false),
+                Ok(false)
+            }
+            Self::Range(val) => {
+                let spec = parse_specifier(ecosystem, val)?;
+                match (spec, parsed) {
+                    (ParsedSpecifier::PyPI(s), ParsedVersion::PyPI(v)) => {
+                        // Match Python packaging SpecifierSet.contains(parsed, prereleases=True).
+                        Ok(s.iter().all(|item| item.contains(v)))
+                    }
+                    (ParsedSpecifier::Npm(r, normalized), ParsedVersion::Npm(v)) => {
+                        if let Ok(nv) = NpmVersion::parse(&v.raw) {
+                            Ok(r.satisfies(&nv))
+                        } else if let Ok(clauses) = parse_big_npm_clauses(&normalized) {
+                            Ok(matches_big_npm_clauses(&clauses, v))
+                        } else {
+                            Ok(false)
+                        }
+                    }
+                    (ParsedSpecifier::NpmBig(BigNpmSpec(clauses)), ParsedVersion::Npm(v)) => {
+                        Ok(matches_big_npm_clauses(&clauses, v))
+                    }
+                    _ => Ok(false),
+                }
+            }
+            Self::Interval {
+                introduced,
+                end,
+                inclusive,
+            } => {
+                let start = match introduced {
+                    None => None,
+                    Some(s) => Some(parse_version(ecosystem, s)?),
+                };
+                let end_v = match end {
+                    None => None,
+                    Some(s) => Some(parse_version(ecosystem, s)?),
+                };
+                let after_start = start.as_ref().map(|s| parsed >= s).unwrap_or(true);
+                let before_end = end_v
+                    .as_ref()
+                    .map(|e| if *inclusive { parsed <= e } else { parsed < e })
+                    .unwrap_or(true);
+                Ok(after_start && before_end)
             }
         }
-        "interval" => {
-            let start = match &obj["introduced"] {
-                Value::Null => None,
-                Value::String(s) => Some(parse_version(ecosystem, s)?),
-                _ => return Err("Invalid interval".into()),
-            };
-            let end = match &obj["end"] {
-                Value::Null => None,
-                Value::String(s) => Some(parse_version(ecosystem, s)?),
-                _ => return Err("Invalid interval".into()),
-            };
-            let inclusive = obj["inclusive"]
-                .as_bool()
-                .ok_or_else(|| "Invalid interval".to_string())?;
-            let after_start = start.map(|s| parsed >= s).unwrap_or(true);
-            let before_end = end
-                .map(|e| if inclusive { parsed <= e } else { parsed < e })
-                .unwrap_or(true);
-            Ok(after_start && before_end)
+    }
+
+    pub fn to_json(&self) -> Value {
+        match self {
+            Self::All => json!({"kind": "all"}),
+            Self::Exact(versions) => json!({
+                "kind": "exact",
+                "versions": versions.iter().map(|s| s.as_ref()).collect::<Vec<_>>(),
+            }),
+            Self::Range(val) => json!({"kind": "range", "value": val.as_ref()}),
+            Self::Interval {
+                introduced,
+                end,
+                inclusive,
+            } => json!({
+                "kind": "interval",
+                "introduced": introduced.as_deref(),
+                "end": end.as_deref(),
+                "inclusive": *inclusive,
+            }),
         }
-        _ => Err("Unsupported selector".into()),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Selectors {
+    Empty,
+    One(Selector),
+    Many(Box<[Selector]>),
+}
+
+impl Selectors {
+    fn from_vec(mut v: Vec<Selector>) -> Self {
+        match v.len() {
+            0 => Self::Empty,
+            1 => Self::One(v.pop().unwrap()),
+            _ => Self::Many(v.into_boxed_slice()),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        matches!(self, Self::Empty)
+    }
+
+    pub fn as_slice(&self) -> &[Selector] {
+        match self {
+            Self::Empty => &[],
+            Self::One(s) => std::slice::from_ref(s),
+            Self::Many(b) => b,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RecordUrl {
+    DefaultSource,
+    OsvById,
+    GithubAdvisoryById,
+    Custom(Box<str>),
+}
+
+impl RecordUrl {
+    fn encode(source: SourceKind, id: &str, url: &str) -> Self {
+        if url == source.default_url() {
+            Self::DefaultSource
+        } else if let Some(rest) = url.strip_prefix("https://osv.dev/vulnerability/") {
+            if rest == id {
+                Self::OsvById
+            } else {
+                Self::Custom(url.to_string().into_boxed_str())
+            }
+        } else if let Some(rest) = url.strip_prefix("https://github.com/advisories/") {
+            if rest == id {
+                Self::GithubAdvisoryById
+            } else {
+                Self::Custom(url.to_string().into_boxed_str())
+            }
+        } else {
+            Self::Custom(url.to_string().into_boxed_str())
+        }
+    }
+
+    fn resolve(&self, source: SourceKind, id: &str) -> String {
+        match self {
+            Self::DefaultSource => source.default_url().to_string(),
+            Self::OsvById => format!("https://osv.dev/vulnerability/{id}"),
+            Self::GithubAdvisoryById => format!("https://github.com/advisories/{id}"),
+            Self::Custom(s) => s.to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RecordAliases {
+    Empty,
+    SameAsId,
+    List(Box<[Box<str>]>),
+}
+
+impl RecordAliases {
+    fn encode(id: &str, aliases: Vec<Box<str>>) -> Self {
+        if aliases.is_empty() {
+            Self::Empty
+        } else if aliases.len() == 1 && aliases[0].as_ref() == id {
+            Self::SameAsId
+        } else {
+            Self::List(aliases.into_boxed_slice())
+        }
+    }
+
+    fn to_json(&self, id: &str) -> Value {
+        match self {
+            Self::Empty => json!([]),
+            Self::SameAsId => json!([id]),
+            Self::List(items) => {
+                Value::Array(items.iter().map(|s| Value::String(s.to_string())).collect())
+            }
+        }
     }
 }
 
 #[derive(Debug, Clone)]
+pub struct PolicyRecord {
+    pub source: SourceKind,
+    pub id: Box<str>,
+    pub ecosystem: EcosystemKind,
+    pub name: Box<str>,
+    pub selectors: Selectors,
+    pub disposition: DispositionKind,
+    pub withdrawn: Option<Box<str>>,
+    aliases: RecordAliases,
+    url: RecordUrl,
+    published: Option<Box<str>>,
+    modified: Option<Box<str>>,
+    classification_review: Option<Box<Value>>,
+}
+
+impl PolicyRecord {
+    pub fn to_json(&self) -> Value {
+        let mut map = Map::new();
+        map.insert("source".into(), Value::String(self.source.as_str().into()));
+        map.insert("id".into(), Value::String(self.id.to_string()));
+        map.insert(
+            "ecosystem".into(),
+            Value::String(self.ecosystem.as_str().into()),
+        );
+        map.insert("name".into(), Value::String(self.name.to_string()));
+        map.insert(
+            "selectors".into(),
+            Value::Array(
+                self.selectors
+                    .as_slice()
+                    .iter()
+                    .map(Selector::to_json)
+                    .collect(),
+            ),
+        );
+        map.insert(
+            "disposition".into(),
+            Value::String(self.disposition.as_str().into()),
+        );
+        map.insert(
+            "withdrawn".into(),
+            self.withdrawn
+                .as_deref()
+                .map(|s| Value::String(s.to_string()))
+                .unwrap_or(Value::Null),
+        );
+        map.insert("aliases".into(), self.aliases.to_json(&self.id));
+        map.insert(
+            "license".into(),
+            Value::String(self.source.expected_license().into()),
+        );
+        map.insert("url".into(), Value::String(self.url.resolve(self.source, &self.id)));
+        map.insert(
+            "published".into(),
+            self.published
+                .as_deref()
+                .map(|s| Value::String(s.to_string()))
+                .unwrap_or(Value::Null),
+        );
+        map.insert(
+            "modified".into(),
+            self.modified
+                .as_deref()
+                .map(|s| Value::String(s.to_string()))
+                .unwrap_or(Value::Null),
+        );
+        if let Some(ref cr) = self.classification_review {
+            map.insert("classification_review".into(), (**cr).clone());
+        }
+        Value::Object(map)
+    }
+}
+
+pub fn validate_selector(ecosystem: &str, selector: &Value) -> Result<(), String> {
+    Selector::from_value(ecosystem, selector).map(|_| ())
+}
+
+pub fn matches_selector(ecosystem: &str, selector: &Value, candidate: &str) -> Result<bool, String> {
+    let parsed = parse_version(ecosystem, candidate)?;
+    let sel = Selector::from_value(ecosystem, selector)?;
+    sel.matches_parsed(ecosystem, &parsed)
+}
+
+#[derive(Debug, Clone)]
 pub struct Policy {
-    pub payload: Value,
-    index: HashMap<(String, String), Vec<usize>>,
+    sequence: i64,
+    generated_at: Box<str>,
+    sources: Value,
+    records: Vec<PolicyRecord>,
+    sorted_index: Vec<u32>,
+    canonical_sha256: [u8; 32],
 }
 
 impl Policy {
-    pub fn from_payload(payload: Value) -> Result<Self, String> {
-        let index = {
-            let obj = payload
-                .as_object()
-                .ok_or_else(|| "Invalid policy schema or sequence".to_string())?;
-            if obj.get("schema").and_then(|v| v.as_str()) != Some(SCHEMA) {
-                return Err("Invalid policy schema or sequence".into());
+    fn finalize(
+        sequence: i64,
+        generated_at: Box<str>,
+        sources: Value,
+        mut records: Vec<PolicyRecord>,
+        canonical_sha256: [u8; 32],
+    ) -> Result<Self, String> {
+        records.shrink_to_fit();
+        let mut order: Vec<u32> = (0..records.len() as u32).collect();
+        order.sort_unstable_by(|&a, &b| {
+            let ra = &records[a as usize];
+            let rb = &records[b as usize];
+            ra.ecosystem
+                .cmp(&rb.ecosystem)
+                .then_with(|| ra.name.cmp(&rb.name))
+                .then_with(|| ra.source.cmp(&rb.source))
+                .then_with(|| ra.id.cmp(&rb.id))
+        });
+        for pair in order.windows(2) {
+            let ra = &records[pair[0] as usize];
+            let rb = &records[pair[1] as usize];
+            if ra.ecosystem == rb.ecosystem
+                && ra.name == rb.name
+                && ra.source == rb.source
+                && ra.id == rb.id
+            {
+                return Err("Duplicate report".into());
             }
-            let seq = obj
-                .get("sequence")
-                .and_then(as_exact_i64)
-                .ok_or_else(|| "Invalid policy schema or sequence".to_string())?;
-            if seq < 1 {
-                return Err("Invalid policy schema or sequence".into());
-            }
-            let generated_at = obj
-                .get("generated_at")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| "Invalid generated_at".to_string())?;
-            let gen_dt = parse_timestamp(generated_at)?;
-            if gen_dt.timestamp() > Utc::now().timestamp() + 300 {
-                return Err("Policy is from the future".into());
-            }
-            let records = obj
-                .get("records")
-                .and_then(|v| v.as_array())
-                .ok_or_else(|| "Invalid record count".to_string())?;
-            if records.len() > MAX_RECORDS {
-                return Err("Invalid record count".into());
-            }
+        }
+        order.retain(|&idx| records[idx as usize].withdrawn.is_none());
+        order.shrink_to_fit();
+        Ok(Self {
+            sequence,
+            generated_at,
+            sources,
+            records,
+            sorted_index: order,
+            canonical_sha256,
+        })
+    }
 
-            let mut index: HashMap<(String, String), Vec<usize>> =
-                HashMap::with_capacity(records.len());
-            let mut seen: HashSet<(&str, &str, &str, &str)> = HashSet::with_capacity(records.len());
-            for (row_idx, row) in records.iter().enumerate() {
-                let r = row
-                    .as_object()
-                    .ok_or_else(|| "Invalid record".to_string())?;
-                let eco = r
-                    .get("ecosystem")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| "Invalid package or source".to_string())?;
-                let name = r
-                    .get("name")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| "Invalid package or source".to_string())?;
-                let source = r
-                    .get("source")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| "Invalid package or source".to_string())?;
-                let Some((expected_license, _)) = source_info(source) else {
-                    return Err("Invalid package or source".into());
-                };
-                if package_name(eco, name)? != name {
-                    return Err("Invalid package or source".into());
-                }
-                let disposition = r
-                    .get("disposition")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| "Invalid disposition or identity".to_string())?;
-                let id = r
-                    .get("id")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| "Invalid disposition or identity".to_string())?;
-                if !matches!(disposition, "block" | "review") || id.is_empty() {
-                    return Err("Invalid disposition or identity".into());
-                }
-                let license = r.get("license").and_then(|v| v.as_str()).unwrap_or("");
-                let url = r.get("url").and_then(|v| v.as_str()).unwrap_or("");
-                if license != expected_license || !url.starts_with("https://") {
-                    return Err("Missing provenance".into());
-                }
-                let withdrawn = r
-                    .get("withdrawn")
-                    .ok_or_else(|| "Invalid withdrawn".to_string())?;
-                if !withdrawn.is_null() {
-                    let w = withdrawn
-                        .as_str()
-                        .ok_or_else(|| "Invalid withdrawn".to_string())?;
-                    parse_timestamp(w)?;
-                }
-                let selectors = r
-                    .get("selectors")
-                    .and_then(|v| v.as_array())
-                    .ok_or_else(|| "Invalid selectors".to_string())?;
-                for sel in selectors {
-                    validate_selector(eco, sel)?;
-                }
-                if disposition == "block" && selectors.is_empty() && withdrawn.is_null() {
-                    return Err("A blocking report needs a selector".into());
-                }
-                if !seen.insert((source, id, eco, name)) {
-                    return Err("Duplicate report".into());
-                }
-                if withdrawn.is_null() {
-                    index
-                        .entry((eco.to_string(), name.to_string()))
-                        .or_default()
-                        .push(row_idx);
-                }
+    pub fn from_payload(payload: Value) -> Result<Self, String> {
+        let obj = payload
+            .as_object()
+            .ok_or_else(|| "Invalid policy schema or sequence".to_string())?;
+        if obj.get("schema").and_then(|v| v.as_str()) != Some(SCHEMA) {
+            return Err("Invalid policy schema or sequence".into());
+        }
+        let seq = obj
+            .get("sequence")
+            .and_then(as_exact_i64)
+            .ok_or_else(|| "Invalid policy schema or sequence".to_string())?;
+        if seq < 1 {
+            return Err("Invalid policy schema or sequence".into());
+        }
+        let generated_at = obj
+            .get("generated_at")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| "Invalid generated_at".to_string())?;
+        let gen_dt = parse_timestamp(generated_at)?;
+        if gen_dt.timestamp() > Utc::now().timestamp() + 300 {
+            return Err("Policy is from the future".into());
+        }
+        let raw_records = obj
+            .get("records")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| "Invalid record count".to_string())?;
+        if raw_records.len() > MAX_RECORDS {
+            return Err("Invalid record count".into());
+        }
+
+        let mut records = Vec::with_capacity(raw_records.len());
+        for row in raw_records {
+            let r = row
+                .as_object()
+                .ok_or_else(|| "Invalid record".to_string())?;
+            let eco_str = r
+                .get("ecosystem")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "Invalid package or source".to_string())?;
+            let ecosystem = EcosystemKind::parse(eco_str)
+                .ok_or_else(|| "Unsupported ecosystem".to_string())?;
+            let name = r
+                .get("name")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "Invalid package or source".to_string())?;
+            let source_str = r
+                .get("source")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "Invalid package or source".to_string())?;
+            let Some(source) = SourceKind::parse(source_str) else {
+                return Err("Invalid package or source".into());
+            };
+            if package_name(eco_str, name)? != name {
+                return Err("Invalid package or source".into());
             }
-            index
-        };
-        Ok(Self { payload, index })
+            let disp_str = r
+                .get("disposition")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "Invalid disposition or identity".to_string())?;
+            let Some(disposition) = DispositionKind::parse(disp_str) else {
+                return Err("Invalid disposition or identity".into());
+            };
+            let id = r
+                .get("id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "Invalid disposition or identity".to_string())?;
+            if id.is_empty() {
+                return Err("Invalid disposition or identity".into());
+            }
+            let license = r.get("license").and_then(|v| v.as_str()).unwrap_or("");
+            let url = r.get("url").and_then(|v| v.as_str()).unwrap_or("");
+            if license != source.expected_license() || !url.starts_with("https://") {
+                return Err("Missing provenance".into());
+            }
+            let withdrawn_val = r
+                .get("withdrawn")
+                .ok_or_else(|| "Invalid withdrawn".to_string())?;
+            let withdrawn = if withdrawn_val.is_null() {
+                None
+            } else {
+                let w = withdrawn_val
+                    .as_str()
+                    .ok_or_else(|| "Invalid withdrawn".to_string())?;
+                parse_timestamp(w)?;
+                Some(w.to_string().into_boxed_str())
+            };
+            let raw_selectors = r
+                .get("selectors")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| "Invalid selectors".to_string())?;
+            let mut parsed_selectors = Vec::with_capacity(raw_selectors.len());
+            for sel in raw_selectors {
+                parsed_selectors.push(Selector::from_value(eco_str, sel)?);
+            }
+            if disposition == DispositionKind::Block
+                && parsed_selectors.is_empty()
+                && withdrawn.is_none()
+            {
+                return Err("A blocking report needs a selector".into());
+            }
+            let aliases_vec: Vec<Box<str>> = r
+                .get("aliases")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(|s| s.to_string().into_boxed_str()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let published = r
+                .get("published")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string().into_boxed_str());
+            let modified = r
+                .get("modified")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string().into_boxed_str());
+            let classification_review = r
+                .get("classification_review")
+                .filter(|v| !v.is_null())
+                .cloned()
+                .map(Box::new);
+
+            records.push(PolicyRecord {
+                source,
+                id: id.to_string().into_boxed_str(),
+                ecosystem,
+                name: name.to_string().into_boxed_str(),
+                selectors: Selectors::from_vec(parsed_selectors),
+                disposition,
+                withdrawn,
+                aliases: RecordAliases::encode(id, aliases_vec),
+                url: RecordUrl::encode(source, id, url),
+                published,
+                modified,
+                classification_review,
+            });
+        }
+        let sources = obj
+            .get("sources")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        let canon = canonical(&payload)?;
+        let digest: [u8; 32] = Sha256::digest(&canon).into();
+        Self::finalize(
+            seq,
+            generated_at.to_string().into_boxed_str(),
+            sources,
+            records,
+            digest,
+        )
     }
 
     pub fn sequence(&self) -> i64 {
-        self.payload["sequence"].as_i64().unwrap_or(0)
+        self.sequence
     }
 
     pub fn generated_at(&self) -> &str {
-        self.payload["generated_at"].as_str().unwrap_or("")
+        &self.generated_at
+    }
+
+    pub fn records(&self) -> &[PolicyRecord] {
+        &self.records
     }
 
     pub fn assess(&self, ecosystem: &str, name: &str, candidate: &str) -> Value {
+        let Some(eco_kind) = EcosystemKind::parse(ecosystem) else {
+            return json!({"decision": "unknown", "reports": []});
+        };
         let Ok(norm_name) = package_name(ecosystem, name) else {
             return json!({"decision": "unknown", "reports": []});
         };
-        if parse_version(ecosystem, candidate).is_err() {
+        let Ok(parsed_candidate) = parse_version(ecosystem, candidate) else {
             return json!({"decision": "unknown", "reports": []});
-        }
+        };
         let mut reports = Vec::new();
-        if let Some(indices) = self.index.get(&(ecosystem.to_string(), norm_name)) {
-            if let Some(all_records) = self.payload.get("records").and_then(|v| v.as_array()) {
-                for &idx in indices {
-                    if let Some(row) = all_records.get(idx) {
-                        if let Some(selectors) = row["selectors"].as_array() {
-                            let matched = selectors.iter().any(|sel| {
-                                matches_selector(ecosystem, sel, candidate).unwrap_or(false)
-                            });
-                            if matched {
-                                reports.push(row.clone());
-                            }
-                        }
-                    }
+        let mut has_block = false;
+        let start = self.sorted_index.partition_point(|&idx| {
+            let rec = &self.records[idx as usize];
+            (rec.ecosystem, rec.name.as_ref()) < (eco_kind, norm_name.as_str())
+        });
+        for &idx in &self.sorted_index[start..] {
+            let rec = &self.records[idx as usize];
+            if rec.ecosystem != eco_kind || rec.name.as_ref() != norm_name.as_str() {
+                break;
+            }
+            let matched = rec
+                .selectors
+                .as_slice()
+                .iter()
+                .any(|sel| sel.matches_parsed(ecosystem, &parsed_candidate).unwrap_or(false));
+            if matched {
+                if rec.disposition == DispositionKind::Block {
+                    has_block = true;
                 }
+                reports.push(rec.to_json());
             }
         }
-        let decision = if reports
-            .iter()
-            .any(|r| r["disposition"].as_str() == Some("block"))
-        {
+        let decision = if has_block {
             "block"
         } else if !reports.is_empty() {
             "review"
@@ -650,25 +1055,549 @@ impl Policy {
             .map(|dt| dt.timestamp() as f64)
             .unwrap_or(0.0);
         let age = (Utc::now().timestamp() as f64 - gen).max(0.0);
-        let records = self.payload["records"]
-            .as_array()
-            .map(|a| a.len())
-            .unwrap_or(0);
-        let sources = self
-            .payload
-            .get("sources")
-            .cloned()
-            .unwrap_or_else(|| json!({}));
         json!({
-            "sequence": self.sequence(),
-            "generated_at": self.generated_at(),
-            "records": records,
+            "sequence": self.sequence,
+            "generated_at": self.generated_at.as_ref(),
+            "records": self.records.len(),
             "stale": age > 86400.0,
-            "sources": sources,
+            "sources": self.sources.clone(),
             "unknown_policy": "allow",
             "release_age_policy": null,
         })
     }
+}
+
+const VALIDATION_PREFIX: &str = "VALIDATION:";
+
+fn val_err<E: de::Error>(msg: impl fmt::Display) -> E {
+    E::custom(format!("{VALIDATION_PREFIX}{msg}"))
+}
+
+struct StrictI64(i64);
+
+impl<'de> Deserialize<'de> for StrictI64 {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = StrictI64;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("an exact integer")
+            }
+            fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(StrictI64(v))
+            }
+            fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                i64::try_from(v)
+                    .map(StrictI64)
+                    .map_err(|_| val_err("Invalid policy schema or sequence"))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+enum RawSelector {
+    All,
+    Exact(Vec<Box<str>>),
+    Range(Box<str>),
+    Interval {
+        introduced: Option<Box<str>>,
+        end: Option<Box<str>>,
+        inclusive: bool,
+    },
+}
+
+impl RawSelector {
+    fn validate(self, ecosystem: &str) -> Result<Selector, String> {
+        match self {
+            Self::All => Ok(Selector::All),
+            Self::Exact(versions) => {
+                if versions.is_empty() {
+                    return Err("Empty exact selector".into());
+                }
+                for item in &versions {
+                    parse_version(ecosystem, item)?;
+                }
+                Ok(Selector::Exact(versions.into_boxed_slice()))
+            }
+            Self::Range(val) => {
+                parse_specifier(ecosystem, &val)?;
+                Ok(Selector::Range(val))
+            }
+            Self::Interval {
+                introduced,
+                end,
+                inclusive,
+            } => {
+                let start = match introduced.as_deref() {
+                    None => None,
+                    Some(s) => Some(parse_version(ecosystem, s)?),
+                };
+                let end_v = match end.as_deref() {
+                    None => None,
+                    Some(s) => Some(parse_version(ecosystem, s)?),
+                };
+                if let (Some(s), Some(e)) = (start, end_v) {
+                    if s > e {
+                        return Err("Reversed interval".into());
+                    }
+                }
+                Ok(Selector::Interval {
+                    introduced,
+                    end,
+                    inclusive,
+                })
+            }
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for RawSelector {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = RawSelector;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a selector object")
+            }
+            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+                let mut kind: Option<String> = None;
+                let mut versions: Option<Value> = None;
+                let mut value: Option<Value> = None;
+                let mut introduced: Option<Value> = None;
+                let mut end: Option<Value> = None;
+                let mut inclusive: Option<Value> = None;
+                let mut key_count = 0usize;
+                let mut has_unknown = false;
+                while let Some(k) = map.next_key::<String>()? {
+                    key_count += 1;
+                    match k.as_str() {
+                        "kind" => {
+                            let v: Value = map.next_value()?;
+                            kind = v.as_str().map(|s| s.to_string());
+                        }
+                        "versions" => versions = Some(map.next_value()?),
+                        "value" => value = Some(map.next_value()?),
+                        "introduced" => introduced = Some(map.next_value()?),
+                        "end" => end = Some(map.next_value()?),
+                        "inclusive" => inclusive = Some(map.next_value()?),
+                        _ => {
+                            let _: de::IgnoredAny = map.next_value()?;
+                            has_unknown = true;
+                        }
+                    }
+                }
+                if has_unknown {
+                    return Err(val_err("Unsupported selector"));
+                }
+                match kind.as_deref() {
+                    Some("all") if key_count == 1 => Ok(RawSelector::All),
+                    Some("exact") if key_count == 2 && versions.is_some() => {
+                        let arr = versions
+                            .unwrap()
+                            .as_array()
+                            .cloned()
+                            .ok_or_else(|| val_err("Empty exact selector"))?;
+                        if arr.is_empty() {
+                            return Err(val_err("Empty exact selector"));
+                        }
+                        let mut out = Vec::with_capacity(arr.len());
+                        for item in arr {
+                            let s = item
+                                .as_str()
+                                .ok_or_else(|| val_err("Invalid version"))?;
+                            out.push(s.to_string().into_boxed_str());
+                        }
+                        Ok(RawSelector::Exact(out))
+                    }
+                    Some("range") if key_count == 2 && value.is_some() => {
+                        let s = value
+                            .unwrap()
+                            .as_str()
+                            .ok_or_else(|| val_err("Invalid version range"))?
+                            .to_string()
+                            .into_boxed_str();
+                        Ok(RawSelector::Range(s))
+                    }
+                    Some("interval")
+                        if key_count == 4
+                            && introduced.is_some()
+                            && end.is_some()
+                            && inclusive.is_some() =>
+                    {
+                        let intro_s = match introduced.unwrap() {
+                            Value::Null => None,
+                            Value::String(s) => Some(s.into_boxed_str()),
+                            _ => return Err(val_err("Invalid interval")),
+                        };
+                        let end_s = match end.unwrap() {
+                            Value::Null => None,
+                            Value::String(s) => Some(s.into_boxed_str()),
+                            _ => return Err(val_err("Invalid interval")),
+                        };
+                        let inc = inclusive
+                            .unwrap()
+                            .as_bool()
+                            .ok_or_else(|| val_err("Invalid interval"))?;
+                        Ok(RawSelector::Interval {
+                            introduced: intro_s,
+                            end: end_s,
+                            inclusive: inc,
+                        })
+                    }
+                    _ => Err(val_err("Unsupported selector")),
+                }
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+struct StreamingPolicyRecord(PolicyRecord);
+
+impl<'de> Deserialize<'de> for StreamingPolicyRecord {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = StreamingPolicyRecord;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a policy record object")
+            }
+            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+                let mut ecosystem: Option<String> = None;
+                let mut name: Option<String> = None;
+                let mut source: Option<String> = None;
+                let mut disposition: Option<String> = None;
+                let mut id: Option<String> = None;
+                let mut license: Option<String> = None;
+                let mut url: Option<String> = None;
+                let mut withdrawn_present = false;
+                let mut withdrawn: Option<Box<str>> = None;
+                let mut selectors: Option<Vec<RawSelector>> = None;
+                let mut aliases: Vec<Box<str>> = Vec::new();
+                let mut published: Option<Box<str>> = None;
+                let mut modified: Option<Box<str>> = None;
+                let mut classification_review: Option<Box<Value>> = None;
+
+                while let Some(k) = map.next_key::<String>()? {
+                    match k.as_str() {
+                        "ecosystem" => {
+                            let v: Option<Value> = map.next_value()?;
+                            ecosystem = v.and_then(|x| x.as_str().map(|s| s.to_string()));
+                        }
+                        "name" => {
+                            let v: Option<Value> = map.next_value()?;
+                            name = v.and_then(|x| x.as_str().map(|s| s.to_string()));
+                        }
+                        "source" => {
+                            let v: Option<Value> = map.next_value()?;
+                            source = v.and_then(|x| x.as_str().map(|s| s.to_string()));
+                        }
+                        "disposition" => {
+                            let v: Option<Value> = map.next_value()?;
+                            disposition = v.and_then(|x| x.as_str().map(|s| s.to_string()));
+                        }
+                        "id" => {
+                            let v: Option<Value> = map.next_value()?;
+                            id = v.and_then(|x| x.as_str().map(|s| s.to_string()));
+                        }
+                        "license" => {
+                            let v: Option<Value> = map.next_value()?;
+                            license = v.and_then(|x| x.as_str().map(|s| s.to_string()));
+                        }
+                        "url" => {
+                            let v: Option<Value> = map.next_value()?;
+                            url = v.and_then(|x| x.as_str().map(|s| s.to_string()));
+                        }
+                        "withdrawn" => {
+                            withdrawn_present = true;
+                            let v: Value = map.next_value()?;
+                            match v {
+                                Value::Null => withdrawn = None,
+                                Value::String(s) => {
+                                    parse_timestamp(&s).map_err(val_err)?;
+                                    withdrawn = Some(s.into_boxed_str());
+                                }
+                                _ => return Err(val_err("Invalid withdrawn")),
+                            }
+                        }
+                        "selectors" => {
+                            selectors = Some(
+                                map.next_value::<Vec<RawSelector>>()
+                                    .map_err(|e| {
+                                        let s = e.to_string();
+                                        if s.contains(VALIDATION_PREFIX) {
+                                            e
+                                        } else {
+                                            val_err("Invalid selectors")
+                                        }
+                                    })?,
+                            );
+                        }
+                        "aliases" => {
+                            let v: Value = map.next_value()?;
+                            if let Some(arr) = v.as_array() {
+                                aliases = arr
+                                    .iter()
+                                    .filter_map(|x| x.as_str().map(|s| s.to_string().into_boxed_str()))
+                                    .collect();
+                            }
+                        }
+                        "published" => {
+                            let v: Value = map.next_value()?;
+                            published = v.as_str().map(|s| s.to_string().into_boxed_str());
+                        }
+                        "modified" => {
+                            let v: Value = map.next_value()?;
+                            modified = v.as_str().map(|s| s.to_string().into_boxed_str());
+                        }
+                        "classification_review" => {
+                            let v: Value = map.next_value()?;
+                            if !v.is_null() {
+                                classification_review = Some(Box::new(v));
+                            }
+                        }
+                        _ => {
+                            let _: de::IgnoredAny = map.next_value()?;
+                        }
+                    }
+                }
+
+                let eco_str = ecosystem
+                    .as_deref()
+                    .ok_or_else(|| val_err("Invalid package or source"))?;
+                let eco_kind = EcosystemKind::parse(eco_str)
+                    .ok_or_else(|| val_err("Unsupported ecosystem"))?;
+                let name_str = name
+                    .as_deref()
+                    .ok_or_else(|| val_err("Invalid package or source"))?;
+                let src_str = source
+                    .as_deref()
+                    .ok_or_else(|| val_err("Invalid package or source"))?;
+                let src_kind = SourceKind::parse(src_str)
+                    .ok_or_else(|| val_err("Invalid package or source"))?;
+                if package_name(eco_str, name_str).map_err(val_err)? != name_str {
+                    return Err(val_err("Invalid package or source"));
+                }
+                let disp_str = disposition
+                    .as_deref()
+                    .ok_or_else(|| val_err("Invalid disposition or identity"))?;
+                let disp_kind = DispositionKind::parse(disp_str)
+                    .ok_or_else(|| val_err("Invalid disposition or identity"))?;
+                let id_str = id
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| val_err("Invalid disposition or identity"))?;
+                let lic_str = license.as_deref().unwrap_or("");
+                let url_str = url.as_deref().unwrap_or("");
+                if lic_str != src_kind.expected_license() || !url_str.starts_with("https://") {
+                    return Err(val_err("Missing provenance"));
+                }
+                if !withdrawn_present {
+                    return Err(val_err("Invalid withdrawn"));
+                }
+                let raw_sels = selectors.ok_or_else(|| val_err("Invalid selectors"))?;
+                let mut valid_sels = Vec::with_capacity(raw_sels.len());
+                for rs in raw_sels {
+                    valid_sels.push(rs.validate(eco_str).map_err(val_err)?);
+                }
+                if disp_kind == DispositionKind::Block
+                    && valid_sels.is_empty()
+                    && withdrawn.is_none()
+                {
+                    return Err(val_err("A blocking report needs a selector"));
+                }
+
+                let url_enc = RecordUrl::encode(src_kind, id_str, url_str);
+                let alias_enc = RecordAliases::encode(id_str, aliases);
+                Ok(StreamingPolicyRecord(PolicyRecord {
+                    source: src_kind,
+                    id: id.unwrap().into_boxed_str(),
+                    ecosystem: eco_kind,
+                    name: name.unwrap().into_boxed_str(),
+                    selectors: Selectors::from_vec(valid_sels),
+                    disposition: disp_kind,
+                    withdrawn,
+                    aliases: alias_enc,
+                    url: url_enc,
+                    published,
+                    modified,
+                    classification_review,
+                }))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+struct StreamingRecords(Vec<PolicyRecord>);
+
+impl<'de> Deserialize<'de> for StreamingRecords {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = StreamingRecords;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a sequence of policy records")
+            }
+            fn visit_seq<S: SeqAccess<'de>>(self, mut seq: S) -> Result<Self::Value, S::Error> {
+                let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(MAX_RECORDS));
+                while let Some(rec) = seq.next_element::<StreamingPolicyRecord>()? {
+                    if out.len() >= MAX_RECORDS {
+                        return Err(val_err("Invalid record count"));
+                    }
+                    out.push(rec.0);
+                }
+                Ok(StreamingRecords(out))
+            }
+        }
+        deserializer.deserialize_seq(V)
+    }
+}
+
+struct StreamingPolicy {
+    sequence: i64,
+    generated_at: Box<str>,
+    sources: Value,
+    records: Vec<PolicyRecord>,
+}
+
+impl<'de> Deserialize<'de> for StreamingPolicy {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = StreamingPolicy;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a policy object")
+            }
+            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+                let mut schema: Option<String> = None;
+                let mut sequence: Option<i64> = None;
+                let mut generated_at: Option<String> = None;
+                let mut sources: Option<Value> = None;
+                let mut records: Option<Vec<PolicyRecord>> = None;
+
+                while let Some(k) = map.next_key::<String>()? {
+                    match k.as_str() {
+                        "schema" => {
+                            let v: Value = map.next_value()?;
+                            schema = v.as_str().map(|s| s.to_string());
+                        }
+                        "sequence" => {
+                            sequence = Some(
+                                map.next_value::<StrictI64>()
+                                    .map_err(|_| val_err("Invalid policy schema or sequence"))?
+                                    .0,
+                            );
+                        }
+                        "generated_at" => {
+                            let v: Value = map.next_value()?;
+                            generated_at = v.as_str().map(|s| s.to_string());
+                        }
+                        "sources" => {
+                            sources = Some(map.next_value()?);
+                        }
+                        "records" => {
+                            records = Some(
+                                map.next_value::<StreamingRecords>()
+                                    .map_err(|e| {
+                                        let s = e.to_string();
+                                        if s.contains(VALIDATION_PREFIX) {
+                                            e
+                                        } else {
+                                            val_err("Invalid record count")
+                                        }
+                                    })?
+                                    .0,
+                            );
+                        }
+                        _ => {
+                            let _: de::IgnoredAny = map.next_value()?;
+                        }
+                    }
+                }
+
+                if schema.as_deref() != Some(SCHEMA) {
+                    return Err(val_err("Invalid policy schema or sequence"));
+                }
+                let seq = sequence.ok_or_else(|| val_err("Invalid policy schema or sequence"))?;
+                if seq < 1 {
+                    return Err(val_err("Invalid policy schema or sequence"));
+                }
+                let gen_str = generated_at.ok_or_else(|| val_err("Invalid generated_at"))?;
+                let gen_dt = parse_timestamp(&gen_str).map_err(val_err)?;
+                if gen_dt.timestamp() > Utc::now().timestamp() + 300 {
+                    return Err(val_err("Policy is from the future"));
+                }
+                let recs = records.ok_or_else(|| val_err("Invalid record count"))?;
+                if recs.len() > MAX_RECORDS {
+                    return Err(val_err("Invalid record count"));
+                }
+                Ok(StreamingPolicy {
+                    sequence: seq,
+                    generated_at: gen_str.into_boxed_str(),
+                    sources: sources.unwrap_or_else(|| json!({})),
+                    records: recs,
+                })
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+struct HashingLimitedReader<R> {
+    inner: R,
+    hasher: Sha256,
+    limit: usize,
+    read_bytes: usize,
+    exceeded: bool,
+}
+
+impl<R: Read> HashingLimitedReader<R> {
+    fn new(inner: R, limit: usize) -> Self {
+        Self {
+            inner,
+            hasher: Sha256::new(),
+            limit,
+            read_bytes: 0,
+            exceeded: false,
+        }
+    }
+}
+
+impl<R: Read> Read for HashingLimitedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n == 0 {
+            return Ok(0);
+        }
+        if self.read_bytes.saturating_add(n) > self.limit {
+            self.exceeded = true;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Invalid or oversized expanded policy",
+            ));
+        }
+        self.read_bytes += n;
+        self.hasher.update(&buf[..n]);
+        Ok(n)
+    }
+}
+
+fn map_streaming_error(err: serde_json::Error, exceeded: bool, compressed: bool) -> String {
+    if exceeded || (compressed && err.is_io()) {
+        return "Invalid or oversized expanded policy".into();
+    }
+    let msg = err.to_string();
+    if let Some(pos) = msg.find(VALIDATION_PREFIX) {
+        let rest = &msg[pos + VALIDATION_PREFIX.len()..];
+        let cleaned = match rest.rfind(" at line ") {
+            Some(i) => &rest[..i],
+            None => rest,
+        };
+        return cleaned.to_string();
+    }
+    "Invalid policy JSON".into()
 }
 
 pub fn sign(payload: &Value, private_key: &SigningKey) -> Result<Vec<u8>, String> {
@@ -705,7 +1634,8 @@ pub fn verify_with_limit(
     if data.len() > MAX_BYTES {
         return Err("Policy exceeds size limit".into());
     }
-    let envelope: Value = serde_json::from_slice(data).map_err(|_| "Invalid policy envelope".to_string())?;
+    let envelope: Value =
+        serde_json::from_slice(data).map_err(|_| "Invalid policy envelope".to_string())?;
     let env_obj = envelope
         .as_object()
         .ok_or_else(|| "Invalid policy envelope".to_string())?;
@@ -733,40 +1663,68 @@ pub fn verify_with_limit(
         .map_err(|_| "Invalid signature".to_string())?;
     let signature = Signature::from_bytes(&sig_arr);
 
-    let expanded = match env_obj.get("encoding") {
+    match env_obj.get("encoding") {
         Some(Value::String(enc)) if enc == "zlib" => {
             let mut message = Vec::with_capacity(COMPRESSED_CONTEXT.len() + payload_bytes.len());
             message.extend_from_slice(COMPRESSED_CONTEXT);
             message.extend_from_slice(&payload_bytes);
             key.verify(&message, &signature)
                 .map_err(|_| "Invalid signature".to_string())?;
-            let mut decoder = ZlibDecoder::new(payload_bytes.as_slice());
-            let mut out = Vec::new();
-            decoder
-                .by_ref()
-                .take((max_payload_bytes + 1) as u64)
-                .read_to_end(&mut out)
+            drop(message);
+            drop(envelope);
+            let decoder = ZlibDecoder::new(payload_bytes.as_slice());
+            let limited = HashingLimitedReader::new(decoder, max_payload_bytes);
+            let mut reader = BufReader::with_capacity(64 * 1024, limited);
+            let parsed_res: Result<StreamingPolicy, serde_json::Error> = {
+                let mut de = serde_json::Deserializer::from_reader(&mut reader);
+                match StreamingPolicy::deserialize(&mut de) {
+                    Ok(p) => de.end().map(|()| p),
+                    Err(e) => Err(e),
+                }
+            };
+            let parsed = parsed_res
+                .map_err(|err| map_streaming_error(err, reader.get_ref().exceeded, true))?;
+            let mut limited = reader.into_inner();
+            // Drain any remaining EOF frame bytes (zlib Adler32 trailer) & verify full input consumed.
+            let mut eof_buf = [0u8; 64];
+            let extra = limited
+                .read(&mut eof_buf)
                 .map_err(|_| "Invalid or oversized expanded policy".to_string())?;
-            if out.len() > max_payload_bytes {
+            if extra != 0 || limited.inner.total_in() as usize != payload_bytes.len() {
                 return Err("Invalid or oversized expanded policy".into());
             }
-            // Verify entire input consumed with no trailing garbage.
-            if decoder.total_in() as usize != payload_bytes.len() {
-                return Err("Invalid or oversized expanded policy".into());
-            }
-            out
+            let digest: [u8; 32] = limited.hasher.finalize().into();
+            Policy::finalize(
+                parsed.sequence,
+                parsed.generated_at,
+                parsed.sources,
+                parsed.records,
+                digest,
+            )
         }
         None => {
             key.verify(&payload_bytes, &signature)
                 .map_err(|_| "Invalid signature".to_string())?;
-            payload_bytes
+            drop(envelope);
+            if payload_bytes.len() > max_payload_bytes {
+                return Err("Invalid or oversized expanded policy".into());
+            }
+            let mut de = serde_json::Deserializer::from_slice(&payload_bytes);
+            let parsed = StreamingPolicy::deserialize(&mut de)
+                .map_err(|err| map_streaming_error(err, false, false))?;
+            de.end()
+                .map_err(|err| map_streaming_error(err, false, false))?;
+            let digest: [u8; 32] = Sha256::digest(&payload_bytes).into();
+            Policy::finalize(
+                parsed.sequence,
+                parsed.generated_at,
+                parsed.sources,
+                parsed.records,
+                digest,
+            )
         }
-        _ => return Err("Unsupported policy encoding".into()),
-    };
-
-    let parsed: Value =
-        serde_json::from_slice(&expanded).map_err(|_| "Invalid policy JSON".to_string())?;
-    Policy::from_payload(parsed)
+        _ => Err("Unsupported policy encoding".into()),
+    }
 }
 
 #[derive(Debug)]
@@ -775,31 +1733,69 @@ pub struct PolicyStore {
     pub public_key: Vec<u8>,
     pub policy: Option<Policy>,
     pub error: Option<String>,
+    signed_sha256: Option<[u8; 32]>,
 }
 
 impl PolicyStore {
     pub fn open(path: impl AsRef<Path>, public_key: Vec<u8>) -> Result<Self, String> {
         let path = path.as_ref().to_path_buf();
-        let policy = if path.exists() {
+        let (policy, signed_sha256) = if path.exists() {
             let file = File::open(&path).map_err(|e| e.to_string())?;
             let mut data = Vec::new();
             file.take((MAX_BYTES + 1) as u64)
                 .read_to_end(&mut data)
                 .map_err(|e| e.to_string())?;
-            Some(verify(&data, &public_key)?)
+            let digest: [u8; 32] = Sha256::digest(&data).into();
+            (Some(verify(&data, &public_key)?), Some(digest))
         } else {
-            None
+            (None, None)
         };
         Ok(Self {
             path,
             public_key,
             policy,
             error: None,
+            signed_sha256,
         })
     }
 
+    pub fn from_verified(
+        path: impl AsRef<Path>,
+        public_key: Vec<u8>,
+        policy: Policy,
+        signed_data: &[u8],
+    ) -> Self {
+        let digest: [u8; 32] = Sha256::digest(signed_data).into();
+        Self {
+            path: path.as_ref().to_path_buf(),
+            public_key,
+            policy: Some(policy),
+            error: None,
+            signed_sha256: Some(digest),
+        }
+    }
+
     pub fn install(&mut self, data: &[u8]) -> Result<(), String> {
+        let incoming_sha: [u8; 32] = Sha256::digest(data).into();
+        if self.policy.is_some() && self.signed_sha256 == Some(incoming_sha) {
+            self.error = None;
+            return Ok(());
+        }
         let candidate = verify(data, &self.public_key)?;
+        self.install_verified(data, candidate, incoming_sha)
+    }
+
+    pub fn install_verified_bytes(&mut self, data: &[u8], candidate: Policy) -> Result<(), String> {
+        let incoming_sha: [u8; 32] = Sha256::digest(data).into();
+        self.install_verified(data, candidate, incoming_sha)
+    }
+
+    fn install_verified(
+        &mut self,
+        data: &[u8],
+        candidate: Policy,
+        incoming_sha: [u8; 32],
+    ) -> Result<(), String> {
         if let Some(ref current) = self.policy {
             let cur_ts = parse_timestamp(current.generated_at())?;
             let prop_ts = parse_timestamp(candidate.generated_at())?;
@@ -807,14 +1803,17 @@ impl PolicyStore {
                 return Err("Policy rollback refused".into());
             }
             if candidate.sequence() == current.sequence() {
-                if canonical(&candidate.payload)? != canonical(&current.payload)? {
+                if candidate.canonical_sha256 != current.canonical_sha256 {
                     return Err("Policy sequence reused".into());
                 }
+                self.signed_sha256 = Some(incoming_sha);
+                self.error = None;
                 return Ok(());
             }
         }
         atomic_write(&self.path, data).map_err(|e| e.to_string())?;
         self.policy = Some(candidate);
+        self.signed_sha256 = Some(incoming_sha);
         self.error = None;
         Ok(())
     }

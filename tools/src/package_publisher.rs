@@ -8,7 +8,10 @@ use base64::Engine as _;
 use boxcop_engine::fs_util::{atomic_write, flock_exclusive, flock_unlock, parse_timestamp, private_directory};
 use boxcop_engine::http_util::{read_http_request, wake_loopback, write_http_response};
 use boxcop_engine::json_util::canonical;
-use boxcop_engine::package_intelligence::{build_payload, sign, verify, Policy, MAX_BYTES};
+use boxcop_engine::package_intelligence::{
+    build_payload, sign, verify, DispositionKind, EcosystemKind, Policy, PolicyRecord, Selector,
+    SourceKind, MAX_BYTES,
+};
 use ed25519_dalek::SigningKey;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -54,24 +57,16 @@ fn unix_now() -> f64 {
         .unwrap_or(0.0)
 }
 
-pub fn active_blocks(policy: &Policy) -> HashMap<(String, String, String, String), Value> {
+pub fn active_blocks(
+    policy: &Policy,
+) -> HashMap<(SourceKind, &str, EcosystemKind, &str), &PolicyRecord> {
     let mut map = HashMap::new();
-    if let Some(records) = policy.payload.get("records").and_then(|v| v.as_array()) {
-        for row in records {
-            let is_block = row.get("disposition").and_then(|v| v.as_str()) == Some("block");
-            let withdrawn = row
-                .get("withdrawn")
-                .map(|v| !v.is_null() && v.as_str().map(|s| !s.is_empty()).unwrap_or(true))
-                .unwrap_or(false);
-            if is_block && !withdrawn {
-                let key = (
-                    row["source"].as_str().unwrap_or("").to_string(),
-                    row["id"].as_str().unwrap_or("").to_string(),
-                    row["ecosystem"].as_str().unwrap_or("").to_string(),
-                    row["name"].as_str().unwrap_or("").to_string(),
-                );
-                map.insert(key, row.clone());
-            }
+    for row in policy.records() {
+        let is_block = row.disposition == DispositionKind::Block;
+        let withdrawn = row.withdrawn.as_deref().map(|s| !s.is_empty()).unwrap_or(false);
+        if is_block && !withdrawn {
+            let key = (row.source, row.id.as_ref(), row.ecosystem, row.name.as_ref());
+            map.insert(key, row);
         }
     }
     map
@@ -81,31 +76,29 @@ pub fn review_changes(previous: Option<&Policy>, candidate: &Policy) -> Value {
     let old = previous.map(active_blocks).unwrap_or_default();
     let new = active_blocks(candidate);
 
-    let old_keys: HashSet<_> = old.keys().cloned().collect();
-    let new_keys: HashSet<_> = new.keys().cloned().collect();
-    let added: HashSet<_> = new_keys.difference(&old_keys).cloned().collect();
-    let removed: HashSet<_> = old_keys.difference(&new_keys).cloned().collect();
+    let old_keys: HashSet<_> = old.keys().copied().collect();
+    let new_keys: HashSet<_> = new.keys().copied().collect();
+    let added: HashSet<_> = new_keys.difference(&old_keys).copied().collect();
+    let removed: HashSet<_> = old_keys.difference(&new_keys).copied().collect();
     let changed: HashSet<_> = old_keys
         .intersection(&new_keys)
-        .filter(|k| old[*k].get("selectors") != new[*k].get("selectors"))
-        .cloned()
+        .filter(|k| old[*k].selectors != new[*k].selectors)
+        .copied()
         .collect();
 
     let mut broad_count = 0usize;
     for key in added.union(&changed) {
-        let is_broad = new[key]
-            .get("selectors")
-            .and_then(|v| v.as_array())
-            .map(|sels| {
-                sels.iter().any(|s| {
-                    let kind = s.get("kind").and_then(|v| v.as_str());
-                    kind == Some("all")
-                        || (kind == Some("interval")
-                            && s.get("introduced").map(|v| v.is_null()).unwrap_or(true)
-                            && s.get("end").map(|v| v.is_null()).unwrap_or(true))
-                })
-            })
-            .unwrap_or(false);
+        let is_broad = new[key].selectors.as_slice().iter().any(|s| {
+            matches!(
+                s,
+                Selector::All
+                    | Selector::Interval {
+                        introduced: None,
+                        end: None,
+                        ..
+                    }
+            )
+        });
         if is_broad {
             broad_count += 1;
         }
@@ -123,28 +116,17 @@ pub fn review_changes(previous: Option<&Policy>, candidate: &Policy) -> Value {
     if broad_count > 25 {
         reasons.push("Many new package-wide blocks".to_string());
     }
-    for source in ["github", "openssf", "datadog"] {
+    for source in [SourceKind::Github, SourceKind::Openssf, SourceKind::Datadog] {
         let before = previous
-            .and_then(|p| p.payload.get("records"))
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter(|r| r.get("source").and_then(|v| v.as_str()) == Some(source))
-                    .count()
-            })
+            .map(|p| p.records().iter().filter(|r| r.source == source).count())
             .unwrap_or(0);
         let after = candidate
-            .payload
-            .get("records")
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter(|r| r.get("source").and_then(|v| v.as_str()) == Some(source))
-                    .count()
-            })
-            .unwrap_or(0);
+            .records()
+            .iter()
+            .filter(|r| r.source == source)
+            .count();
         if before > 0 && (after as f64) < (before as f64) * 0.8 {
-            reasons.push(format!("Source record count collapsed: {source}"));
+            reasons.push(format!("Source record count collapsed: {}", source.as_str()));
         }
     }
     json!({
@@ -303,11 +285,7 @@ impl Publisher {
                     return Err("Source timestamp is stale or in the future".into());
                 }
             }
-            let sequence = previous
-                .and_then(|p| p.payload.get("sequence"))
-                .and_then(|v| v.as_i64())
-                .unwrap_or(0)
-                + 1;
+            let sequence = previous.map(|p| p.sequence()).unwrap_or(0) + 1;
             let payload = build_payload(records, sequence, sources, None)?;
             let data = sign(&payload, &self.key)?;
             let policy = verify(&data, &self.public)?;
@@ -384,17 +362,8 @@ impl Publisher {
         self.with_exclusive(|| {
             let release = self.release(digest)?;
             let current = self.current()?;
-            let sequence = current
-                .as_ref()
-                .and_then(|c| c.policy.payload.get("sequence"))
-                .and_then(|v| v.as_i64())
-                .unwrap_or(0);
-            let rel_seq = release
-                .policy
-                .payload
-                .get("sequence")
-                .and_then(|v| v.as_i64())
-                .unwrap_or(-1);
+            let sequence = current.as_ref().map(|c| c.policy.sequence()).unwrap_or(0);
+            let rel_seq = release.policy.sequence();
             if rel_seq != sequence + 1 {
                 return Err(
                     "Candidate must immediately follow current sequence; restage it".into(),

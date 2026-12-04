@@ -96,11 +96,11 @@ pub fn provision(directory: &Path, signed_policy: &[u8], public_key: &[u8]) -> R
     Ok(())
 }
 
-pub fn bootstrap_with_fetcher<F>(
+pub fn bootstrap_store_with_fetcher<F>(
     channel: &Value,
     directory: &Path,
     fetch: F,
-) -> Result<Policy, String>
+) -> Result<PolicyStore, String>
 where
     F: FnOnce(&str) -> Result<Vec<u8>, String>,
 {
@@ -115,8 +115,37 @@ where
     if policy.sequence() < min_seq || policy.status()["stale"].as_bool().unwrap_or(true) {
         return Err("Bootstrap snapshot is stale or below release sequence floor".into());
     }
-    provision(directory, &data, &public)?;
-    Ok(policy)
+    let pinned = directory.join("public.key");
+    if pinned.exists() {
+        let existing = fs::read(&pinned).map_err(|e| e.to_string())?;
+        if existing != public {
+            return Err("Pinned key differs; explicit key rotation is required".into());
+        }
+    }
+    let mut store = PolicyStore::open(directory.join("policy.json"), public.clone())?;
+    store.install_verified_bytes(&data, policy)?;
+    if !pinned.exists() {
+        atomic_write(&pinned, &public).map_err(|e| e.to_string())?;
+    }
+    Ok(store)
+}
+
+pub fn bootstrap_with_fetcher<F>(
+    channel: &Value,
+    directory: &Path,
+    fetch: F,
+) -> Result<Policy, String>
+where
+    F: FnOnce(&str) -> Result<Vec<u8>, String>,
+{
+    let store = bootstrap_store_with_fetcher(channel, directory, fetch)?;
+    store
+        .policy
+        .ok_or_else(|| "Bootstrap produced no policy".to_string())
+}
+
+pub fn bootstrap_store(channel: &Value, directory: &Path) -> Result<PolicyStore, String> {
+    bootstrap_store_with_fetcher(channel, directory, download_default)
 }
 
 pub fn bootstrap(channel: &Value, directory: &Path) -> Result<Policy, String> {

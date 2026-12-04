@@ -3,7 +3,7 @@
 use crate::event_log::{EventLog};
 use crate::fs_util::{atomic_write, home_dir, private_directory};
 use crate::local_package_policy::state_directory;
-use crate::package_channel::{bootstrap, bundled_channel};
+use crate::package_channel::{bootstrap_store, bundled_channel};
 use crate::package_exceptions::{normalize_release, ExceptionError, Exceptions};
 use crate::package_intelligence::PolicyStore;
 use crate::package_proxy::{is_self_test, refresh, Firewall, RegistryServer, UpstreamClient};
@@ -299,11 +299,7 @@ impl PackageRuntime {
         if needs_bootstrap {
             self.state.lock().unwrap().message =
                 "Downloading and verifying the malware list…".to_string();
-            bootstrap(channel, &self.directory)?;
-            store = Arc::new(RwLock::new(PolicyStore::open(
-                self.directory.join("policy.json"),
-                public.clone(),
-            )?));
+            store = Arc::new(RwLock::new(bootstrap_store(channel, &self.directory)?));
         }
         if !pin.exists() {
             atomic_write(&pin, &public).map_err(|e| e.to_string())?;

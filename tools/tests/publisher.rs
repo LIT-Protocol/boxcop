@@ -317,7 +317,7 @@ fn publisher_staging_review_promotion_serving_concurrency_and_github_feed() {
         .read_to_end(&mut pol_bytes)
         .unwrap();
     let verified = verify(&pol_bytes, &pub_key).unwrap();
-    assert_eq!(verified.payload["sequence"], 1);
+    assert_eq!(verified.sequence(), 1);
     assert_eq!(agent.get(&format!("{base}/readyz")).call().unwrap().status(), 200);
     assert!(matches!(
         agent.get(&format!("{base}/private.key")).call(),
@@ -421,14 +421,14 @@ fn publisher_staging_review_promotion_serving_concurrency_and_github_feed() {
     assert_eq!(
         verify(&fs::read(gh_dir.path().join("policy.json")).unwrap(), &pub_key)
             .unwrap()
-            .payload["sequence"],
+            .sequence(),
         1
     );
     github_feed_update(gh_dir.path(), key.clone(), None, gh_col.as_ref()).unwrap();
     assert_eq!(
         verify(&fs::read(gh_dir.path().join("policy.json")).unwrap(), &pub_key)
             .unwrap()
-            .payload["sequence"],
+            .sequence(),
         2
     );
     let cursors = seen_cursors.lock().unwrap();

@@ -192,6 +192,9 @@ fn package_intelligence_matching_versions_signing_and_rollback() {
     let before = fs::read(&store_path).unwrap();
 
     let mut restarted = PolicyStore::open(&store_path, pub_bytes.to_vec()).unwrap();
+    // Re-installing identical signed bytes succeeds via fast-path without altering file.
+    restarted.install(&signed2).unwrap();
+    assert_eq!(fs::read(&store_path).unwrap(), before);
     assert!(restarted.install(&signed1).unwrap_err().contains("rollback"));
     assert!(restarted.install(&sign(&payload(vec![], 3), &wrong).unwrap()).is_err());
     let reused_seq = sign(
@@ -201,7 +204,7 @@ fn package_intelligence_matching_versions_signing_and_rollback() {
     .unwrap();
     assert!(restarted.install(&reused_seq).unwrap_err().contains("sequence reused"));
     assert_eq!(fs::read(&store_path).unwrap(), before);
-    assert_eq!(restarted.policy.as_ref().unwrap().payload["sequence"], 2);
+    assert_eq!(restarted.policy.as_ref().unwrap().sequence(), 2);
 
     // Provision key pinning & channel bootstrap floor
     let prov_dir = dir.path().join("prov");

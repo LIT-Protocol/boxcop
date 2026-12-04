@@ -39,10 +39,10 @@ pub fn assess(name: &str, version: &str, ecosystem: Option<&str>) -> Option<Find
         if let Some(policy) = local_policy() {
             let verdict = policy.assess(eco, name, version);
             if verdict["decision"].as_str() == Some("block") {
-                if let Some(row) = verdict["reports"]
-                    .as_array()
-                    .and_then(|arr| arr.iter().find(|r| r["disposition"].as_str() == Some("block")))
-                {
+                if let Some(row) = verdict["reports"].as_array().and_then(|arr| {
+                    arr.iter()
+                        .find(|r| r["disposition"].as_str() == Some("block"))
+                }) {
                     return Some(Finding {
                         policy: "known-malicious-package".to_string(),
                         reason: "This package release is listed as malicious in the verified package policy. Read the source report and choose an unaffected release.".to_string(),
@@ -52,7 +52,9 @@ pub fn assess(name: &str, version: &str, ecosystem: Option<&str>) -> Option<Find
             }
         }
     }
-    let normalized = SEP_RE.replace_all(&name.to_ascii_lowercase(), "-").into_owned();
+    let normalized = SEP_RE
+        .replace_all(&name.to_ascii_lowercase(), "-")
+        .into_owned();
     if matches!(ecosystem, None | Some("PyPI"))
         && normalized == "litellm"
         && matches!(version, "1.82.7" | "1.82.8" | "1.107.0")
@@ -68,7 +70,9 @@ pub fn assess(name: &str, version: &str, ecosystem: Option<&str>) -> Option<Find
             source: src.to_string(),
         });
     }
-    if matches!(ecosystem, None | Some("npm")) && normalized == "@subql/common" && version == "5.8.3"
+    if matches!(ecosystem, None | Some("npm"))
+        && normalized == "@subql/common"
+        && version == "5.8.3"
     {
         return Some(Finding {
             policy: "known-malicious-package".to_string(),
@@ -152,11 +156,7 @@ pub fn command_findings(command: &str) -> Vec<Finding> {
         }
         let mut exe = args[0].rsplit('/').next().unwrap_or(&args[0]);
         let mut rest: &[String] = &args[1..];
-        if PY_EXE_RE.is_match(exe)
-            && rest.len() >= 2
-            && rest[0] == "-m"
-            && rest[1] == "pip"
-        {
+        if PY_EXE_RE.is_match(exe) && rest.len() >= 2 && rest[0] == "-m" && rest[1] == "pip" {
             exe = "pip";
             rest = &rest[2..];
         }
@@ -165,7 +165,8 @@ pub fn command_findings(command: &str) -> Vec<Finding> {
             rest = &rest[1..];
         }
         if (PIP_EXE_RE.is_match(exe) && rest.first().map(|s| s.as_str()) == Some("install"))
-            || (exe == "uv" && matches!(rest.first().map(|s| s.as_str()), Some("add") | Some("tool")))
+            || (exe == "uv"
+                && matches!(rest.first().map(|s| s.as_str()), Some("add") | Some("tool")))
         {
             for arg in &rest[1..] {
                 if let Some(caps) = PIP_SPEC_RE.captures(arg) {
@@ -190,7 +191,10 @@ pub fn command_findings(command: &str) -> Vec<Finding> {
             }
         }
         if matches!(exe, "mise" | "asdf" | "phpenv")
-            && matches!(rest.first().map(|s| s.as_str()), Some("install") | Some("use"))
+            && matches!(
+                rest.first().map(|s| s.as_str()),
+                Some("install") | Some("use")
+            )
         {
             for (idx, arg) in rest.iter().enumerate().skip(1) {
                 let ver = if let Some(v) = arg.strip_prefix("php@") {

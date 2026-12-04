@@ -114,10 +114,8 @@ fn build_event(
 }
 
 pub fn hook_events(store: &Store, limit: i64) -> Result<Vec<Value>, String> {
-    let policy_names: HashMap<String, String> = policies()
-        .into_iter()
-        .map(|p| (p.id, p.name))
-        .collect();
+    let policy_names: HashMap<String, String> =
+        policies().into_iter().map(|p| (p.id, p.name)).collect();
     let page = store.list_events(limit, 0, "denied")?;
     let mut events = Vec::new();
     for record in page.items {
@@ -170,7 +168,12 @@ pub fn hook_events(store: &Store, limit: i64) -> Result<Vec<Value>, String> {
         let fallback_subject: String = policy_ids
             .iter()
             .take(2)
-            .map(|p| policy_names.get(p).map(|s| s.as_str()).unwrap_or(p.as_str()))
+            .map(|p| {
+                policy_names
+                    .get(p)
+                    .map(|s| s.as_str())
+                    .unwrap_or(p.as_str())
+            })
             .collect::<Vec<_>>()
             .join(", ");
         let subject = path.or({
@@ -214,7 +217,8 @@ pub fn hook_events(store: &Store, limit: i64) -> Result<Vec<Value>, String> {
                     .filter(|s| !s.is_empty());
                 obj.insert(
                     "working_directory".into(),
-                    wd.map(|s| Value::String(s.to_string())).unwrap_or(Value::Null),
+                    wd.map(|s| Value::String(s.to_string()))
+                        .unwrap_or(Value::Null),
                 );
             } else if source.starts_with("reported-") {
                 ev.as_object_mut().unwrap().insert(
@@ -283,12 +287,7 @@ pub fn firewall_events(directory: &Path, limit: usize) -> Vec<Value> {
         let sources: Vec<&str> = row
             .get("sources")
             .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_str())
-                    .take(3)
-                    .collect()
-            })
+            .map(|arr| arr.iter().filter_map(|v| v.as_str()).take(3).collect())
             .unwrap_or_default();
         let named = if sources.is_empty() {
             String::new()
@@ -326,7 +325,9 @@ pub fn firewall_events(directory: &Path, limit: usize) -> Vec<Value> {
             None => name.to_string(),
         };
         let allowable = match (reported, ecosystem, version) {
-            (true, Some(e), Some(v)) => !allowed.contains(&(e.to_string(), name.to_string(), v.to_string())),
+            (true, Some(e), Some(v)) => {
+                !allowed.contains(&(e.to_string(), name.to_string(), v.to_string()))
+            }
             _ => false,
         };
         events.push(build_event(
@@ -376,10 +377,7 @@ pub fn containment_events(rows: &[Map<String, Value>], limit: usize) -> Vec<Valu
             .chars()
             .take(600)
             .collect();
-        let agent = row
-            .get("agent")
-            .and_then(|v| v.as_str())
-            .and_then(agent_id);
+        let agent = row.get("agent").and_then(|v| v.as_str()).and_then(agent_id);
         let package = row.get("package").and_then(|v| v.as_str());
         let policy = if row.get("kind").and_then(|v| v.as_str()) == Some("run") {
             "contained-run-network"

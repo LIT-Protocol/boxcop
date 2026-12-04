@@ -9,8 +9,7 @@ use std::sync::LazyLock;
 pub const REVIEWED_AT: &str = "2026-10-27";
 pub const PHP: &str = "https://www.php.net/archive/2026.php";
 pub const NODE: &str = "https://nodejs.org/en/blog/vulnerability/october-2026-security-releases";
-pub const RUBY: &str =
-    "https://www.ruby-lang.org/en/news/2026/10/23/regexp-fixes-for-gitlab-cves/";
+pub const RUBY: &str = "https://www.ruby-lang.org/en/news/2026/10/23/regexp-fixes-for-gitlab-cves/";
 pub const PILLOW: &str =
     "https://github.com/python-pillow/Pillow/security/advisories/GHSA-5x8w-8jj5-q52h";
 pub const WASM: &str = "https://github.com/bytecodealliance/wasmtime/security/advisories/";
@@ -80,10 +79,34 @@ pub fn findings(name: &str, version: &str, architecture: &str, channel: &str) ->
         "php" => {
             let state = match v {
                 Some(ver) => match (ver.0, ver.1) {
-                    (8, 2) => if ver < (8, 2, 35) { "affected_version" } else { "fixed_for_advisory" },
-                    (8, 3) => if ver < (8, 3, 36) { "affected_version" } else { "fixed_for_advisory" },
-                    (8, 4) => if ver < (8, 4, 27) { "affected_version" } else { "fixed_for_advisory" },
-                    (8, 5) => if ver < (8, 5, 12) { "affected_version" } else { "fixed_for_advisory" },
+                    (8, 2) => {
+                        if ver < (8, 2, 35) {
+                            "affected_version"
+                        } else {
+                            "fixed_for_advisory"
+                        }
+                    }
+                    (8, 3) => {
+                        if ver < (8, 3, 36) {
+                            "affected_version"
+                        } else {
+                            "fixed_for_advisory"
+                        }
+                    }
+                    (8, 4) => {
+                        if ver < (8, 4, 27) {
+                            "affected_version"
+                        } else {
+                            "fixed_for_advisory"
+                        }
+                    }
+                    (8, 5) => {
+                        if ver < (8, 5, 12) {
+                            "affected_version"
+                        } else {
+                            "fixed_for_advisory"
+                        }
+                    }
                     _ => "unresolved",
                 },
                 None => "unresolved",
@@ -114,9 +137,27 @@ pub fn findings(name: &str, version: &str, architecture: &str, channel: &str) ->
         "node" | "nodejs" => {
             let state = match v {
                 Some(ver) => match ver.0 {
-                    22 => if ver < (22, 23, 4) { "affected_version" } else { "fixed_for_advisory" },
-                    24 => if ver < (24, 22, 1) { "affected_version" } else { "fixed_for_advisory" },
-                    26 => if ver < (26, 12, 1) { "affected_version" } else { "fixed_for_advisory" },
+                    22 => {
+                        if ver < (22, 23, 4) {
+                            "affected_version"
+                        } else {
+                            "fixed_for_advisory"
+                        }
+                    }
+                    24 => {
+                        if ver < (24, 22, 1) {
+                            "affected_version"
+                        } else {
+                            "fixed_for_advisory"
+                        }
+                    }
+                    26 => {
+                        if ver < (26, 12, 1) {
+                            "affected_version"
+                        } else {
+                            "fixed_for_advisory"
+                        }
+                    }
                     _ => "unresolved",
                 },
                 None => "unresolved",
@@ -178,9 +219,27 @@ pub fn findings(name: &str, version: &str, architecture: &str, channel: &str) ->
             ] {
                 let state = match v {
                     Some(ver) => match (ver.0, ver.1) {
-                        (4, 0) => if ver < (4, 0, patch) { "affected_version" } else { "fixed_for_advisory" },
-                        (3, 4) => if ver < (3, 4, 12) { "affected_version" } else { "fixed_for_advisory" },
-                        (3, 3) => if ver < (3, 3, 13) { "affected_version" } else { "fixed_for_advisory" },
+                        (4, 0) => {
+                            if ver < (4, 0, patch) {
+                                "affected_version"
+                            } else {
+                                "fixed_for_advisory"
+                            }
+                        }
+                        (3, 4) => {
+                            if ver < (3, 4, 12) {
+                                "affected_version"
+                            } else {
+                                "fixed_for_advisory"
+                            }
+                        }
+                        (3, 3) => {
+                            if ver < (3, 3, 13) {
+                                "affected_version"
+                            } else {
+                                "fixed_for_advisory"
+                            }
+                        }
                         _ => "unresolved",
                     },
                     None => "unresolved",

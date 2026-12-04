@@ -43,8 +43,12 @@ pub fn check_zip_directory(data: &[u8]) -> Result<(), String> {
     let dir_disk = u16::from_le_bytes([data[end + 6], data[end + 7]]);
     let count_disk = u16::from_le_bytes([data[end + 8], data[end + 9]]) as usize;
     let count = u16::from_le_bytes([data[end + 10], data[end + 11]]) as usize;
-    let size = u32::from_le_bytes([data[end + 12], data[end + 13], data[end + 14], data[end + 15]])
-        as usize;
+    let size = u32::from_le_bytes([
+        data[end + 12],
+        data[end + 13],
+        data[end + 14],
+        data[end + 15],
+    ]) as usize;
     let offset = u32::from_le_bytes([
         data[end + 16],
         data[end + 17],
@@ -121,8 +125,8 @@ fn parse_properties(data: &[u8]) -> Result<HashMap<String, String>, String> {
 fn inspect_jar(scan: &mut Scan, fd: RawFd, path: &Path, name: &str) -> Result<(), String> {
     let (data, info) = scan.read(fd, name, MAX_JAR)?;
     check_zip_directory(&data)?;
-    let mut archive = ZipArchive::new(Cursor::new(data.as_slice()))
-        .map_err(|e| format!("invalid zip: {e}"))?;
+    let mut archive =
+        ZipArchive::new(Cursor::new(data.as_slice())).map_err(|e| format!("invalid zip: {e}"))?;
     if archive.len() > MAX_JAR_ENTRIES {
         return Err("too many JAR entries".into());
     }
@@ -261,7 +265,14 @@ pub fn inspect(scan: &mut Scan, fd: RawFd, path: &Path, name: &str) -> Result<bo
     if name == "style.css" && parent_name == "themes" && grandparent_name == "wp-content" {
         let (data, info) = scan.read(fd, name, 262_144)?;
         let prefix = &data[..data.len().min(8192)];
-        let text = std::str::from_utf8(prefix).map_err(|_| "invalid utf-8".to_string())?;
+        // The 8 KiB cut may split a multi-byte character; that is not invalid UTF-8.
+        let text = match std::str::from_utf8(prefix) {
+            Ok(text) => text,
+            Err(e) if e.error_len().is_none() => {
+                std::str::from_utf8(&prefix[..e.valid_up_to()]).unwrap_or("")
+            }
+            Err(_) => return Err("invalid utf-8".into()),
+        };
         let Some(comment) = CSS_COMMENT_RE.captures(text) else {
             return Ok(true);
         };
@@ -269,7 +280,10 @@ pub fn inspect(scan: &mut Scan, fd: RawFd, path: &Path, name: &str) -> Result<bo
         for line in comment[1].lines() {
             if let Some(caps) = CSS_HEADER_RE.captures(line) {
                 let key = caps[1].trim().to_ascii_lowercase();
-                if !matches!(key.as_str(), "theme name" | "theme uri" | "version" | "template") {
+                if !matches!(
+                    key.as_str(),
+                    "theme name" | "theme uri" | "version" | "template"
+                ) {
                     continue;
                 }
                 if headers.contains_key(&key) {

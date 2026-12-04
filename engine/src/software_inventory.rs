@@ -554,7 +554,15 @@ impl Scan {
         } else if ecosystem != "composer" {
             let canon = SEP_RE.replace_all(&lower, "-");
             if REVIEWED_NAMES.contains(&canon.as_ref()) {
-                self.record(package, version, path, "package_metadata", data, info, "unknown");
+                self.record(
+                    package,
+                    version,
+                    path,
+                    "package_metadata",
+                    data,
+                    info,
+                    "unknown",
+                );
             }
         }
     }
@@ -574,7 +582,10 @@ impl Scan {
         }
         let mut names = HashSet::new();
         for pkg in packages {
-            let Some(name) = pkg.as_object().and_then(|m| m.get("name")).and_then(|v| v.as_str())
+            let Some(name) = pkg
+                .as_object()
+                .and_then(|m| m.get("name"))
+                .and_then(|v| v.as_str())
             else {
                 return Err("invalid Composer package".into());
             };
@@ -602,8 +613,11 @@ impl Scan {
     }
 
     fn app(&mut self, fd: RawFd, path: &Path) -> Result<(), std::io::Error> {
-        let flags =
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+        let flags = libc::O_RDONLY
+            | libc::O_DIRECTORY
+            | libc::O_NOFOLLOW
+            | libc::O_NONBLOCK
+            | libc::O_CLOEXEC;
         let contents = openat_raw(fd, "Contents", flags, 0)?;
         let (data, info) = self
             .read(contents.as_raw_fd(), "Info.plist", 262_144)
@@ -616,9 +630,9 @@ impl Scan {
             })?;
         let parsed = parse_plist(&data)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        let dict = parsed
-            .as_dictionary()
-            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "plist not dict"))?;
+        let dict = parsed.as_dictionary().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "plist not dict")
+        })?;
         let bundle_id = dict.get("CFBundleIdentifier").and_then(|v| v.as_string());
         let version_val = dict.get("CFBundleShortVersionString");
         let version = match version_val {
@@ -628,7 +642,15 @@ impl Scan {
         let info_path = path.join("Contents/Info.plist");
         if let Some(name) = bundle_id.and_then(app_id_product) {
             if let Some(ver) = version {
-                self.record(name, ver, &info_path, "app_bundle", &data, Some(&info), "unknown");
+                self.record(
+                    name,
+                    ver,
+                    &info_path,
+                    "app_bundle",
+                    &data,
+                    Some(&info),
+                    "unknown",
+                );
             } else {
                 self.issue("invalid_metadata", None);
             }
@@ -709,8 +731,11 @@ impl Scan {
         };
         let npm_feed = feed_advisories::ecosystem_packages("npm");
         let homebrew_feed = feed_advisories::ecosystem_packages("homebrew");
-        let dir_flags =
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+        let dir_flags = libc::O_RDONLY
+            | libc::O_DIRECTORY
+            | libc::O_NOFOLLOW
+            | libc::O_NONBLOCK
+            | libc::O_CLOEXEC;
 
         loop {
             let raw_name = match stream.next_entry() {
@@ -777,7 +802,15 @@ impl Scan {
                 };
                 if matches!(runtime, "node" | "ruby" | "php") && VERSION_DIR_RE.is_match(name) {
                     let ver = name.strip_prefix('v').unwrap_or(name);
-                    self.record(runtime, ver, &item, "version_directory_hint", b"", None, "unknown");
+                    self.record(
+                        runtime,
+                        ver,
+                        &item,
+                        "version_directory_hint",
+                        b"",
+                        None,
+                        "unknown",
+                    );
                 }
                 if name.ends_with(".app") {
                     match self.app(child.as_raw_fd(), &item) {
@@ -861,7 +894,8 @@ impl Scan {
                     } else {
                         dir_name.to_string()
                     };
-                    if !REVIEWED_NAMES.contains(&hint.as_str()) && !npm_feed.contains(hint.as_str()) {
+                    if !REVIEWED_NAMES.contains(&hint.as_str()) && !npm_feed.contains(hint.as_str())
+                    {
                         return Ok(());
                     }
                 }
@@ -889,7 +923,8 @@ impl Scan {
                         self.package(&pkg, &ver, "python", &item, &data, Some(&info));
                     }
                     "package.json" => {
-                        let row: Value = serde_json::from_slice(&data).map_err(|e| e.to_string())?;
+                        let row: Value =
+                            serde_json::from_slice(&data).map_err(|e| e.to_string())?;
                         let obj = row
                             .as_object()
                             .ok_or_else(|| "invalid package.json".to_string())?;
@@ -930,7 +965,8 @@ impl Scan {
                         self.package(pkg, ver, "npm", &item, &data, Some(&info));
                     }
                     "INSTALL_RECEIPT.json" => {
-                        let row: Value = serde_json::from_slice(&data).map_err(|e| e.to_string())?;
+                        let row: Value =
+                            serde_json::from_slice(&data).map_err(|e| e.to_string())?;
                         let obj = row
                             .as_object()
                             .ok_or_else(|| "invalid INSTALL_RECEIPT.json".to_string())?;
@@ -1097,7 +1133,14 @@ pub fn save_report(report: &Value, directory: &Path) -> Result<(), String> {
         file.flush().map_err(|e| e.to_string())?;
         file.sync_all().map_err(|e| e.to_string())?;
         drop(file);
-        let rc = unsafe { libc::renameat(fd.as_raw_fd(), c_tmp.as_ptr(), fd.as_raw_fd(), c_dst.as_ptr()) };
+        let rc = unsafe {
+            libc::renameat(
+                fd.as_raw_fd(),
+                c_tmp.as_ptr(),
+                fd.as_raw_fd(),
+                c_dst.as_ptr(),
+            )
+        };
         if rc < 0 {
             return Err(std::io::Error::last_os_error().to_string());
         }
@@ -1172,7 +1215,10 @@ pub fn main(argv: &[String]) -> i32 {
             Err(_) => "unavailable",
         };
         if let Some(obj) = report.as_object_mut() {
-            obj.insert("cache_status".to_string(), Value::String(status.to_string()));
+            obj.insert(
+                "cache_status".to_string(),
+                Value::String(status.to_string()),
+            );
         }
     }
 

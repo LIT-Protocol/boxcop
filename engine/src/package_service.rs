@@ -12,7 +12,11 @@ use std::fs;
 use std::path::Path;
 use std::time::Duration;
 
-pub fn provision(directory: &Path, signed_policy: &[u8], public_key: [u8; 32]) -> Result<(), String> {
+pub fn provision(
+    directory: &Path,
+    signed_policy: &[u8],
+    public_key: [u8; 32],
+) -> Result<(), String> {
     let pinned = directory.join("public.key");
     if pinned.exists() {
         let existing = fs::read(&pinned).map_err(|e| e.to_string())?;

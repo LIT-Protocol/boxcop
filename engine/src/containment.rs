@@ -4,7 +4,8 @@ use crate::event_log::EventLog;
 use crate::fs_util::{home_dir, private_directory, random_hex};
 use crate::package_scripts::{
     initiator, is_valid_host, realpath_best_effort, resolve_address, sandbox_available, sb_quote,
-    state_directory, ProxyGuard, ProxyServer, CONTAINMENT_LOG, SANDBOX,
+    state_directory, with_resolved, ProxyGuard, ProxyServer, CONTAINMENT_LOG, ESCAPE_DENIALS,
+    SANDBOX,
 };
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
@@ -81,35 +82,32 @@ pub fn run_profile(home: &Path, state: &Path, port: u16) -> String {
         "(allow default)".to_string(),
         "(deny network*)".to_string(),
         format!("(allow network-outbound (remote ip \"localhost:{port}\"))"),
+        ESCAPE_DENIALS.to_string(),
         "(deny file-write*".to_string(),
     ];
     for name in WRITE_DENIED_FILES {
-        lines.push(format!(
-            "  (literal {})",
-            sb_quote(&format!("{home_real}/{name}"))
-        ));
+        for path in with_resolved(format!("{home_real}/{name}")) {
+            lines.push(format!("  (literal {})", sb_quote(&path)));
+        }
     }
     for name in WRITE_DENIED_FOLDERS {
-        lines.push(format!(
-            "  (subpath {})",
-            sb_quote(&format!("{home_real}/{name}"))
-        ));
+        for path in with_resolved(format!("{home_real}/{name}")) {
+            lines.push(format!("  (subpath {})", sb_quote(&path)));
+        }
     }
     lines.push(format!("  (subpath {})", sb_quote(&state_real)));
     lines.push(format!("  (subpath {})", sb_quote(&pkg_dir)));
     lines.push(")".to_string());
     lines.push("(deny file-read*".to_string());
     for name in READ_DENIED_FILES {
-        lines.push(format!(
-            "  (literal {})",
-            sb_quote(&format!("{home_real}/{name}"))
-        ));
+        for path in with_resolved(format!("{home_real}/{name}")) {
+            lines.push(format!("  (literal {})", sb_quote(&path)));
+        }
     }
     for name in READ_DENIED_FOLDERS {
-        lines.push(format!(
-            "  (subpath {})",
-            sb_quote(&format!("{home_real}/{name}"))
-        ));
+        for path in with_resolved(format!("{home_real}/{name}")) {
+            lines.push(format!("  (subpath {})", sb_quote(&path)));
+        }
     }
     lines.push(")".to_string());
     lines.push(String::new());
@@ -189,8 +187,7 @@ impl ProxyGuard for RunGuard {
         let allowed = token == Some(self.token.as_str())
             && is_valid_host(host)
             && (self.allowed.contains(&(host.to_string(), Some(port)))
-                || (matches!(port, 80 | 443)
-                    && self.allowed.contains(&(host.to_string(), None))));
+                || (matches!(port, 80 | 443) && self.allowed.contains(&(host.to_string(), None))));
         if !allowed {
             let clipped: String = host.chars().take(253).collect();
             {
@@ -210,10 +207,7 @@ impl ProxyGuard for RunGuard {
                 entry.insert("program".into(), Value::String(self.program.clone()));
                 entry.insert(
                     "agent".into(),
-                    self.agent
-                        .clone()
-                        .map(Value::String)
-                        .unwrap_or(Value::Null),
+                    self.agent.clone().map(Value::String).unwrap_or(Value::Null),
                 );
                 entry.insert("host".into(), Value::String(clipped.clone()));
                 entry.insert("port".into(), Value::Number(port.into()));
@@ -256,7 +250,11 @@ pub struct RunOptions<'a> {
     pub cwd: Option<&'a Path>,
 }
 
-pub fn run(command: &[String], allow_hosts: &[String], opts: RunOptions<'_>) -> Result<i32, String> {
+pub fn run(
+    command: &[String],
+    allow_hosts: &[String],
+    opts: RunOptions<'_>,
+) -> Result<i32, String> {
     if command.is_empty() {
         return Err("A command is required".into());
     }
@@ -298,9 +296,7 @@ pub fn run(command: &[String], allow_hosts: &[String], opts: RunOptions<'_>) -> 
     fs::write(&profile_path, run_profile(&home, &directory, port)).map_err(|e| e.to_string())?;
 
     let address = format!("http://boxcop:{}@127.0.0.1:{port}", guard.token);
-    let mut env: HashMap<String, String> = opts
-        .env
-        .unwrap_or_else(|| std::env::vars().collect());
+    let mut env: HashMap<String, String> = opts.env.unwrap_or_else(|| std::env::vars().collect());
     for key in ["NO_PROXY", "no_proxy", "npm_config_noproxy"] {
         env.remove(key);
     }
@@ -335,9 +331,24 @@ pub fn run(command: &[String], allow_hosts: &[String], opts: RunOptions<'_>) -> 
     };
 
     ACTIVE_CHILD_PID.store(child.id() as i32, Ordering::SeqCst);
-    let prev_int = unsafe { libc::signal(libc::SIGINT, forward_signal as *const () as libc::sighandler_t) };
-    let prev_term = unsafe { libc::signal(libc::SIGTERM, forward_signal as *const () as libc::sighandler_t) };
-    let prev_hup = unsafe { libc::signal(libc::SIGHUP, forward_signal as *const () as libc::sighandler_t) };
+    let prev_int = unsafe {
+        libc::signal(
+            libc::SIGINT,
+            forward_signal as *const () as libc::sighandler_t,
+        )
+    };
+    let prev_term = unsafe {
+        libc::signal(
+            libc::SIGTERM,
+            forward_signal as *const () as libc::sighandler_t,
+        )
+    };
+    let prev_hup = unsafe {
+        libc::signal(
+            libc::SIGHUP,
+            forward_signal as *const () as libc::sighandler_t,
+        )
+    };
 
     let status = child.wait();
 

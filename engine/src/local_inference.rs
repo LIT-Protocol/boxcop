@@ -24,8 +24,7 @@ use std::time::{Duration, Instant};
 
 pub const MODEL: &str = "Qwen3.5-4B-Q4_K_M";
 pub const MODEL_REVISION: &str = "e87f176479d0855a907a41277aca2f8ee7a09523";
-pub const MODEL_SHA256: &str =
-    "00fe7986ff5f6b463e62455821146049db6f9313603938a70800d1fb69ef11a4";
+pub const MODEL_SHA256: &str = "00fe7986ff5f6b463e62455821146049db6f9313603938a70800d1fb69ef11a4";
 pub const MODEL_BYTES: u64 = 2_740_937_888;
 pub const MODEL_URL: &str = "https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/resolve/e87f176479d0855a907a41277aca2f8ee7a09523/Qwen3.5-4B-Q4_K_M.gguf";
 pub const DISK_RESERVE_BYTES: u64 = 4_000_000_000;
@@ -137,7 +136,11 @@ impl LocalInference {
         let exe = executable.unwrap_or_else(|| {
             std::env::current_exe()
                 .ok()
-                .and_then(|p| p.parent().and_then(|d| d.parent()).map(|p| p.join("inference/llama-server")))
+                .and_then(|p| {
+                    p.parent()
+                        .and_then(|d| d.parent())
+                        .map(|p| p.join("inference/llama-server"))
+                })
                 .unwrap_or_else(|| PathBuf::from(".local/inference/llama-server"))
         });
         Self {
@@ -281,8 +284,7 @@ impl LocalInference {
             }
         }
         let server_lock_path = self.directory.join(SERVER_LOCK);
-        let mut fd = try_lock(&server_lock_path)
-            .map_err(|e| InferenceError::Io(e.to_string()))?;
+        let mut fd = try_lock(&server_lock_path).map_err(|e| InferenceError::Io(e.to_string()))?;
         if fd.is_none() {
             self.stop_orphan();
             let deadline = Instant::now() + Duration::from_secs(5);
@@ -290,8 +292,7 @@ impl LocalInference {
                 if self.wait_or_closed(Duration::from_millis(100)) {
                     return Err(InferenceError::Runtime("Inference stopped".into()));
                 }
-                fd = try_lock(&server_lock_path)
-                    .map_err(|e| InferenceError::Io(e.to_string()))?;
+                fd = try_lock(&server_lock_path).map_err(|e| InferenceError::Io(e.to_string()))?;
             }
             if fd.is_none() {
                 return Err(InferenceError::Setup(BUSY.to_string()));
@@ -382,8 +383,8 @@ impl LocalInference {
         if !self.is_valid_model(&target)? {
             let partial = self.directory.join("download.part");
             let _ = fs::remove_file(&partial);
-            let free = (self.disk_free)(&self.directory)
-                .map_err(|e| InferenceError::Io(e.to_string()))?;
+            let free =
+                (self.disk_free)(&self.directory).map_err(|e| InferenceError::Io(e.to_string()))?;
             let needed = self.model_bytes.saturating_add(self.reserve_bytes);
             if free < needed {
                 return Err(InferenceError::Setup(format!(
@@ -507,7 +508,12 @@ impl LocalInference {
         Ok(())
     }
 
-    pub fn request(&self, path: &str, body: Option<&Value>, timeout_secs: u64) -> Result<Value, InferenceError> {
+    pub fn request(
+        &self,
+        path: &str,
+        body: Option<&Value>,
+        timeout_secs: u64,
+    ) -> Result<Value, InferenceError> {
         let port = self
             .inner
             .lock()
@@ -528,7 +534,8 @@ impl LocalInference {
         .set("Authorization", &format!("Bearer {}", self.key));
 
         let resp = if let Some(b) = body {
-            let encoded = serde_json::to_vec(b).map_err(|e| InferenceError::Runtime(e.to_string()))?;
+            let encoded =
+                serde_json::to_vec(b).map_err(|e| InferenceError::Runtime(e.to_string()))?;
             req.send_bytes(&encoded)
         } else {
             req.call()
@@ -541,7 +548,9 @@ impl LocalInference {
             .read_to_end(&mut raw)
             .map_err(|e| InferenceError::Io(e.to_string()))?;
         if raw.len() > 16384 {
-            return Err(InferenceError::Runtime("Oversized inference response".into()));
+            return Err(InferenceError::Runtime(
+                "Oversized inference response".into(),
+            ));
         }
         serde_json::from_slice(&raw).map_err(|e| InferenceError::Runtime(e.to_string()))
     }
@@ -558,8 +567,8 @@ impl LocalInference {
         let inherited = self.claim()?;
         self.set_status("loading", 0, None);
         let port = {
-            let listener = TcpListener::bind("127.0.0.1:0")
-                .map_err(|e| InferenceError::Io(e.to_string()))?;
+            let listener =
+                TcpListener::bind("127.0.0.1:0").map_err(|e| InferenceError::Io(e.to_string()))?;
             listener
                 .local_addr()
                 .map_err(|e| InferenceError::Io(e.to_string()))?

@@ -88,7 +88,10 @@ fn add_engine_event(context: &mut Value, identifier: &str) -> Value {
             "subject": {"value": "left-pad@1.0.1", "provenance": "engine_record", "availability": "available", "truncated": false},
         }
     });
-    context["events"].as_array_mut().unwrap().push(event.clone());
+    context["events"]
+        .as_array_mut()
+        .unwrap()
+        .push(event.clone());
     event
 }
 
@@ -141,7 +144,9 @@ fn workflow_context_accept_budget_network_signal_and_validation() {
     let res = store.accept(&ctx, &classifier).unwrap();
     assert_eq!(res["shadowOnly"], true);
     assert_eq!(res["classifiedFields"], 2);
-    assert!(!serde_json::to_string(&res).unwrap().contains("SYNTHETIC_PRIVATE_TEXT"));
+    assert!(!serde_json::to_string(&res)
+        .unwrap()
+        .contains("SYNTHETIC_PRIVATE_TEXT"));
     assert_eq!(store.for_judgment().unwrap(), ctx);
 
     // Clear removes retained evidence
@@ -151,7 +156,9 @@ fn workflow_context_accept_budget_network_signal_and_validation() {
     // Classification budget of 8 fields + truncated flag marks incomplete
     let mut big = fixture(12);
     big["events"][11]["fields"]["instruction"]["truncated"] = json!(true);
-    let r2 = WorkflowContextStore::default().accept(&big, &classifier).unwrap();
+    let r2 = WorkflowContextStore::default()
+        .accept(&big, &classifier)
+        .unwrap();
     assert_eq!(r2["classifiedFields"], 8);
     assert_eq!(r2["omittedTextFields"], 4);
     assert_eq!(r2["incomplete"], true);
@@ -163,7 +170,9 @@ fn workflow_context_accept_budget_network_signal_and_validation() {
     net["events"][0]["fields"] = json!({
         "decision": {"value": "blocked_threat_domain", "availability": "available", "provenance": "observed", "truncated": false}
     });
-    let r_net = WorkflowContextStore::default().accept(&net, &classifier).unwrap();
+    let r_net = WorkflowContextStore::default()
+        .accept(&net, &classifier)
+        .unwrap();
     assert_eq!(
         r_net["signals"],
         json!([{"eventID": net["events"][0]["id"], "kind": "observed_domain_block"}])
@@ -184,7 +193,8 @@ fn workflow_context_accept_budget_network_signal_and_validation() {
     assert!(validate_context(&bad_eng2).is_err());
 
     let mut bad_eng3 = with_eng.clone();
-    bad_eng3["events"][1]["fields"]["command"] = json!({"value":"rm -rf","provenance":"p","availability":"available","truncated":false});
+    bad_eng3["events"][1]["fields"]["command"] =
+        json!({"value":"rm -rf","provenance":"p","availability":"available","truncated":false});
     assert!(validate_context(&bad_eng3).is_err());
 
     // Invalid context cannot replace existing evidence
@@ -230,7 +240,16 @@ fn workflow_judgment_compaction_citations_concurrency_and_usage() {
 
     // Prompt version & system instructions
     assert_eq!(PROMPT_VERSION, "workflow-judgment-v7");
-    for phrase in ["security_event", "layer", "outcome", "title", "reason", "subject", "agent", "cite"] {
+    for phrase in [
+        "security_event",
+        "layer",
+        "outcome",
+        "title",
+        "reason",
+        "subject",
+        "agent",
+        "cite",
+    ] {
         assert!(SYSTEM.contains(phrase), "Missing {phrase} in SYSTEM");
     }
 
@@ -255,7 +274,9 @@ fn workflow_judgment_compaction_citations_concurrency_and_usage() {
     let store = Arc::new(Store::open(&db, 10.0).unwrap());
     let usage = Arc::new(ClassifierUsage::new(Some(store)));
     let judge = WorkflowJudge::new(
-        Arc::new(FnModel(|pkt: &Value| Ok(sample_response(pkt, "needs_review")))),
+        Arc::new(FnModel(|pkt: &Value| {
+            Ok(sample_response(pkt, "needs_review"))
+        })),
         0.0,
         120.0,
         None,
@@ -312,7 +333,9 @@ fn workflow_judgment_compaction_citations_concurrency_and_usage() {
 
     // Empty context never invokes model
     let empty_judge = WorkflowJudge::new(
-        Arc::new(FnModel(|_: &Value| panic!("must not call model on empty context"))),
+        Arc::new(FnModel(|_: &Value| {
+            panic!("must not call model on empty context")
+        })),
         0.0,
         120.0,
         None,

@@ -90,7 +90,12 @@ pub fn instruction_path(path: &str) -> bool {
     let fname_match = p
         .file_name()
         .and_then(|s| s.to_str())
-        .map(|s| matches!(s.to_ascii_lowercase().as_str(), "skill.md" | "agents.md" | "claude.md"))
+        .map(|s| {
+            matches!(
+                s.to_ascii_lowercase().as_str(),
+                "skill.md" | "agents.md" | "claude.md"
+            )
+        })
         .unwrap_or(false);
     if fname_match {
         return true;
@@ -103,8 +108,8 @@ pub fn instruction_path(path: &str) -> bool {
 
 /// Bounded regular-file read. Refuses links, devices, oversized, binary, and invalid UTF-8 files.
 pub fn read_text(path: &Path) -> Result<String, String> {
-    let c_path = CString::new(path.as_os_str().as_bytes())
-        .map_err(|_| "invalid path".to_string())?;
+    let c_path =
+        CString::new(path.as_os_str().as_bytes()).map_err(|_| "invalid path".to_string())?;
     let fd = unsafe {
         libc::open(
             c_path.as_ptr(),

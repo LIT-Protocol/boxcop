@@ -1,6 +1,6 @@
 //! Registry protection runtime owned by the BoxCop engine.
 
-use crate::event_log::{EventLog};
+use crate::event_log::EventLog;
 use crate::fs_util::{atomic_write, home_dir, private_directory};
 use crate::local_package_policy::state_directory;
 use crate::package_channel::{bootstrap_store, bundled_channel};
@@ -271,7 +271,9 @@ impl PackageRuntime {
         if pin.exists() {
             let existing = fs::read(&pin).map_err(|e| e.to_string())?;
             if existing != public {
-                return Err("Package signing key changed; explicit key rotation is required".into());
+                return Err(
+                    "Package signing key changed; explicit key rotation is required".into(),
+                );
             }
         }
         if self.state.lock().unwrap().server.is_some() {

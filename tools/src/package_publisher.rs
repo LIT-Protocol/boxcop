@@ -5,7 +5,9 @@
 
 use crate::package_feed::{collect, CollectOptions, LiveFetcher};
 use base64::Engine as _;
-use boxcop_engine::fs_util::{atomic_write, flock_exclusive, flock_unlock, parse_timestamp, private_directory};
+use boxcop_engine::fs_util::{
+    atomic_write, flock_exclusive, flock_unlock, parse_timestamp, private_directory,
+};
 use boxcop_engine::http_util::{read_http_request, wake_loopback, write_http_response};
 use boxcop_engine::json_util::canonical;
 use boxcop_engine::package_intelligence::{
@@ -57,19 +59,53 @@ fn unix_now() -> f64 {
         .unwrap_or(0.0)
 }
 
-pub fn active_blocks(
+type RecordKey<'a> = (SourceKind, &'a str, EcosystemKind, &'a str);
+
+fn active_records(
     policy: &Policy,
-) -> HashMap<(SourceKind, &str, EcosystemKind, &str), &PolicyRecord> {
+    disposition: DispositionKind,
+) -> HashMap<RecordKey<'_>, &PolicyRecord> {
     let mut map = HashMap::new();
     for row in policy.records() {
-        let is_block = row.disposition == DispositionKind::Block;
-        let withdrawn = row.withdrawn.as_deref().map(|s| !s.is_empty()).unwrap_or(false);
-        if is_block && !withdrawn {
-            let key = (row.source, row.id.as_ref(), row.ecosystem, row.name.as_ref());
+        let withdrawn = row
+            .withdrawn
+            .as_deref()
+            .map(|s| !s.is_empty())
+            .unwrap_or(false);
+        if row.disposition == disposition && !withdrawn {
+            let key = (
+                row.source,
+                row.id.as_ref(),
+                row.ecosystem,
+                row.name.as_ref(),
+            );
             map.insert(key, row);
         }
     }
     map
+}
+
+pub fn active_blocks(policy: &Policy) -> HashMap<RecordKey<'_>, &PolicyRecord> {
+    active_records(policy, DispositionKind::Block)
+}
+
+/// Returns (old count, added, removed, changed) for one disposition tier.
+fn tier_delta(
+    previous: Option<&Policy>,
+    candidate: &Policy,
+    disposition: DispositionKind,
+) -> (usize, usize, usize, usize) {
+    let old = previous
+        .map(|p| active_records(p, disposition))
+        .unwrap_or_default();
+    let new = active_records(candidate, disposition);
+    let added = new.keys().filter(|k| !old.contains_key(*k)).count();
+    let removed = old.keys().filter(|k| !new.contains_key(*k)).count();
+    let changed = old
+        .iter()
+        .filter(|(k, row)| new.get(*k).is_some_and(|n| n.selectors != row.selectors))
+        .count();
+    (old.len(), added, removed, changed)
 }
 
 pub fn review_changes(previous: Option<&Policy>, candidate: &Policy) -> Value {
@@ -85,6 +121,10 @@ pub fn review_changes(previous: Option<&Policy>, candidate: &Policy) -> Value {
         .filter(|k| old[*k].selectors != new[*k].selectors)
         .copied()
         .collect();
+    // Reported-tier (`review`) records also refuse installs on clients, so a spike
+    // or collapse there needs the same approval as one in the confirmed tier.
+    let (old_reported, reported_added, reported_removed, reported_changed) =
+        tier_delta(previous, candidate, DispositionKind::Review);
 
     let mut broad_count = 0usize;
     for key in added.union(&changed) {
@@ -116,6 +156,15 @@ pub fn review_changes(previous: Option<&Policy>, candidate: &Policy) -> Value {
     if broad_count > 25 {
         reasons.push("Many new package-wide blocks".to_string());
     }
+    if previous.is_some() {
+        if (reported_added + reported_changed) as f64 > (100.0f64).max((old_reported as f64) * 0.20)
+        {
+            reasons.push("Large increase or change in reported records".to_string());
+        }
+        if (reported_removed as f64) > (25.0f64).max((old_reported as f64) * 0.10) {
+            reasons.push("Large removal of reported records".to_string());
+        }
+    }
     for source in [SourceKind::Github, SourceKind::Openssf, SourceKind::Datadog] {
         let before = previous
             .map(|p| p.records().iter().filter(|r| r.source == source).count())
@@ -126,7 +175,10 @@ pub fn review_changes(previous: Option<&Policy>, candidate: &Policy) -> Value {
             .filter(|r| r.source == source)
             .count();
         if before > 0 && (after as f64) < (before as f64) * 0.8 {
-            reasons.push(format!("Source record count collapsed: {}", source.as_str()));
+            reasons.push(format!(
+                "Source record count collapsed: {}",
+                source.as_str()
+            ));
         }
     }
     json!({
@@ -134,6 +186,9 @@ pub fn review_changes(previous: Option<&Policy>, candidate: &Policy) -> Value {
         "removed": removed.len(),
         "changed": changed.len(),
         "new_package_wide": broad_count,
+        "reported_added": reported_added,
+        "reported_removed": reported_removed,
+        "reported_changed": reported_changed,
         "requires_review": !reasons.is_empty(),
         "reasons": reasons,
     })
@@ -214,7 +269,11 @@ impl Publisher {
     }
 
     pub fn release(&self, digest: &str) -> Result<Release, String> {
-        if digest.len() != 64 || !digest.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        if digest.len() != 64
+            || !digest
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
             return Err("Invalid candidate digest".into());
         }
         let dir = self.directory.join("candidates").join(digest);
@@ -252,19 +311,16 @@ impl Publisher {
                 .map(|c| c.directory.clone())
                 .unwrap_or_else(|| self.directory.join("initial-source-state"));
             let last_full = if current.is_some() {
-                let raw = fs::read(source_state.join("publisher.json")).map_err(|e| e.to_string())?;
+                let raw =
+                    fs::read(source_state.join("publisher.json")).map_err(|e| e.to_string())?;
                 let val: Value = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
                 val.get("last_full").and_then(|v| v.as_f64()).unwrap_or(0.0)
             } else {
                 0.0
             };
             let full = full_flag || (unix_now() - last_full > 7.0 * 86_400.0);
-            let (records, sources, github) = collector(
-                &source_state,
-                token,
-                full,
-                &self.directory.join("ingest"),
-            )?;
+            let (records, sources, github) =
+                collector(&source_state, token, full, &self.directory.join("ingest"))?;
             let src_obj = sources
                 .as_object()
                 .ok_or_else(|| "Required source is missing".to_string())?;
@@ -411,7 +467,8 @@ impl Publisher {
             let candidate = self.stage(collector, token.as_deref(), false)?;
             let sha = candidate["sha256"].as_str().unwrap_or("");
             if candidate["requires_review"].as_bool() == Some(true) {
-                self.state.lock().unwrap().error = Some(format!("Candidate held for review: {sha}"));
+                self.state.lock().unwrap().error =
+                    Some(format!("Candidate held for review: {sha}"));
             } else {
                 self.promote(sha, false)?;
             }

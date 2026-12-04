@@ -26,6 +26,8 @@
 	<true/>
 	<key>SUEnableAutomaticChecks</key>
 	<true/>
+	<key>SUEnableSystemProfiling</key>
+	<false/>
 	<key>SUScheduledCheckInterval</key>
 	<integer>3600</integer>
 	<key>SUAutomaticallyUpdate</key>

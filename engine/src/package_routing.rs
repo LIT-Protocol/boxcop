@@ -54,7 +54,11 @@ pub fn default_registry(text: &str) -> String {
         .captures_iter(text)
         .last()
         .and_then(|c| c.get(1))
-        .map(|m| m.as_str().trim_matches(|ch| ch == '"' || ch == '\'').to_string())
+        .map(|m| {
+            m.as_str()
+                .trim_matches(|ch| ch == '"' || ch == '\'')
+                .to_string()
+        })
         .unwrap_or_else(|| "https://registry.npmjs.org/".to_string())
 }
 
@@ -118,12 +122,20 @@ pub fn disable(home: &Path, state: &Path) -> Result<(), String> {
     let suffix = text.ends_with(BLOCK);
     let mut restored = text.replacen(BLOCK, "", 1);
     if suffix
-        && value.get("added_newline").and_then(|v| v.as_bool()).unwrap_or(false)
+        && value
+            .get("added_newline")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
         && restored.ends_with('\n')
     {
         restored.pop();
     }
-    if restored.is_empty() && value.get("created").and_then(|v| v.as_bool()).unwrap_or(false) {
+    if restored.is_empty()
+        && value
+            .get("created")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+    {
         fs::remove_file(&path).map_err(|e| e.to_string())?;
     } else {
         atomic_write(&path, restored.as_bytes()).map_err(|e| e.to_string())?;

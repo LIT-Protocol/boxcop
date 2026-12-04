@@ -1,0 +1,49 @@
+name: Bug or annoyance
+description: BoxCop broke something, got in your way, or behaved unexpectedly.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        BoxCop is meant to stay out of your way. If it did not, that is a bug.
+        Remove credentials, tokens and personal paths from anything you paste.
+        For a security vulnerability, use the private report link instead.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: The command you ran, the package and version, the agent that ran it.
+    validations:
+      required: true
+  - type: dropdown
+    id: layer
+    attributes:
+      label: Layer
+      multiple: true
+      options:
+        - Install gate (npm / PyPI)
+        - Containment (install scripts, --contain)
+        - Outbound control (network extension)
+        - Credential protection
+        - Machine health
+        - App, setup or updates
+        - Build from source
+  - type: input
+    id: versions
+    attributes:
+      label: BoxCop version, build profile and macOS version
+      placeholder: 1.0.4 release build, macOS 15.2, Apple silicon
+    validations:
+      required: true
+  - type: textarea
+    id: status
+    attributes:
+      label: Status output (optional)
+      description: Output of `/Applications/BoxCop.app/Contents/MacOS/BoxCop --status`, with anything private removed.
+      render: text

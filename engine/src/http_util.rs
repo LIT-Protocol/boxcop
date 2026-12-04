@@ -4,6 +4,17 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::{Arc, Condvar, Mutex};
 
+/// Most connections one loopback listener serves at once. Each one holds a thread and a
+/// file descriptor before its request has been read, so an unbounded count lets any local
+/// client (including a contained install script) exhaust the engine's descriptors.
+pub const MAX_CONNECTIONS: usize = 128;
+
+/// Pause after a failed `accept()` so a persistent error (such as descriptor exhaustion)
+/// cannot spin the accept loop.
+pub fn accept_backoff() {
+    std::thread::sleep(std::time::Duration::from_millis(50));
+}
+
 pub struct Semaphore {
     max: usize,
     used: Mutex<usize>,

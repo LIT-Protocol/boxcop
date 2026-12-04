@@ -56,6 +56,41 @@ def test_checked_in_metadata_names_no_update_feed():
     # The safe Sparkle settings stay, so a configured feed is always verified.
     assert data["SURequireSignedFeed"] is True and data["SUVerifyUpdateBeforeExtraction"] is True
     assert data["SUAutomaticallyUpdate"] is False
+    # An update check sends no system profile (no hardware, OS or usage data).
+    assert data["SUEnableSystemProfiling"] is False
+
+
+def test_app_bundle_ships_its_own_and_third_party_licenses(tmp_path):
+    builder = load_builder()
+    sparkle = tmp_path / "Sparkle-LICENSE-source"
+    sparkle.write_text("Sparkle license text")
+    resources = tmp_path / "Resources"
+    resources.mkdir()
+    licenses = builder.embed_licenses(resources, sparkle)
+    assert licenses == resources / "Licenses"
+    assert sorted(path.name for path in licenses.iterdir()) == [
+        "LICENSE", "NOTICE", "Sparkle-LICENSE", "ThreatDomains-LICENSE", "ThreatDomains-NOTICE.txt"]
+    assert (licenses / "LICENSE").read_bytes() == (ROOT / "LICENSE").read_bytes()
+    assert (licenses / "NOTICE").read_bytes() == (ROOT / "NOTICE").read_bytes()
+    assert (licenses / "Sparkle-LICENSE").read_text() == "Sparkle license text"
+    assert b"GNU GENERAL PUBLIC LICENSE" in (licenses / "ThreatDomains-LICENSE").read_bytes()
+    assert b"HaGeZi" in (licenses / "ThreatDomains-NOTICE.txt").read_bytes()
+    assert 'embed_licenses(contents / "Resources"' in BUILD.read_text()
+
+
+@pytest.mark.parametrize("missing", ["sparkle", "root"])
+def test_build_stops_when_a_license_text_is_missing(tmp_path, missing):
+    builder = load_builder()
+    sparkle = tmp_path / "Sparkle-LICENSE-source"
+    root = ROOT
+    if missing == "root":
+        sparkle.write_text("Sparkle license text")
+        root = tmp_path / "empty-root"
+        root.mkdir()
+    resources = tmp_path / "Resources"
+    resources.mkdir()
+    with pytest.raises(builder.BuildError, match="Missing license file"):
+        builder.embed_licenses(resources, sparkle, root=root)
 
 
 def test_child_environment_drops_import_injection_and_development_overrides():

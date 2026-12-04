@@ -53,7 +53,7 @@ final class NetworkThreatProtection: @unchecked Sendable {
             source: policy?.source ?? "Unavailable", revision: policy?.revision ?? "unavailable",
             publishedAt: policy?.publishedAt ?? "unavailable", error: loadError ?? settingsError)
     }
-    /// Invoked only through the root/configuring-user authenticated control socket.
+    /// Invoked only for the signed app on the control socket (NetworkControlCommand.requiresSignedController).
     func setEnabled(_ value: Bool) -> String {
         do {
             // Parent directory has already been validated and created by NetworkActivityService.

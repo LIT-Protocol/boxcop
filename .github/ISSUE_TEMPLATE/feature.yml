@@ -1,0 +1,21 @@
+name: Feature or coverage request
+description: A protection, package manager or agent BoxCop should cover.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: risk
+    attributes:
+      label: What attack or problem should this address?
+      description: A real incident or a concrete scenario helps more than a feature name.
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: What should BoxCop do?
+  - type: checkboxes
+    id: help
+    attributes:
+      label: Contributing
+      options:
+        - label: I would like to work on this

@@ -11,6 +11,16 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
+pub const CURSOR_PART_BYTES: usize = 32 << 20;
+pub const MAX_CURSOR_PARTS: usize = 256;
+
+fn is_digest(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 pub fn update(
     directory: &Path,
     key: SigningKey,
@@ -51,12 +61,19 @@ pub fn update(
                     })
                     .collect();
                 parts.sort();
+                if parts.len() > MAX_CURSOR_PARTS {
+                    return Err("Publisher cursor state has too many parts".into());
+                }
                 let mut out =
                     File::create(cur.directory.join("github.json")).map_err(|e| e.to_string())?;
                 for part in parts {
                     let f = File::open(&part).map_err(|e| e.to_string())?;
-                    let mut dec = GzDecoder::new(f);
-                    io::copy(&mut dec, &mut out).map_err(|e| e.to_string())?;
+                    // Each part was written from at most CURSOR_PART_BYTES of state.
+                    let mut dec = GzDecoder::new(f).take(CURSOR_PART_BYTES as u64 + 1);
+                    let copied = io::copy(&mut dec, &mut out).map_err(|e| e.to_string())?;
+                    if copied > CURSOR_PART_BYTES as u64 {
+                        return Err("Publisher cursor part expands beyond its limit".into());
+                    }
                 }
             }
             let token = std::env::var("GITHUB_TOKEN").ok();
@@ -75,19 +92,33 @@ pub fn update(
     let mut keep = HashSet::new();
     if let Some(ref cur) = current {
         keep.insert(cur.digest.clone());
-        fs::copy(cur.directory.join("policy.json"), directory.join("policy.json"))
-            .map_err(|e| e.to_string())?;
+        fs::copy(
+            cur.directory.join("policy.json"),
+            directory.join("policy.json"),
+        )
+        .map_err(|e| e.to_string())?;
     }
     if pending.exists() {
         let val: Value = serde_json::from_slice(&fs::read(&pending).map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string())?;
-        if let Some(digest) = val.get("sha256").and_then(|v| v.as_str()) {
+        // The digest becomes a path component; never join anything but a SHA-256.
+        if let Some(digest) = val
+            .get("sha256")
+            .and_then(|v| v.as_str())
+            .filter(|s| is_digest(s))
+        {
             keep.insert(digest.to_string());
             println!("Pending review: {digest}");
-            if let Ok(review_text) =
-                fs::read_to_string(directory.join("candidates").join(digest).join("review.json"))
-            {
-                println!("{review_text}");
+            if let Ok(file) = File::open(
+                directory
+                    .join("candidates")
+                    .join(digest)
+                    .join("review.json"),
+            ) {
+                let mut review_text = String::new();
+                if file.take(65_536).read_to_string(&mut review_text).is_ok() {
+                    println!("{review_text}");
+                }
             }
         }
     }
@@ -105,7 +136,7 @@ pub fn update(
             let state = path.join("github.json");
             if state.exists() {
                 let mut src = File::open(&state).map_err(|e| e.to_string())?;
-                let mut buf = vec![0u8; 32 << 20];
+                let mut buf = vec![0u8; CURSOR_PART_BYTES];
                 let mut index = 0usize;
                 loop {
                     let mut filled = 0usize;
@@ -140,8 +171,8 @@ pub fn update(
 
 pub fn cli_main() -> i32 {
     let res: Result<(), String> = (|| {
-        let dir_str =
-            std::env::var("FEED_DIRECTORY").map_err(|_| "FEED_DIRECTORY is required".to_string())?;
+        let dir_str = std::env::var("FEED_DIRECTORY")
+            .map_err(|_| "FEED_DIRECTORY is required".to_string())?;
         let raw_b64 = std::env::var("BOXCOP_FEED_SIGNING_KEY_BASE64")
             .map_err(|_| "BOXCOP_FEED_SIGNING_KEY_BASE64 is required".to_string())?;
         let raw = base64::engine::general_purpose::STANDARD

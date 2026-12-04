@@ -63,6 +63,29 @@ final class NetworkActivityTests: XCTestCase {
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: publicDir.path)
         XCTAssertThrowsError(try NetworkActivityJournal(directory: publicDir, encryption: try journalTestCipher()))
     }
+    func testInterruptedWriteDoesNotMakeHistoryUnavailable() throws {
+        let dir = try directory(), file = dir.appendingPathComponent("connections.jsonl")
+        let first = event(), second = event()
+        try NetworkActivityJournal(directory: dir, encryption: journalTestCipher()).append(first)
+        // A crash or a full disk leaves part of a record with no newline.
+        let handle = try FileHandle(forWritingTo: file)
+        try handle.seekToEnd(); try handle.write(contentsOf: JournalEncryption.prefix + Data("dG9ybg".utf8)); try handle.close()
+        let restarted = try NetworkActivityJournal(directory: dir, encryption: journalTestCipher())
+        XCTAssertEqual(try restarted.events().map(\.id), [first.id])
+        // The next record must not be joined to the torn one.
+        try restarted.append(second)
+        XCTAssertEqual(try restarted.events().map(\.id), [first.id, second.id])
+        XCTAssertEqual(try NetworkActivityJournal(directory: dir, encryption: journalTestCipher()).events().map(\.id), [first.id, second.id])
+    }
+    func testOnlyTheSignedAppMayChangeAProtection() {
+        for command in ["credential-protection-on", "credential-protection-off", "network-threat-blocking-on", "network-threat-blocking-off",
+                        "credential-allow 00000000-0000-0000-0000-000000000000"] {
+            XCTAssertTrue(NetworkControlCommand.requiresSignedController(command), command)
+        }
+        for command in ["credential-protection-status", "network-activity", "network-activity-export", "network-workflow start"] {
+            XCTAssertFalse(NetworkControlCommand.requiresSignedController(command), command)
+        }
+    }
     func testJournalRejectsOversizedEventWithoutLosingHistory() throws {
         let dir = try directory(), journal = try NetworkActivityJournal(directory: dir, limit: 2048, encryption: try journalTestCipher())
         let first = event(); try journal.append(first)

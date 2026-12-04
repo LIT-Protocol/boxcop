@@ -149,10 +149,7 @@ impl Store {
             {
                 return Err("Invalid classifier usage totals".into());
             }
-            counts
-                .entry(backend)
-                .or_default()
-                .insert(counter, count);
+            counts.entry(backend).or_default().insert(counter, count);
         }
         for row in counts.values() {
             let attempts = *row.get("attempts").unwrap_or(&0);
@@ -215,7 +212,8 @@ impl Store {
                     )
                     .map_err(|e| e.to_string())?;
                     record.decision.action = "allow".to_string();
-                    record.decision.summary = "User approved this command for one retry.".to_string();
+                    record.decision.summary =
+                        "User approved this command for one retry.".to_string();
                     record.decision.reasons = vec![record.decision.summary.clone()];
                 } else {
                     conn.execute(
@@ -315,20 +313,33 @@ impl Store {
             };
 
             let sql = match decision {
-                "all" => "SELECT record, command, fingerprint, approved_until, consumed, unixepoch()
+                "all" => {
+                    "SELECT record, command, fingerprint, approved_until, consumed, unixepoch()
                           FROM events LEFT JOIN command_reviews ON event_id=id
-                          ORDER BY sequence DESC LIMIT ?1 OFFSET ?2",
-                "denied" => "SELECT record, command, fingerprint, approved_until, consumed, unixepoch()
+                          ORDER BY sequence DESC LIMIT ?1 OFFSET ?2"
+                }
+                "denied" => {
+                    "SELECT record, command, fingerprint, approved_until, consumed, unixepoch()
                              FROM events LEFT JOIN command_reviews ON event_id=id
                              WHERE decision IN ('warn','block')
-                             ORDER BY sequence DESC LIMIT ?1 OFFSET ?2",
-                _ => "SELECT record, command, fingerprint, approved_until, consumed, unixepoch()
+                             ORDER BY sequence DESC LIMIT ?1 OFFSET ?2"
+                }
+                _ => {
+                    "SELECT record, command, fingerprint, approved_until, consumed, unixepoch()
                       FROM events LEFT JOIN command_reviews ON event_id=id
                       WHERE decision=?1
-                      ORDER BY sequence DESC LIMIT ?2 OFFSET ?3",
+                      ORDER BY sequence DESC LIMIT ?2 OFFSET ?3"
+                }
             };
             let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
-            type EventRow = (String, Option<String>, Option<String>, Option<i64>, Option<i64>, i64);
+            type EventRow = (
+                String,
+                Option<String>,
+                Option<String>,
+                Option<i64>,
+                Option<i64>,
+                i64,
+            );
             let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<EventRow> {
                 Ok((
                     row.get(0)?,
@@ -352,7 +363,8 @@ impl Store {
                     .collect::<Result<Vec<_>, _>>()
                     .map_err(|e| e.to_string())?,
             };
-            for (record_str, command, fingerprint, approved_until, consumed, now_epoch) in raw_rows {
+            for (record_str, command, fingerprint, approved_until, consumed, now_epoch) in raw_rows
+            {
                 let mut item: Value =
                     serde_json::from_str(&record_str).map_err(|e| e.to_string())?;
                 if let Some(cmd) = command {
@@ -419,7 +431,9 @@ impl Store {
             .map_err(|e| e.to_string())?;
         let mut enabled_map = HashMap::new();
         let rows = stmt
-            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? != 0)))
+            .query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? != 0))
+            })
             .map_err(|e| e.to_string())?;
         for row in rows {
             let (id, en) = row.map_err(|e| e.to_string())?;
@@ -440,7 +454,11 @@ impl Store {
             .collect())
     }
 
-    pub fn set_policy(&self, policy_id: &str, enabled: bool) -> Result<Option<PolicyStatus>, String> {
+    pub fn set_policy(
+        &self,
+        policy_id: &str,
+        enabled: bool,
+    ) -> Result<Option<PolicyStatus>, String> {
         let known = policies().into_iter().any(|p| p.id == policy_id);
         if !known {
             return Ok(None);

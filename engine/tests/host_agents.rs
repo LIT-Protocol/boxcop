@@ -86,7 +86,10 @@ fn integrations_preserve_other_hooks_backup_relocate_and_handle_conflicts() {
         })
         .collect();
     assert_eq!(backups.len(), 1);
-    assert_eq!(fs::metadata(&backups[0]).unwrap().permissions().mode() & 0o777, 0o600);
+    assert_eq!(
+        fs::metadata(&backups[0]).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
 
     // Remove restores original and auto respects opt-out
     integrations("remove", &home, &data, &app).unwrap();
@@ -104,7 +107,10 @@ fn integrations_preserve_other_hooks_backup_relocate_and_handle_conflicts() {
     integrations("install", &h2, &dat2, &moved).unwrap();
     let codex_cfg: Value =
         serde_json::from_slice(&fs::read(h2.join(".codex/hooks.json")).unwrap()).unwrap();
-    assert_eq!(codex_cfg["hooks"]["PreToolUse"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        codex_cfg["hooks"]["PreToolUse"].as_array().unwrap().len(),
+        1
+    );
     assert!(codex_cfg["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
         .as_str()
         .unwrap()
@@ -136,11 +142,18 @@ fn integrations_preserve_other_hooks_backup_relocate_and_handle_conflicts() {
 
     // Respects disableAllHooks for Claude & flags disable_setting_unverified for Cursor
     let (_d3, h3, dat3, app3) = setup_layout();
-    fs::write(h3.join(".claude/settings.json"), r#"{"disableAllHooks":true}"#).unwrap();
+    fs::write(
+        h3.join(".claude/settings.json"),
+        r#"{"disableAllHooks":true}"#,
+    )
+    .unwrap();
     fs::write(h3.join(".cursor/hooks.json"), r#"{"disableAllHooks":true}"#).unwrap();
     let res3 = integrations("install", &h3, &dat3, &app3).unwrap();
     assert_eq!(res3["harnesses"]["claude"]["state"], "disabled_by_harness");
-    assert_eq!(res3["harnesses"]["cursor"]["state"], "disable_setting_unverified");
+    assert_eq!(
+        res3["harnesses"]["cursor"]["state"],
+        "disable_setting_unverified"
+    );
 }
 
 #[test]
@@ -165,7 +178,9 @@ fn hook_evaluation_protocols_denials_native_files_and_symlinks() {
         let ok_resp = hook_from_bytes(
             harness,
             &data,
-            hook_payload(harness, "printf harmless").to_string().as_bytes(),
+            hook_payload(harness, "printf harmless")
+                .to_string()
+                .as_bytes(),
         );
         if harness == "cursor" {
             assert_eq!(ok_resp, json!({"permission": "allow"}));
@@ -186,14 +201,20 @@ fn hook_evaluation_protocols_denials_native_files_and_symlinks() {
                 resp["user_message"].as_str().unwrap().to_string()
             } else {
                 assert_eq!(resp["hookSpecificOutput"]["hookEventName"], "PreToolUse");
-                assert_eq!(resp["hookSpecificOutput"]["permissionDecision"], "deny", "cmd={cmd}");
+                assert_eq!(
+                    resp["hookSpecificOutput"]["permissionDecision"], "deny",
+                    "cmd={cmd}"
+                );
                 resp["hookSpecificOutput"]["permissionDecisionReason"]
                     .as_str()
                     .unwrap()
                     .to_string()
             };
             assert!(msg.contains("BoxCop blocked this action.") && msg.contains("Reference: "));
-            assert!(!forbidden_words.is_match(&msg), "Forbidden approval text in: {msg}");
+            assert!(
+                !forbidden_words.is_match(&msg),
+                "Forbidden approval text in: {msg}"
+            );
         }
 
         // Invalid input explicitly denies
@@ -228,7 +249,10 @@ fn hook_evaluation_protocols_denials_native_files_and_symlinks() {
         "tool_input": {"file_path": home.join("README.md").to_str().unwrap()},
         "cwd": home.to_str().unwrap()
     });
-    assert_eq!(hook_from_bytes("claude", &data, read_readme.to_string().as_bytes()), json!({}));
+    assert_eq!(
+        hook_from_bytes("claude", &data, read_readme.to_string().as_bytes()),
+        json!({})
+    );
 
     // Shell symlink evidence vs -i identity flag
     let base_shell = |cmd: &str| {
@@ -238,9 +262,19 @@ fn hook_evaluation_protocols_denials_native_files_and_symlinks() {
         })
     };
     let e1 = normalize("claude", &base_shell("cat innocent.txt")).unwrap();
-    assert!(credential_file_reference(e1["content"].as_str().unwrap(), false));
-    let e2 = normalize("claude", &base_shell("ssh -i innocent.txt example.invalid uptime")).unwrap();
-    assert!(!credential_file_reference(e2["content"].as_str().unwrap(), false));
+    assert!(credential_file_reference(
+        e1["content"].as_str().unwrap(),
+        false
+    ));
+    let e2 = normalize(
+        "claude",
+        &base_shell("ssh -i innocent.txt example.invalid uptime"),
+    )
+    .unwrap();
+    assert!(!credential_file_reference(
+        e2["content"].as_str().unwrap(),
+        false
+    ));
 
     // Cursor imported preToolUse envelope
     let imported = json!({
@@ -253,8 +287,14 @@ fn hook_evaluation_protocols_denials_native_files_and_symlinks() {
     });
     let ev = cursor_imported_event(&imported).unwrap();
     assert_eq!(ev["app"], "cursor");
-    assert!(ev["session_id"].as_str().unwrap().starts_with("cursor-imported-"));
-    assert!(ev["source"].as_str().unwrap().starts_with("reported-imported-hook:"));
+    assert!(ev["session_id"]
+        .as_str()
+        .unwrap()
+        .starts_with("cursor-imported-"));
+    assert!(ev["source"]
+        .as_str()
+        .unwrap()
+        .starts_with("reported-imported-hook:"));
 
     // Callback state staleness checks
     let old_ts = format_iso_utc(Utc::now() - Duration::hours(25));
@@ -271,7 +311,11 @@ fn hook_evaluation_protocols_denials_native_files_and_symlinks() {
     // Status reflects observed callback after install
     integrations("install", &home, &data, &app).unwrap();
     std::thread::sleep(std::time::Duration::from_millis(20));
-    hook_from_bytes("claude", &data, hook_payload("claude", "printf ok").to_string().as_bytes());
+    hook_from_bytes(
+        "claude",
+        &data,
+        hook_payload("claude", "printf ok").to_string().as_bytes(),
+    );
     let st = integrations("status", &home, &data, &app).unwrap();
     assert_eq!(st["harnesses"]["claude"]["state"], "callback_observed");
     assert_eq!(st["harnesses"]["codex"]["requires_harness_trust"], true);
@@ -287,7 +331,12 @@ fn scoped_effect_verification_binding_expiry_and_invalidation() {
     fs::create_dir_all(home.join(".claude")).unwrap();
     fs::write(home.join(".claude/settings.json"), "{}").unwrap();
     let app = home.join("BoxCop.app/Contents/MacOS/BoxCop");
-    let engine_bin = app.parent().unwrap().parent().unwrap().join("Resources/engine/boxcop-engine");
+    let engine_bin = app
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("Resources/engine/boxcop-engine");
     let vendor = home.join("bin/claude");
     for p in [&app, &engine_bin, &vendor] {
         fs::create_dir_all(p.parent().unwrap()).unwrap();
@@ -317,14 +366,34 @@ fn scoped_effect_verification_binding_expiry_and_invalidation() {
     assert_eq!(check("callback_observed"), "effect_verified");
     // Other tools remain unverified
     assert_eq!(
-        verification("claude", "Read", &data, &home, &app, true, "callback_observed", None, None)["state"],
+        verification(
+            "claude",
+            "Read",
+            &data,
+            &home,
+            &app,
+            true,
+            "callback_observed",
+            None,
+            None
+        )["state"],
         "unverified"
     );
     // Callback error invalidates
     assert_eq!(check("callback_error"), "invalidated");
     // Unregistered invalidates
     assert_eq!(
-        verification("claude", "Bash", &data, &home, &app, false, "callback_observed", None, None)["state"],
+        verification(
+            "claude",
+            "Bash",
+            &data,
+            &home,
+            &app,
+            false,
+            "callback_observed",
+            None,
+            None
+        )["state"],
         "invalidated"
     );
 
@@ -393,17 +462,79 @@ fn scoped_effect_verification_binding_expiry_and_invalidation() {
         "verification_binding": binding("cursor", &home, &app, &desktop_bin, "cursor_desktop").unwrap(),
     });
     record(&data, &desk_report).unwrap();
-    let row = verification("cursor", "beforeReadFile", &data, &home, &app, true, "callback_observed", None, None);
+    let row = verification(
+        "cursor",
+        "beforeReadFile",
+        &data,
+        &home,
+        &app,
+        true,
+        "callback_observed",
+        None,
+        None,
+    );
     assert_eq!(row["state"], "effect_verified");
     assert_eq!(row["vendor_kind"], "cursor_desktop");
     assert_eq!(
-        verification("cursor", "beforeTabFileRead", &data, &home, &app, true, "callback_observed", None, None)["state"],
+        verification(
+            "cursor",
+            "beforeTabFileRead",
+            &data,
+            &home,
+            &app,
+            true,
+            "callback_observed",
+            None,
+            None
+        )["state"],
         "unverified"
     );
     fs::write(contents.join("_CodeSignature/CodeResources"), b"desktop-v2").unwrap();
     assert_eq!(
-        verification("cursor", "beforeReadFile", &data, &home, &app, true, "callback_observed", None, None)["state"],
+        verification(
+            "cursor",
+            "beforeReadFile",
+            &data,
+            &home,
+            &app,
+            true,
+            "callback_observed",
+            None,
+            None
+        )["state"],
         "invalidated"
     );
     let _ = Path::new("");
+}
+
+#[test]
+fn removal_never_rewrites_a_config_it_could_not_back_up() {
+    use sha2::{Digest, Sha256};
+    let (_dir, home, data, app) = setup_layout();
+    let path = home.join(".claude/settings.json");
+    fs::write(&path, r#"{"env":{"KEEP":"1"}}"#).unwrap();
+    integrations("install", &home, &data, &app).unwrap();
+    let installed = fs::read(&path).unwrap();
+
+    // Occupy the backup name with a dangling link so the private copy cannot be created.
+    let digest = hex::encode(Sha256::digest(&installed));
+    let backup = data.join(format!("claude-{}.config-backup.json", &digest[..16]));
+    symlink(data.join("missing"), &backup).unwrap();
+
+    let blocked = integrations("remove", &home, &data, &app).unwrap();
+    assert_eq!(
+        blocked["harnesses"]["claude"]["state"],
+        "configuration_conflict"
+    );
+    assert_eq!(fs::read(&path).unwrap(), installed);
+
+    fs::remove_file(&backup).unwrap();
+    let removed = integrations("remove", &home, &data, &app).unwrap();
+    assert_eq!(removed["harnesses"]["claude"]["state"], "not_configured");
+    assert_eq!(fs::read(&backup).unwrap(), installed);
+    let after: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(after["env"], json!({"KEEP": "1"}));
+    assert!(!String::from_utf8(fs::read(&path).unwrap())
+        .unwrap()
+        .contains("--host-agent-hook"));
 }

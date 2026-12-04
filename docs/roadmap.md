@@ -23,8 +23,9 @@ features, then breadth for organizations.
    a plaintext-secret scan.
 6. **Cover desktop agents.** Claude Cowork and the ChatGPT and Codex apps, where
    hooks or process identity allow.
-7. **Open the project.** BoxCop is Apache-2.0 licensed. Release preparation
-   includes a threat model, reproducible demos and a disclosure process.
+7. **Open the project.** BoxCop is GPL-3.0-or-later and developed in public.
+   Still owed: a written threat model and reproducible demos. The disclosure
+   process is in [SECURITY.md](../SECURITY.md).
 8. **A control plane for organizations**, when organizations ask for it: central
    policy and exceptions, fleet status, audit export. BoxCop has none of this today.
 
@@ -57,8 +58,8 @@ features, then breadth for organizations.
 
 - **Scope.** Six layers is a lot. Integration quality matters more than layer count.
 - **Maintenance load.** We own every layer, and the reference tools keep moving.
-- **Porting carelessly.** BoxCop is Apache-2.0 licensed. Copying source from a
-  copyleft or restricted tool would put that tool's license on our code. See the porting rule in [layers.md](layers.md).
+- **Porting carelessly.** BoxCop is GPL-3.0-or-later. Copying source from an
+  AGPL or source-available tool would put terms on our code that the GPL does not allow. See the porting rule in [layers.md](layers.md).
 - **The macOS boundary.** Without the Endpoint Security entitlement, containment
   covers only what we launch or route, not everything on the machine.
 - **Model mistakes.** A wrong model verdict must never be able to open a hole.

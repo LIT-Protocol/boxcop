@@ -244,8 +244,8 @@ pub fn compact(context: &Value) -> (Value, BTreeMap<String, String>) {
                 Value::Object(m)
             })
             .collect();
-        let omitted = context["omittedEvents"].as_i64().unwrap_or(0)
-            + (total_events - evs.len()) as i64;
+        let omitted =
+            context["omittedEvents"].as_i64().unwrap_or(0) + (total_events - evs.len()) as i64;
         json!({
             "events": pkt_events,
             "links": pkt_links,
@@ -306,16 +306,19 @@ pub fn compact(context: &Value) -> (Value, BTreeMap<String, String>) {
         .as_object_mut()
         .unwrap()
         .insert("modelInputTruncated".into(), Value::Bool(any_truncated));
-    let aliases: BTreeMap<String, String> = events
-        .into_iter()
-        .map(|e| (e.reference, e.id))
-        .collect();
+    let aliases: BTreeMap<String, String> =
+        events.into_iter().map(|e| (e.reference, e.id)).collect();
     (result, aliases)
 }
 
-pub fn validate_result(result: &Value, aliases: &BTreeMap<String, String>) -> Result<Value, String> {
+pub fn validate_result(
+    result: &Value,
+    aliases: &BTreeMap<String, String>,
+) -> Result<Value, String> {
     let check_text = |value: &Value, limit: usize| -> Result<String, String> {
-        let s = value.as_str().ok_or_else(|| "Invalid model text".to_string())?;
+        let s = value
+            .as_str()
+            .ok_or_else(|| "Invalid model text".to_string())?;
         if s.trim().is_empty() || s.chars().count() > limit || s.chars().any(|c| (c as u32) < 32) {
             return Err("Invalid model text".into());
         }
@@ -453,8 +456,8 @@ impl WorkflowModel for LocalWorkflowModel {
             })
             .unwrap_or_default();
         let schema = judgment_schema(&refs);
-        let user_content = serde_json::to_string(packet)
-            .map_err(|e| ModelCallError::Other(e.to_string()))?;
+        let user_content =
+            serde_json::to_string(packet).map_err(|e| ModelCallError::Other(e.to_string()))?;
         let messages = json!([
             {"role": "system", "content": SYSTEM},
             {"role": "user", "content": user_content}
@@ -581,9 +584,7 @@ impl WorkflowJudge {
     pub fn submit(&self, context: &Value) {
         let (packet, aliases) = compact(context);
         let key_value = json!([context["sessionID"], packet, aliases]);
-        let key = hex::encode(Sha256::digest(
-            canonical(&key_value).unwrap_or_default(),
-        ));
+        let key = hex::encode(Sha256::digest(canonical(&key_value).unwrap_or_default()));
         let (lock, cv) = &*self.inner;
         let mut st = lock.lock().unwrap();
         if st.closed {
@@ -657,8 +658,8 @@ impl WorkflowJudge {
         }
         if let Some(ref result) = st.result {
             if (self.clock)() - st.completed < self.ttl {
-                let superseded = result.get("snapshotID").and_then(|v| v.as_str())
-                    != st.latest.as_deref();
+                let superseded =
+                    result.get("snapshotID").and_then(|v| v.as_str()) != st.latest.as_deref();
                 base.insert("state".into(), Value::String("ready".to_string()));
                 base.insert("result".into(), result.clone());
                 base.insert("superseded".into(), Value::Bool(superseded));
@@ -725,8 +726,7 @@ impl WorkflowJudge {
                 let _ = usage.record(QWEN_BACKEND, "attempts");
                 attempted = true;
                 let raw = model.invoke(&job.3)?;
-                let mut validated =
-                    validate_result(&raw, &job.4).map_err(ModelCallError::Other)?;
+                let mut validated = validate_result(&raw, &job.4).map_err(ModelCallError::Other)?;
                 let evidence_ids: Vec<String> = job.4.values().cloned().collect();
                 let incomplete = job.3["modelInputTruncated"].as_bool().unwrap_or(false)
                     || job.3["omittedEvents"].as_i64().unwrap_or(0) > 0

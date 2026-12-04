@@ -110,15 +110,11 @@ fn cmp_decimal(a: &str, b: &str) -> std::cmp::Ordering {
 }
 
 fn valid_semver_num(s: &str) -> bool {
-    !s.is_empty()
-        && s.bytes().all(|b| b.is_ascii_digit())
-        && (s.len() == 1 || !s.starts_with('0'))
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && (s.len() == 1 || !s.starts_with('0'))
 }
 
 fn valid_semver_ident(s: &str) -> bool {
-    !s.is_empty()
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
 #[derive(Debug, Clone)]
@@ -226,6 +222,15 @@ impl NpmSemVer {
     }
 }
 
+impl NpmSemVer {
+    fn is_zero(&self) -> bool {
+        self.prerelease.is_empty()
+            && [&self.major, &self.minor, &self.patch]
+                .iter()
+                .all(|part| part.bytes().all(|b| b == b'0'))
+    }
+}
+
 impl PartialEq for NpmSemVer {
     fn eq(&self, other: &Self) -> bool {
         self.cmp(other) == std::cmp::Ordering::Equal
@@ -245,12 +250,14 @@ impl Ord for NpmSemVer {
         cmp_decimal(&self.major, &other.major)
             .then_with(|| cmp_decimal(&self.minor, &other.minor))
             .then_with(|| cmp_decimal(&self.patch, &other.patch))
-            .then_with(|| match (self.prerelease.is_empty(), other.prerelease.is_empty()) {
-                (true, true) => std::cmp::Ordering::Equal,
-                (true, false) => std::cmp::Ordering::Greater,
-                (false, true) => std::cmp::Ordering::Less,
-                (false, false) => self.prerelease.cmp(&other.prerelease),
-            })
+            .then_with(
+                || match (self.prerelease.is_empty(), other.prerelease.is_empty()) {
+                    (true, true) => std::cmp::Ordering::Equal,
+                    (true, false) => std::cmp::Ordering::Greater,
+                    (false, true) => std::cmp::Ordering::Less,
+                    (false, false) => self.prerelease.cmp(&other.prerelease),
+                },
+            )
     }
 }
 
@@ -282,6 +289,17 @@ enum CmpOp {
     Ge,
 }
 
+fn pad_partial(value: &str) -> Option<String> {
+    let parts: Vec<&str> = value.split('.').collect();
+    if parts.len() > 2 || !parts.iter().all(|part| valid_semver_num(part)) {
+        return None;
+    }
+    Some(match parts.as_slice() {
+        [major] => format!("{major}.0.0"),
+        _ => format!("{value}.0"),
+    })
+}
+
 fn parse_big_npm_clauses(normalized: &str) -> Result<Vec<Vec<(CmpOp, NpmSemVer)>>, String> {
     let mut clauses = Vec::new();
     for raw_clause in normalized.split("||") {
@@ -304,7 +322,16 @@ fn parse_big_npm_clauses(normalized: &str) -> Result<Vec<Vec<(CmpOp, NpmSemVer)>
             } else {
                 (CmpOp::Eq, tok)
             };
-            let ver = NpmSemVer::parse(rest).map_err(|_| "Invalid version range".to_string())?;
+            let ver = NpmSemVer::parse(rest)
+                .or_else(|err| match op {
+                    // `>=1` and `>=1.2` mean `>=1.0.0` and `>=1.2.0`. The other operators
+                    // change meaning when a partial version is padded, so they stay unparsed.
+                    CmpOp::Ge => pad_partial(rest)
+                        .ok_or(err)
+                        .and_then(|padded| NpmSemVer::parse(&padded)),
+                    _ => Err(err),
+                })
+                .map_err(|_| "Invalid version range".to_string())?;
             comparators.push((op, ver));
         }
         clauses.push(comparators);
@@ -319,7 +346,8 @@ fn matches_big_npm_clauses(clauses: &[Vec<(CmpOp, NpmSemVer)>], candidate: &NpmS
             CmpOp::Lt => candidate < target,
             CmpOp::Le => candidate <= target,
             CmpOp::Gt => candidate > target,
-            CmpOp::Ge => candidate >= target,
+            // `>= 0` is how an advisory says "every version", including `0.0.0-alpha`.
+            CmpOp::Ge => candidate >= target || target.is_zero(),
         })
     })
 }
@@ -476,9 +504,7 @@ impl Selector {
                 }
                 let mut out = Vec::with_capacity(versions.len());
                 for item in versions {
-                    let s = item
-                        .as_str()
-                        .ok_or_else(|| "Invalid version".to_string())?;
+                    let s = item.as_str().ok_or_else(|| "Invalid version".to_string())?;
                     parse_version(ecosystem, s)?;
                     out.push(s.to_string().into_boxed_str());
                 }
@@ -551,12 +577,17 @@ impl Selector {
                     }
                     (ParsedSpecifier::Npm(r, normalized), ParsedVersion::Npm(v)) => {
                         if let Ok(nv) = NpmVersion::parse(&v.raw) {
-                            Ok(r.satisfies(&nv))
-                        } else if let Ok(clauses) = parse_big_npm_clauses(&normalized) {
-                            Ok(matches_big_npm_clauses(&clauses, v))
-                        } else {
-                            Ok(false)
+                            if r.satisfies(&nv) {
+                                return Ok(true);
+                            }
                         }
+                        // npm range matching leaves prereleases out unless the range names
+                        // one, so `>= 0` would never cover `1.0.0-rc.1`. An advisory range is
+                        // a plain ordering over every published release, so ranges made only
+                        // of comparators are also checked by SemVer precedence.
+                        Ok(parse_big_npm_clauses(&normalized)
+                            .map(|clauses| matches_big_npm_clauses(&clauses, v))
+                            .unwrap_or(false))
                     }
                     (ParsedSpecifier::NpmBig(BigNpmSpec(clauses)), ParsedVersion::Npm(v)) => {
                         Ok(matches_big_npm_clauses(&clauses, v))
@@ -585,6 +616,18 @@ impl Selector {
                 Ok(after_start && before_end)
             }
         }
+    }
+
+    fn covers_every_version(&self) -> bool {
+        matches!(
+            self,
+            Self::All
+                | Self::Interval {
+                    introduced: None,
+                    end: None,
+                    ..
+                }
+        )
     }
 
     pub fn to_json(&self) -> Value {
@@ -758,7 +801,10 @@ impl PolicyRecord {
             "license".into(),
             Value::String(self.source.expected_license().into()),
         );
-        map.insert("url".into(), Value::String(self.url.resolve(self.source, &self.id)));
+        map.insert(
+            "url".into(),
+            Value::String(self.url.resolve(self.source, &self.id)),
+        );
         map.insert(
             "published".into(),
             self.published
@@ -784,7 +830,11 @@ pub fn validate_selector(ecosystem: &str, selector: &Value) -> Result<(), String
     Selector::from_value(ecosystem, selector).map(|_| ())
 }
 
-pub fn matches_selector(ecosystem: &str, selector: &Value, candidate: &str) -> Result<bool, String> {
+pub fn matches_selector(
+    ecosystem: &str,
+    selector: &Value,
+    candidate: &str,
+) -> Result<bool, String> {
     let parsed = parse_version(ecosystem, candidate)?;
     let sel = Selector::from_value(ecosystem, selector)?;
     sel.matches_parsed(ecosystem, &parsed)
@@ -881,8 +931,8 @@ impl Policy {
                 .get("ecosystem")
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| "Invalid package or source".to_string())?;
-            let ecosystem = EcosystemKind::parse(eco_str)
-                .ok_or_else(|| "Unsupported ecosystem".to_string())?;
+            let ecosystem =
+                EcosystemKind::parse(eco_str).ok_or_else(|| "Unsupported ecosystem".to_string())?;
             let name = r
                 .get("name")
                 .and_then(|v| v.as_str())
@@ -980,10 +1030,7 @@ impl Policy {
                 classification_review,
             });
         }
-        let sources = obj
-            .get("sources")
-            .cloned()
-            .unwrap_or_else(|| json!({}));
+        let sources = obj.get("sources").cloned().unwrap_or_else(|| json!({}));
         let canon = canonical(&payload)?;
         let digest: [u8; 32] = Sha256::digest(&canon).into();
         Self::finalize(
@@ -1014,9 +1061,9 @@ impl Policy {
         let Ok(norm_name) = package_name(ecosystem, name) else {
             return json!({"decision": "unknown", "reports": []});
         };
-        let Ok(parsed_candidate) = parse_version(ecosystem, candidate) else {
-            return json!({"decision": "unknown", "reports": []});
-        };
+        // A version this build cannot parse cannot be compared, but a report that covers
+        // every version of the package still applies to it.
+        let parsed_candidate = parse_version(ecosystem, candidate).ok();
         let mut reports = Vec::new();
         let mut has_block = false;
         let start = self.sorted_index.partition_point(|&idx| {
@@ -1032,7 +1079,10 @@ impl Policy {
                 .selectors
                 .as_slice()
                 .iter()
-                .any(|sel| sel.matches_parsed(ecosystem, &parsed_candidate).unwrap_or(false));
+                .any(|sel| match parsed_candidate {
+                    Some(ref parsed) => sel.matches_parsed(ecosystem, parsed).unwrap_or(false),
+                    None => sel.covers_every_version(),
+                });
             if matched {
                 if rec.disposition == DispositionKind::Block {
                     has_block = true;
@@ -1203,9 +1253,7 @@ impl<'de> Deserialize<'de> for RawSelector {
                         }
                         let mut out = Vec::with_capacity(arr.len());
                         for item in arr {
-                            let s = item
-                                .as_str()
-                                .ok_or_else(|| val_err("Invalid version"))?;
+                            let s = item.as_str().ok_or_else(|| val_err("Invalid version"))?;
                             out.push(s.to_string().into_boxed_str());
                         }
                         Ok(RawSelector::Exact(out))
@@ -1322,24 +1370,24 @@ impl<'de> Deserialize<'de> for StreamingPolicyRecord {
                             }
                         }
                         "selectors" => {
-                            selectors = Some(
-                                map.next_value::<Vec<RawSelector>>()
-                                    .map_err(|e| {
-                                        let s = e.to_string();
-                                        if s.contains(VALIDATION_PREFIX) {
-                                            e
-                                        } else {
-                                            val_err("Invalid selectors")
-                                        }
-                                    })?,
-                            );
+                            selectors =
+                                Some(map.next_value::<Vec<RawSelector>>().map_err(|e| {
+                                    let s = e.to_string();
+                                    if s.contains(VALIDATION_PREFIX) {
+                                        e
+                                    } else {
+                                        val_err("Invalid selectors")
+                                    }
+                                })?);
                         }
                         "aliases" => {
                             let v: Value = map.next_value()?;
                             if let Some(arr) = v.as_array() {
                                 aliases = arr
                                     .iter()
-                                    .filter_map(|x| x.as_str().map(|s| s.to_string().into_boxed_str()))
+                                    .filter_map(|x| {
+                                        x.as_str().map(|s| s.to_string().into_boxed_str())
+                                    })
                                     .collect();
                             }
                         }
@@ -1882,12 +1930,36 @@ pub fn report(
 }
 
 pub fn datadog_records(manifest: &Value, ecosystem: &str) -> Result<Vec<Value>, String> {
+    datadog_records_excluding(manifest, ecosystem, None)
+}
+
+/// Like [`datadog_records`], and also lists the entries that were left out.
+///
+/// The manifest is third-party data. One entry whose name is not a valid package identity
+/// is skipped, the way `osv_records` skips one, rather than failing the whole collection
+/// and halting publication for everyone. A manifest with no usable entry at all is still an
+/// error, so a broken upstream cannot silently clear this source's records.
+pub fn datadog_records_excluding(
+    manifest: &Value,
+    ecosystem: &str,
+    mut excluded: Option<&mut Vec<Value>>,
+) -> Result<Vec<Value>, String> {
     let obj = manifest
         .as_object()
         .filter(|m| !m.is_empty())
         .ok_or_else(|| "Invalid or empty Datadog manifest".to_string())?;
     let mut rows = Vec::with_capacity(obj.len());
     for (name, versions) in obj {
+        if package_name(ecosystem, name).is_err() {
+            if let Some(ref mut exc) = excluded {
+                let clipped: String = name.chars().take(214).collect();
+                exc.push(json!({
+                    "id": format!("{ecosystem}:{clipped}"),
+                    "reason": "invalid_package_identity",
+                }));
+            }
+            continue;
+        }
         let selector = if versions.is_null() {
             json!({"kind": "all"})
         } else {
@@ -1910,6 +1982,9 @@ pub fn datadog_records(manifest: &Value, ecosystem: &str) -> Result<Vec<Value>, 
             None,
             None,
         )?);
+    }
+    if rows.is_empty() {
+        return Err("Datadog manifest has no valid package names".to_string());
     }
     Ok(rows)
 }
@@ -2037,12 +2112,12 @@ pub fn osv_records(
             selectors.clear();
             unsupported = true;
         }
-        let disposition = if reviewed_ids.contains(identifier) && !selectors.is_empty() && !unsupported
-        {
-            "block"
-        } else {
-            "review"
-        };
+        let disposition =
+            if reviewed_ids.contains(identifier) && !selectors.is_empty() && !unsupported {
+                "block"
+            } else {
+                "review"
+            };
         let url = format!("https://osv.dev/vulnerability/{identifier}");
         if let Ok(r) = report(
             "openssf",
@@ -2082,7 +2157,11 @@ pub fn github_records(document: &Value) -> Vec<Value> {
         .and_then(|v| v.as_array())
         .map(|arr| {
             arr.iter()
-                .filter_map(|item| item.get("value").and_then(|v| v.as_str()).map(|s| s.to_string()))
+                .filter_map(|item| {
+                    item.get("value")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string())
+                })
                 .collect()
         })
         .unwrap_or_default();
@@ -2092,9 +2171,9 @@ pub fn github_records(document: &Value) -> Vec<Value> {
         .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
         .unwrap_or_default();
     let is_imported_openssf = aliases.iter().any(|v| v.starts_with("MAL-"))
-        || references
-            .iter()
-            .any(|v| v.contains("ossf/malicious-packages") || v.contains("osv.dev/vulnerability/MAL-"));
+        || references.iter().any(|v| {
+            v.contains("ossf/malicious-packages") || v.contains("osv.dev/vulnerability/MAL-")
+        });
 
     let Some(vulns) = document.get("vulnerabilities").and_then(|v| v.as_array()) else {
         return rows;
@@ -2207,9 +2286,7 @@ pub fn build_payload(
         );
         if let Some(previous) = grouped.get_mut(&key) {
             if let (Some(prev_sels), Some(new_sels)) = (
-                previous
-                    .get_mut("selectors")
-                    .and_then(|v| v.as_array_mut()),
+                previous.get_mut("selectors").and_then(|v| v.as_array_mut()),
                 row.get("selectors").and_then(|v| v.as_array()),
             ) {
                 for s in new_sels {

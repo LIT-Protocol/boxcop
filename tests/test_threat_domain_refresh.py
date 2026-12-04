@@ -46,6 +46,10 @@ def test_refresh_pins_revision_and_hash(upstream, tmp_path):
 
 @pytest.mark.parametrize('data, message', [
     (feed(extra=['google.com']), 'common service roots'),
+    # A list that blocks the update or feed host could never be repaired by an update.
+    (feed(extra=['raw.githubusercontent.com']), 'common service roots'),
+    (feed(extra=['registry.npmjs.org']), 'common service roots'),
+    (feed().replace(b'entries: 1500', b'entries: many'), 'header says'),
     (feed(extra=['*.wild.example']), 'Malformed'),
     (feed(extra=['10.0.0.1']), 'Malformed'),
     (feed(count=10), 'size'),

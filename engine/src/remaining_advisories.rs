@@ -16,17 +16,8 @@ pub const APP_PACKAGES: &[&str] = &[
     "codex-browser",
 ];
 pub const SOURCE_PACKAGES: &[&str] = &["goahead"];
-pub const GO_PACKAGES: &[&str] = &[
-    "github.com/labstack/echo/v4",
-    "github.com/labstack/echo/v5",
-];
-pub const IMAGE_PACKAGES: &[&str] = &[
-    "kubeflow-frontend",
-    "postiz",
-    "rancher",
-    "fleet",
-    "zitadel",
-];
+pub const GO_PACKAGES: &[&str] = &["github.com/labstack/echo/v4", "github.com/labstack/echo/v5"];
+pub const IMAGE_PACKAGES: &[&str] = &["kubeflow-frontend", "postiz", "rancher", "fleet", "zitadel"];
 
 pub fn is_known_name(name: &str) -> bool {
     HOMEBREW_PACKAGES.contains(&name)

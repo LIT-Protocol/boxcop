@@ -38,11 +38,7 @@ impl EventLog {
             return Vec::new();
         };
         let mut buf = Vec::new();
-        if file
-            .take(4 * 1024 * 1024)
-            .read_to_end(&mut buf)
-            .is_err()
-        {
+        if file.take(4 * 1024 * 1024).read_to_end(&mut buf).is_err() {
             return Vec::new();
         }
         let Ok(Value::Array(rows)) = serde_json::from_slice::<Value>(&buf) else {
@@ -130,9 +126,7 @@ impl EventLog {
         if rows.len() > self.limit {
             rows = rows.split_off(rows.len() - self.limit);
         }
-        let encoded = canonical(&Value::Array(
-            rows.into_iter().map(Value::Object).collect(),
-        ))?;
+        let encoded = canonical(&Value::Array(rows.into_iter().map(Value::Object).collect()))?;
         atomic_write(&self.path, &encoded).map_err(|e| e.to_string())?;
         Ok(())
     }

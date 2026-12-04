@@ -265,8 +265,8 @@ fn dispatch(request: &Value, engine: &Engine) -> Result<Value, String> {
             if request.get("remove_model").and_then(|v| v.as_bool()) != Some(true) {
                 return Ok(json!({"workflowCleared": true}));
             }
-            let freed = remove_model(engine.model_directory.as_deref(), 5.0)
-                .map_err(|e| e.to_string())?;
+            let freed =
+                remove_model(engine.model_directory.as_deref(), 5.0).map_err(|e| e.to_string())?;
             Ok(json!({
                 "workflowCleared": true,
                 "modelRemoved": freed.is_some(),
@@ -406,7 +406,8 @@ fn check_directory(info: &libc::stat, final_dir: bool) -> Result<(), String> {
             return Err("Data directory is not private and owned".into());
         }
     } else if (info.st_uid != 0 && info.st_uid != uid)
-        || ((mode & 0o022) != 0 && !(info.st_uid == 0 && (mode & (libc::S_ISVTX as libc::mode_t)) != 0))
+        || ((mode & 0o022) != 0
+            && !(info.st_uid == 0 && (mode & (libc::S_ISVTX as libc::mode_t)) != 0))
     {
         return Err("Untrusted parent directory".into());
     }
@@ -455,9 +456,7 @@ pub fn private_store(raw_path: &str, timeout_secs: u64) -> Result<Store, String>
         match comp {
             Component::RootDir => {}
             Component::Normal(p) => {
-                let s = p
-                    .to_str()
-                    .ok_or_else(|| "Invalid UTF-8 path".to_string())?;
+                let s = p.to_str().ok_or_else(|| "Invalid UTF-8 path".to_string())?;
                 parts.push(s.to_string());
             }
             Component::CurDir => {}
@@ -477,7 +476,10 @@ pub fn private_store(raw_path: &str, timeout_secs: u64) -> Result<Store, String>
         return Err(io::Error::last_os_error().to_string());
     }
     let mut dir_fd = unsafe { OwnedFd::from_raw_fd(root_raw) };
-    check_directory(&fstat_fd(dir_fd.as_raw_fd()).map_err(|e| e.to_string())?, false)?;
+    check_directory(
+        &fstat_fd(dir_fd.as_raw_fd()).map_err(|e| e.to_string())?,
+        false,
+    )?;
 
     let total = parts.len();
     for (idx, part) in parts.iter().enumerate() {
@@ -537,7 +539,11 @@ fn read_bounded_line<R: BufRead>(reader: &mut R) -> io::Result<Vec<u8>> {
     Ok(buf)
 }
 
-pub fn serve<R: BufRead, W: Write>(mut reader: R, mut writer: W, engine: &Engine) -> io::Result<i32> {
+pub fn serve<R: BufRead, W: Write>(
+    mut reader: R,
+    mut writer: W,
+    engine: &Engine,
+) -> io::Result<i32> {
     loop {
         let line = read_bounded_line(&mut reader)?;
         if line.is_empty() {

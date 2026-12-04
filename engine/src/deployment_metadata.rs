@@ -102,7 +102,10 @@ fn parse_yaml_scalar(val: &str, style: ScalarStyle, tag: Option<&Tag>) -> Result
     check_yaml_tag(tag)?;
     if matches!(
         style,
-        ScalarStyle::SingleQuoted | ScalarStyle::DoubleQuoted | ScalarStyle::Literal | ScalarStyle::Folded
+        ScalarStyle::SingleQuoted
+            | ScalarStyle::DoubleQuoted
+            | ScalarStyle::Literal
+            | ScalarStyle::Folded
     ) || tag.map(|t| t.suffix.as_str()) == Some("str")
     {
         return Ok(Value::String(val.to_string()));

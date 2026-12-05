@@ -30,6 +30,8 @@ jobs:
   release:
     if: github.ref == 'refs/heads/main'
     runs-on: macos-15
+    # Holds the signing, notary and update keys; usable from main only.
+    environment: release
     timeout-minutes: 90
     permissions:
       contents: write

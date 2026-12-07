@@ -61,7 +61,10 @@ fn run_engine(args: &[&str], input: &[u8], home: &Path) -> std::process::Output 
         .spawn()
         .unwrap();
     if !input.is_empty() {
-        child.stdin.as_mut().unwrap().write_all(input).unwrap();
+        if let Err(error) = child.stdin.as_mut().unwrap().write_all(input) {
+            // Retired hook modes can exit successfully before reading stdin.
+            assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe, "{error}");
+        }
     }
     drop(child.stdin.take());
     child.wait_with_output().unwrap()

@@ -22,7 +22,7 @@ The one exception is the update check in signed release builds, described below.
 
 | Destination | When | What is sent |
 | --- | --- | --- |
-| `raw.githubusercontent.com` (the signed package malware feed, `LIT-Protocol/boxcop`, branch `package-feed`) | Only while **Install gate** is on: once when you enable it, then every 15 minutes. | An HTTPS `GET` with `User-Agent: BoxCop-Package-Intelligence/1`. No body, no identifier, no cookies. The whole feed is downloaded and matched locally, so the request does not reveal which packages you use. |
+| `raw.githubusercontent.com` (the signed package malware feed, `LIT-Protocol/boxcop`, branch `package-feed-v2`) | Only while **Install gate** is on: once when you enable it, then every 15 minutes. | An HTTPS `GET` with `User-Agent: BoxCop-Package-Intelligence/1`. No body, no identifier, no cookies. The whole feed is downloaded and matched locally, so the request does not reveal which packages you use. |
 | `registry.npmjs.org`, `pypi.org`, `files.pythonhosted.org` | Only while **Install gate** is on, and only when your package manager asks the local proxy for a package. | The same `GET` your package manager would have sent, for the same package name. BoxCop does not forward your headers, tokens or cookies, and sends nothing to anyone else about the request. |
 | Hosts on the containment allowlist (`registry.npmjs.org`, `nodejs.org`, a few per-package download hosts, and any host you approve) | Only while **Containment** is on, when an npm install script or a `--contain` command connects. | The contained program's own traffic, relayed. BoxCop adds nothing to it. Anything not on the allowlist is refused and never leaves the machine. |
 | The update feed (`github.com/LIT-Protocol/boxcop/releases/latest/download/appcast.xml`) | Signed release builds only: at launch and then hourly, unless you turn off automatic checks in Settings. Builds from source have no update feed and never check. | An HTTPS `GET` from [Sparkle](https://sparkle-project.org) with a user agent naming the BoxCop and Sparkle versions. System profiling is off (`SUEnableSystemProfiling = false`). Updates are verified with an Ed25519 signature and are not installed without your click. |
@@ -47,7 +47,7 @@ The feed publisher in `tools/` runs hourly in this repository's GitHub Actions,
 not on your machine. It reads public malware data from
 `raw.githubusercontent.com` (Datadog), `storage.googleapis.com` and
 `api.osv.dev` (OpenSSF/OSV) and `api.github.com` (GitHub advisories), signs the
-result, and pushes it to the `package-feed` branch. Feed records also carry
+result, and pushes it to the `package-feed-v2` branch. Feed records also carry
 source links to `github.com` and `osv.dev`; the app never fetches them.
 
 ## How this is kept true

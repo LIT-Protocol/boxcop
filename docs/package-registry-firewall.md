@@ -82,7 +82,7 @@ request never reaches the public registry.
 
 BoxCop builds include the official feed URL and Ed25519 verification key. The
 **Publish package malware feed** workflow refreshes the npm and PyPI snapshot
-hourly on the `package-feed` branch. Clients read `policy.json` from that branch.
+hourly on the `package-feed-v2` branch. Clients read `policy.json` from that branch.
 
 The publisher holds the initial baseline and unusually large changes for review.
 Inspect the pending digest and `candidates/<digest>/review.json` on the feed

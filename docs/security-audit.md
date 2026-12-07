@@ -104,7 +104,7 @@ These are not fixed. Most are design limits that need more than a patch.
   `.git/hooks`, other packages in `node_modules` or `~/.gitconfig`, and that code
   later runs uncontained. Needs a write allowlist: package directory, cache and
   temp.
-- **Feed integrity also depends on the `package-feed` branch.** The publisher's
+- **Feed integrity also depends on the `package-feed-v2` branch.** The publisher's
   cached state on that branch is unsigned and is folded into the next signed
   feed. Anyone who can push the branch can add block records. Needs a hash check
   against the previous signed feed, and branch protection.

@@ -36,7 +36,7 @@ jobs:
           cargo build --release --locked --bin boxcop-github-package-feed
       - name: Restore the latest publisher state
         run: |
-          ref=refs/heads/package-feed
+          ref=refs/heads/package-feed-v2
           previous=$(git ls-remote origin "$ref" | cut -f1)
           echo "PREVIOUS=$previous" >> "$GITHUB_ENV"
           directory="$RUNNER_TEMP/package-feed"
@@ -75,4 +75,4 @@ jobs:
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           commit=$(git commit-tree "$tree" -m 'Update package malware feed')
-          git -C "$GITHUB_WORKSPACE" push --force-with-lease="refs/heads/package-feed:$PREVIOUS" origin "$commit:refs/heads/package-feed"
+          git -C "$GITHUB_WORKSPACE" push --force-with-lease="refs/heads/package-feed-v2:$PREVIOUS" origin "$commit:refs/heads/package-feed-v2"

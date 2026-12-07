@@ -21,6 +21,8 @@ jobs:
   publish:
     if: github.repository == 'LIT-Protocol/boxcop' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
+    # Holds the feed signing key; usable from main only.
+    environment: feed-signing
     timeout-minutes: 120
     defaults:
       run:

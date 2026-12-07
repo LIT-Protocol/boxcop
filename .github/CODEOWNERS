@@ -1,0 +1,8 @@
+# Changes here can reach signing keys, the signed feed, or released builds,
+# so they need a maintainer's review.
+/.github/                  @glitch003
+/tools/                    @glitch003
+/build.sh                  @glitch003
+/desktop/macos/scripts/    @glitch003
+/deny.toml                 @glitch003
+/LICENSE                   @glitch003

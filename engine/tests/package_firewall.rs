@@ -19,7 +19,7 @@ use boxcop_engine::package_routing::{disable, enable, status, BLOCK, REGISTRY};
 use boxcop_engine::package_service::provision;
 use boxcop_engine::security_events::firewall_events;
 use ed25519_dalek::SigningKey;
-use rand::rngs::OsRng;
+use rand::{rngs::SysRng, TryRng};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::fs;
@@ -264,12 +264,16 @@ fn package_intelligence_matching_versions_signing_and_rollback() {
     let dir = TempDir::new().unwrap();
     let key = {
         let mut seed = [0u8; 32];
-        rand::RngCore::fill_bytes(&mut OsRng, &mut seed);
+        SysRng
+            .try_fill_bytes(&mut seed)
+            .expect("operating system randomness unavailable");
         SigningKey::from_bytes(&seed)
     };
     let wrong = {
         let mut seed = [0u8; 32];
-        rand::RngCore::fill_bytes(&mut OsRng, &mut seed);
+        SysRng
+            .try_fill_bytes(&mut seed)
+            .expect("operating system randomness unavailable");
         SigningKey::from_bytes(&seed)
     };
     let pub_bytes = key.verifying_key().to_bytes();
@@ -429,7 +433,9 @@ fn registry_firewall_filtering_tiers_exceptions_and_http_guards() {
     let dir = TempDir::new().unwrap();
     let key = {
         let mut seed = [0u8; 32];
-        rand::RngCore::fill_bytes(&mut OsRng, &mut seed);
+        SysRng
+            .try_fill_bytes(&mut seed)
+            .expect("operating system randomness unavailable");
         SigningKey::from_bytes(&seed)
     };
     let store = Arc::new(RwLock::new(

@@ -1,7 +1,7 @@
 //! POSIX file-descriptor utilities, atomic private writes, timestamps, and POSIX shlex.
 
 use chrono::{DateTime, SecondsFormat, Utc};
-use rand::RngCore;
+use rand::{rngs::SysRng, TryRng};
 use std::ffi::CString;
 use std::fs::{self, File};
 use std::io::{self, Write};
@@ -43,7 +43,9 @@ pub fn expand_user(path: &str) -> PathBuf {
 /// Generate `n` random bytes encoded as lowercase hex (`2 * n` characters).
 pub fn random_hex(n: usize) -> String {
     let mut bytes = vec![0u8; n];
-    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    SysRng
+        .try_fill_bytes(&mut bytes)
+        .expect("operating system randomness unavailable");
     hex::encode(bytes)
 }
 
@@ -51,7 +53,9 @@ pub fn random_hex(n: usize) -> String {
 pub fn random_urlsafe(n: usize) -> String {
     use base64::Engine as _;
     let mut bytes = vec![0u8; n];
-    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    SysRng
+        .try_fill_bytes(&mut bytes)
+        .expect("operating system randomness unavailable");
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
 }
 

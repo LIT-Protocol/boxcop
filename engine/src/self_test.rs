@@ -16,7 +16,7 @@ use crate::software_inventory::Scan;
 use crate::software_remediation::items;
 use crate::store::Store;
 use ed25519_dalek::SigningKey;
-use rand::rngs::OsRng;
+use rand::{rngs::SysRng, TryRng};
 use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -67,7 +67,9 @@ fn check_rules(directory: &Path) -> Result<bool, String> {
 fn check_feed(directory: &Path) -> Result<(bool, Arc<RwLock<PolicyStore>>), String> {
     let key = {
         let mut seed = [0u8; 32];
-        rand::RngCore::fill_bytes(&mut OsRng, &mut seed);
+        SysRng
+            .try_fill_bytes(&mut seed)
+            .expect("operating system randomness unavailable");
         SigningKey::from_bytes(&seed)
     };
     let public = key.verifying_key().to_bytes();

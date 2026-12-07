@@ -10,7 +10,7 @@ use crate::package_proxy::{is_self_test, refresh, Firewall, RegistryServer, Upst
 use crate::package_routing;
 use crate::security_events::FIREWALL_LOG;
 use base64::Engine as _;
-use rand::RngCore;
+use rand::{rngs::SysRng, TryRng};
 use serde_json::{json, Value};
 use std::ffi::CString;
 use std::fs;
@@ -320,7 +320,9 @@ impl PackageRuntime {
             if fd >= 0 {
                 let mut f = unsafe { fs::File::from_raw_fd(fd) };
                 let mut secret_bytes = [0u8; 32];
-                rand::rngs::OsRng.fill_bytes(&mut secret_bytes);
+                SysRng
+                    .try_fill_bytes(&mut secret_bytes)
+                    .expect("operating system randomness unavailable");
                 let _ = f.write_all(&secret_bytes);
             }
         }

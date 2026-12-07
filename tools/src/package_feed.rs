@@ -9,7 +9,7 @@ use boxcop_engine::package_intelligence::{
 use boxcop_engine::package_transport::{download, DownloadResponse};
 use chrono::Utc;
 use ed25519_dalek::SigningKey;
-use rand::rngs::OsRng;
+use rand::{rngs::SysRng, TryRng};
 use regex::Regex;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -778,7 +778,9 @@ pub fn cli_main(args: &[String]) -> i32 {
             }
             let key = {
                 let mut seed = [0u8; 32];
-                rand::RngCore::fill_bytes(&mut OsRng, &mut seed);
+                SysRng
+                    .try_fill_bytes(&mut seed)
+                    .expect("operating system randomness unavailable");
                 SigningKey::from_bytes(&seed)
             };
             let pairs = [

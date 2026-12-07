@@ -12,7 +12,7 @@ use boxcop_tools::package_feed::{
 };
 use boxcop_tools::package_publisher::{CollectorFn, Publisher, PublisherServer, REQUIRED_SOURCES};
 use ed25519_dalek::SigningKey;
-use rand::rngs::OsRng;
+use rand::{rngs::SysRng, TryRng};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -315,7 +315,9 @@ fn publisher_staging_review_promotion_serving_concurrency_and_github_feed() {
     let dir = TempDir::new().unwrap();
     let key = {
         let mut seed = [0u8; 32];
-        rand::RngCore::fill_bytes(&mut OsRng, &mut seed);
+        SysRng
+            .try_fill_bytes(&mut seed)
+            .expect("operating system randomness unavailable");
         SigningKey::from_bytes(&seed)
     };
     let pub_key = key.verifying_key().to_bytes();
@@ -598,7 +600,9 @@ fn reported_tier_spikes_and_collapses_are_held_for_review() {
     let dir = TempDir::new().unwrap();
     let publisher = Publisher::open(dir.path(), {
         let mut seed = [0u8; 32];
-        rand::RngCore::fill_bytes(&mut OsRng, &mut seed);
+        SysRng
+            .try_fill_bytes(&mut seed)
+            .expect("operating system randomness unavailable");
         SigningKey::from_bytes(&seed)
     })
     .unwrap();
@@ -671,7 +675,9 @@ fn github_feed_rejects_unsafe_pending_digest_and_oversized_cursor_parts() {
 
     let key = {
         let mut seed = [0u8; 32];
-        rand::RngCore::fill_bytes(&mut OsRng, &mut seed);
+        SysRng
+            .try_fill_bytes(&mut seed)
+            .expect("operating system randomness unavailable");
         SigningKey::from_bytes(&seed)
     };
     let dir = TempDir::new().unwrap();

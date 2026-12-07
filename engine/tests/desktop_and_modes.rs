@@ -21,7 +21,7 @@ use boxcop_engine::self_test::{protection_status_value, run_self_test};
 use boxcop_engine::store::Store;
 use chrono::{TimeZone, Utc};
 use ed25519_dalek::SigningKey;
-use rand::rngs::OsRng;
+use rand::{rngs::SysRng, TryRng};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::fs;
@@ -511,7 +511,9 @@ fn retired_hook_cli_self_test_and_protection_status_modes() {
     }
     let key = {
         let mut seed = [0u8; 32];
-        rand::RngCore::fill_bytes(&mut OsRng, &mut seed);
+        SysRng
+            .try_fill_bytes(&mut seed)
+            .expect("operating system randomness unavailable");
         SigningKey::from_bytes(&seed)
     };
     let store = Arc::new(RwLock::new(
@@ -771,7 +773,9 @@ fn security_events_merge_tiers_exceptions_and_model_removal() {
     // Quick package_runtime exception dispatch check
     let pkg_key = {
         let mut seed = [0u8; 32];
-        rand::RngCore::fill_bytes(&mut OsRng, &mut seed);
+        SysRng
+            .try_fill_bytes(&mut seed)
+            .expect("operating system randomness unavailable");
         SigningKey::from_bytes(&seed)
     };
     let pkg_state = root.join("rt-state");

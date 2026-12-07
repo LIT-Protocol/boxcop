@@ -17,7 +17,7 @@ use boxcop_engine::package_scripts::{
     ProxyGuard, ProxyServer, MAX_CLIENT_HELLO,
 };
 use ed25519_dalek::SigningKey;
-use rand::rngs::OsRng;
+use rand::{rngs::SysRng, TryRng};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fs;
@@ -176,7 +176,9 @@ impl UpstreamClient for LegacyPyPI {
 fn firewall(dir: &Path, rows: Vec<Value>, upstream: Arc<dyn UpstreamClient>) -> Arc<Firewall> {
     let key = {
         let mut seed = [0u8; 32];
-        rand::RngCore::fill_bytes(&mut OsRng, &mut seed);
+        SysRng
+            .try_fill_bytes(&mut seed)
+            .expect("operating system randomness unavailable");
         SigningKey::from_bytes(&seed)
     };
     let mut store = PolicyStore::open(

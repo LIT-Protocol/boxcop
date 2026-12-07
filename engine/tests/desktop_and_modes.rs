@@ -21,7 +21,7 @@ use boxcop_engine::self_test::{protection_status_value, run_self_test};
 use boxcop_engine::store::Store;
 use chrono::{TimeZone, Utc};
 use ed25519_dalek::SigningKey;
-use rand::rngs::OsRng;
+use rand::{rngs::SysRng, TryRng};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::fs;
@@ -61,7 +61,10 @@ fn run_engine(args: &[&str], input: &[u8], home: &Path) -> std::process::Output 
         .spawn()
         .unwrap();
     if !input.is_empty() {
-        child.stdin.as_mut().unwrap().write_all(input).unwrap();
+        if let Err(error) = child.stdin.as_mut().unwrap().write_all(input) {
+            // Retired hook modes can exit successfully before reading stdin.
+            assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe, "{error}");
+        }
     }
     drop(child.stdin.take());
     child.wait_with_output().unwrap()
@@ -508,7 +511,9 @@ fn retired_hook_cli_self_test_and_protection_status_modes() {
     }
     let key = {
         let mut seed = [0u8; 32];
-        rand::RngCore::fill_bytes(&mut OsRng, &mut seed);
+        SysRng
+            .try_fill_bytes(&mut seed)
+            .expect("operating system randomness unavailable");
         SigningKey::from_bytes(&seed)
     };
     let store = Arc::new(RwLock::new(
@@ -768,7 +773,9 @@ fn security_events_merge_tiers_exceptions_and_model_removal() {
     // Quick package_runtime exception dispatch check
     let pkg_key = {
         let mut seed = [0u8; 32];
-        rand::RngCore::fill_bytes(&mut OsRng, &mut seed);
+        SysRng
+            .try_fill_bytes(&mut seed)
+            .expect("operating system randomness unavailable");
         SigningKey::from_bytes(&seed)
     };
     let pkg_state = root.join("rt-state");

@@ -97,7 +97,7 @@ def run(command, *, cwd=ROOT, env=None, timeout=600):
 
 
 CHANNEL_SCHEMA = "boxcop.package-channel.v1"
-DEFAULT_PACKAGE_FEED_URL = "https://raw.githubusercontent.com/LIT-Protocol/boxcop/package-feed/policy.json"
+DEFAULT_PACKAGE_FEED_URL = "https://raw.githubusercontent.com/LIT-Protocol/boxcop/package-feed-v2/policy.json"
 
 
 def validate_channel(value):

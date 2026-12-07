@@ -107,7 +107,7 @@ def test_package_channel_defaults_to_official_feed_and_supports_custom_pin(tmp_p
     monkeypatch.delenv('BOXCOP_PACKAGE_FEED_PUBLIC_KEY_BASE64', raising=False)
     builder.prepare_package_channel(tmp_path)
     default = json.loads((tmp_path / 'channel.json').read_text())
-    assert default['url'] == 'https://raw.githubusercontent.com/LIT-Protocol/boxcop/package-feed/policy.json'
+    assert default['url'] == 'https://raw.githubusercontent.com/LIT-Protocol/boxcop/package-feed-v2/policy.json'
     assert len(base64.b64decode(default['public_key'], validate=True)) == 32
     monkeypatch.setenv('BOXCOP_PACKAGE_FEED_URL', 'https://feed.example/v1/policy.json')
     with pytest.raises(builder.BuildError):

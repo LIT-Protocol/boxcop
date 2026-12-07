@@ -88,7 +88,7 @@ BoxCop has no accounts, analytics, telemetry, or crash reporting. The malware fe
 The complete list of connections BoxCop can make is documented in [docs/network-egress.md](docs/network-egress.md) and enforced in CI by [tests/test_network_egress.py](tests/test_network_egress.py):
 
 - **All protections off:** zero outbound connections. CI runs `boxcop-engine` inside a macOS sandbox that denies all non-loopback networking and asserts that startup, self-test, and status RPCs pass.
-- **Install gate on:** polls the signed feed from GitHub (`package-feed` branch) every 15 minutes and proxies package requests to npm/PyPI.
+- **Install gate on:** polls the signed feed from GitHub (`package-feed-v2` branch) every 15 minutes and proxies package requests to npm/PyPI.
 - **Containment on:** relays traffic only to allowlisted hosts for contained processes.
 - **Signed release builds:** hourly Ed25519-signed Sparkle update check against GitHub Releases (`SUEnableSystemProfiling = false`, never auto-installs). Source builds have no update feed.
 - **System extension:** makes zero outbound connections; talks only to the local app over a Unix socket.
@@ -117,7 +117,7 @@ We ran a full source review before launch and documented both the fixes and the 
 - **Stronger Endpoint Security coverage:** Subscribe to `AUTH_CLONE`, `AUTH_RENAME`, `AUTH_LINK`, `AUTH_EXCHANGEDATA`, and `AUTH_COPYFILE` alongside `AUTH_OPEN`; mute uninteresting paths/processes to reduce ES handler overhead; improve temporary exceptions so retried short-lived commands (`git`, `ssh`) do not immediately re-block.
 - **Richer outbound control:** Subdomain/wildcard matching, per-app rules keyed to code-signing identity, out-of-band threat-list updates between app releases, and restricting connection-history reads (which include process arguments) to the signed app.
 - **Expanded machine health:** General OSV vulnerability matching alongside reviewed advisories, embedded Electron/Chromium/Tauri runtime checks, and a local plaintext-secret scanner.
-- **Local hardening & publisher integrity:** Replace fixed unauthenticated localhost ports (`8794`/`8795`) with authenticated or ephemeral bindings, and hash-chain unsigned publisher cache state on the `package-feed` branch against the last signed feed.
+- **Local hardening & publisher integrity:** Replace fixed unauthenticated localhost ports (`8794`/`8795`) with authenticated or ephemeral bindings, and hash-chain unsigned publisher cache state on the `package-feed-v2` branch against the last signed feed.
 - **Bug reports & false blocks:** Reproducible tests with inert fixtures for any false positive, workflow friction, or missed threat.
 
 Found a security vulnerability or bypass? Please report it privately via [SECURITY.md](SECURITY.md).

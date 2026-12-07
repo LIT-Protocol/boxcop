@@ -47,7 +47,7 @@ jobs:
             git -C "$directory" read-tree --empty
           fi
       - name: Restore interrupted ingestion
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ${{ runner.temp }}/package-feed/ingest
           key: package-ingest-${{ env.PREVIOUS }}-${{ github.run_id }}-${{ github.run_attempt }}
@@ -61,7 +61,7 @@ jobs:
         run: target/release/boxcop-github-package-feed
       - name: Save checkpoints for retry after a source failure
         if: failure() && steps.refresh.outcome == 'failure'
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ${{ runner.temp }}/package-feed/ingest
           key: package-ingest-${{ env.PREVIOUS }}-${{ github.run_id }}-${{ github.run_attempt }}

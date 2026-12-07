@@ -10,7 +10,7 @@ use crate::package_exceptions::Exceptions;
 use crate::package_intelligence::{package_name, parse_version, PolicyStore, MAX_BYTES};
 use crate::package_transport::download_bytes;
 use base64::Engine as _;
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use percent_encoding::{percent_decode_str, utf8_percent_encode, NON_ALPHANUMERIC};
 use regex::Regex;
 use serde_json::{json, Map, Value};

@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="288" height="64" viewBox="0 0 288 64">
+  <title>Download BoxCop for macOS (Apple Silicon DMG)</title>
+  <rect x="0.5" y="0.5" width="287" height="63" rx="10" fill="#176b46" stroke="#359367"/>
+  <g fill="none" stroke="white" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M33 18v20m-8-8 8 8 8-8"/>
+    <path d="M20 39v5h26v-5"/>
+  </g>
+  <g fill="white" font-family="Arial, Helvetica, sans-serif">
+    <text x="62" y="29" font-size="20" font-weight="bold">Download for macOS</text>
+    <text x="62" y="49" font-size="14">Apple Silicon · DMG</text>
+  </g>
+</svg>

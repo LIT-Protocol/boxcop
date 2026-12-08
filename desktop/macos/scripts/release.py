@@ -182,6 +182,9 @@ def publish(output):
     shutil.copy2(THREAT_MANIFEST, assets / 'threat-domains-manifest.json')
     # Archive after feed generation: debug symbols must never be an update enclosure.
     shutil.make_archive(str(assets / f'BoxCop-{version}-arm64-symbols'), 'zip', output, 'BoxCop.dSYM')
+    # The README uses GitHub's latest-release URL with this stable asset name.
+    # Add it after appcast generation so Sparkle sees only the versioned DMG.
+    (assets / 'BoxCop-arm64.dmg').hardlink_to(archive)
     checksums = assets / 'SHA256SUMS'
     checksums.write_text(''.join(f'{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}\n'
                                  for p in sorted(assets.iterdir()) if p.is_file()))

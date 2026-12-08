@@ -5,7 +5,7 @@
 
 BoxCop is a free, open-source macOS app (Apple Silicon, macOS 14+, beta) that adds local guardrails around AI coding agents and daily package installs.
 
-<a href="https://github.com/LIT-Protocol/boxcop/releases/latest/download/BoxCop-arm64.dmg"><img src="https://img.shields.io/badge/Download_for_macOS-Apple_Silicon-176b46?style=for-the-badge" width="320" alt="Download BoxCop for macOS (Apple Silicon DMG)"></a>
+[![Download BoxCop for macOS (Apple Silicon DMG)](docs/images/download-macos.svg)](https://github.com/LIT-Protocol/boxcop/releases/latest/download/BoxCop-arm64.dmg)
 
 Coding agents run `npm install`, postinstall scripts, and shell commands with your user permissions and credentials in reach, faster than you can review what they pull down. BoxCop puts fast, deterministic checks at the main choke points: package downloads, install scripts, outbound connections, credential file opens, and local software inventory. It runs a single ~8 MB Rust engine behind a native Swift app and system extension, with no account, cloud service, or telemetry.
 

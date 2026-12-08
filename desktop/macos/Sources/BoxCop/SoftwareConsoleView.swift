@@ -15,7 +15,8 @@ struct SoftwareConsoleView: View {
     @State private var follow = true
     @State private var copied = false
     init(selection: SoftwareConsoleSelection, isActive: Bool = false, initialSnapshot: SoftwareConsoleSnapshot? = nil) {
-        self.selection = selection; self.isActive = isActive
+        self.selection = selection
+        self.isActive = isActive
         _snapshot = State(initialValue: initialSnapshot)
     }
     private var directory: URL {
@@ -57,10 +58,12 @@ struct SoftwareConsoleView: View {
                 }
                 .background(Color(nsColor: .textBackgroundColor))
                 .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.secondary.opacity(0.3)))
-                .onChange(of: snapshot?.updatedAt) { _ in
+                .onChange(of: snapshot?.updatedAt) {
                     if follow { proxy.scrollTo("end", anchor: .bottom) }
                 }
-                .onChange(of: follow) { value in if value { proxy.scrollTo("end", anchor: .bottom) } }
+                .onChange(of: follow) { _, value in
+                    if value { proxy.scrollTo("end", anchor: .bottom) }
+                }
             }
             if let last = snapshot?.updatedAt { Text("Last output: " + last).font(.caption).foregroundStyle(.secondary) }
             if snapshot?.truncated == true {
@@ -72,11 +75,12 @@ struct SoftwareConsoleView: View {
         .padding(20).frame(minWidth: 700, idealWidth: 850, minHeight: 450, idealHeight: 600)
         .background(Color(nsColor: .windowBackgroundColor))
         .task(id: selection.id) {
-            let id = selection.id, location = directory
+            let id = selection.id
+            let location = directory
             while !Task.isCancelled {
                 let next = await Task.detached(priority: .utility) { SoftwareConsole.read(id: id, directory: location) }.value
                 if let next { snapshot = next }
-                do { try await Task.sleep(nanoseconds: 1_000_000_000) } catch { break }
+                do { try await Task.sleep(for: .seconds(1)) } catch { break }
             }
         }
     }

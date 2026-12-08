@@ -12,30 +12,40 @@ final class NetworkActivityService: @unchecked Sendable {
     private let writer = DispatchQueue(label: "boxcop.network.activity-writer", qos: .utility)
     private let slots = DispatchSemaphore(value: 256)
     private let ownerUID: uid_t
-    private var journal: NetworkActivityJournal
+    private let journal: NetworkActivityJournal
     private var summary = NetworkActivitySummary()
     private var summaryStore: NetworkSummaryStore?
     private var summaryError: String?
     private var checkpointPending = false
     private var recent: [NetworkActivityEvent] = []
-    private var observed: UInt64 = 0, dropped: UInt64 = 0, failures: UInt64 = 0
+    private var observed: UInt64 = 0
+    private var dropped: UInt64 = 0
+    private var failures: UInt64 = 0
     private var blocked: UInt64 = 0
     private var lastFlow: Date?
     private let startedAt = Date()
-    private var socketFD: Int32 = -1, lockFD: Int32 = -1
+    private var socketFD: Int32 = -1
+    private var lockFD: Int32 = -1
     private var source: DispatchSourceRead?
     private var credentials: CredentialProtection?
+
     init() throws {
         guard geteuid() == 0 else { throw CocoaError(.fileReadNoPermission) }
         for path in ["/Library", "/Library/Application Support"] {
             var info = stat()
-            guard lstat(path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR, info.st_uid == 0, info.st_mode & 0o022 == 0 else { throw CocoaError(.fileReadNoPermission) }
+            guard lstat(path, &info) == 0,
+                  info.st_mode & S_IFMT == S_IFDIR,
+                  info.st_uid == 0,
+                  info.st_mode & 0o022 == 0 else { throw CocoaError(.fileReadNoPermission) }
         }
         if mkdir(Self.root.path, 0o700) != 0 && errno != EEXIST { throw CocoaError(.fileWriteNoPermission) }
         // One service per machine. Close lockFD if initialization throws before `deinit` can run.
         let acquiredLockFD = open(Self.root.appendingPathComponent("service.lock").path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard acquiredLockFD >= 0 else { throw CocoaError(.fileLocking) }
-        guard flock(acquiredLockFD, LOCK_EX | LOCK_NB) == 0 else { close(acquiredLockFD); throw CocoaError(.fileLocking) }
+        guard flock(acquiredLockFD, LOCK_EX | LOCK_NB) == 0 else {
+            close(acquiredLockFD)
+            throw CocoaError(.fileLocking)
+        }
         var initialized = false
         defer { if !initialized { close(acquiredLockFD) } }
         journal = try NetworkActivityJournal(directory: Self.root)
@@ -50,7 +60,8 @@ final class NetworkActivityService: @unchecked Sendable {
             ownerUID = uid
         } else {
             guard errno == ENOENT else { throw CocoaError(.fileReadNoPermission) }
-            var uid: uid_t = 0, gid: gid_t = 0
+            var uid: uid_t = 0
+            var gid: gid_t = 0
             _ = SCDynamicStoreCopyConsoleUser(nil, &uid, &gid)
             guard uid >= 501 && uid < 60000 else { throw CocoaError(.fileReadNoPermission) }
             ownerUID = uid
@@ -63,29 +74,43 @@ final class NetworkActivityService: @unchecked Sendable {
         do {
             summaryStore = try NetworkSummaryStore(directory: Self.root)
             summary = try summaryStore?.load() ?? NetworkActivitySummary()
-        } catch { summaryError = "Previous summaries could not be loaded. Statistics start with this session." }
+        } catch {
+            summaryError = "Previous summaries could not be loaded. Statistics start with this session."
+        }
         if summaryError == nil {
             do { try summaryStore?.save(summary) }
             catch { summaryError = "Statistics could not be saved. They may be lost on restart." }
         }
-
     }
+
     deinit {
-        source?.cancel()
-        if socketFD >= 0 { close(socketFD); unlink(Self.socketPath) }
+        if let source {
+            // The cancel handler owns closing the listening socket after in-flight events drain.
+            source.cancel()
+        } else if socketFD >= 0 {
+            close(socketFD)
+            unlink(Self.socketPath)
+        }
         if lockFD >= 0 { close(lockFD) }
     }
+
     func observe(_ event: NetworkActivityEvent, processToken: Data?, appToken: Data?) {
-        lock.lock(); observed &+= 1; if event.threat != nil { blocked &+= 1 }; lastFlow = event.timestamp; lock.unlock()
+        lock.withLock {
+            observed &+= 1
+            if event.threat != nil { blocked &+= 1 }
+            lastFlow = event.timestamp
+        }
         guard slots.wait(timeout: .now()) == .success else {
-            lock.lock(); dropped &+= 1; lock.unlock(); return
+            lock.withLock { dropped &+= 1 }
+            return
         }
         writer.async { [self] in
             defer { slots.signal() }
             var enriched = event
             enriched.process = NetworkProcessInspection.inspect(processToken)
             enriched.responsibleApp = appToken == processToken ? enriched.process : NetworkProcessInspection.inspect(appToken)
-            do { try journal.append(enriched) } catch { lock.lock(); failures &+= 1; lock.unlock() }
+            do { try journal.append(enriched) }
+            catch { lock.withLock { failures &+= 1 } }
             summary.record(enriched)
             if !checkpointPending {
                 checkpointPending = true
@@ -97,39 +122,77 @@ final class NetworkActivityService: @unchecked Sendable {
                     } catch { summaryError = "Statistics could not be saved. They may be lost on restart." }
                 }
             }
-            lock.lock(); recent.append(enriched)
-            if recent.count > 100 { recent.removeFirst(recent.count - 100) }; lock.unlock()
+            lock.withLock {
+                recent.append(enriched)
+                if recent.count > 100 { recent.removeFirst(recent.count - 100) }
+            }
         }
     }
+
     func start() throws {
         credentials = CredentialProtection()
-        socketFD = socket(AF_UNIX, SOCK_STREAM, 0)
-        guard socketFD >= 0 else { throw CocoaError(.fileWriteUnknown) }
-        _ = fcntl(socketFD, F_SETFL, O_NONBLOCK); _ = fcntl(socketFD, F_SETFD, FD_CLOEXEC)
+        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else { throw CocoaError(.fileWriteUnknown) }
+        var started = false
+        var bound = false
+        defer {
+            if !started {
+                close(fd)
+                if bound { unlink(Self.socketPath) }
+            }
+        }
+        _ = fcntl(fd, F_SETFL, O_NONBLOCK)
+        _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
         unlink(Self.socketPath)
-        var address = sockaddr_un(); address.sun_family = sa_family_t(AF_UNIX); address.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
+        var address = sockaddr_un()
+        address.sun_family = sa_family_t(AF_UNIX)
+        address.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
         withUnsafeMutableBytes(of: &address.sun_path) { $0.copyBytes(from: Array(Self.socketPath.utf8) + [0]) }
-        let result = withUnsafePointer(to: &address) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(socketFD, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) } }
-        guard result == 0, chmod(Self.socketPath, 0o666) == 0, listen(socketFD, 8) == 0 else { throw CocoaError(.fileWriteNoPermission) }
-        source = DispatchSource.makeReadSource(fileDescriptor: socketFD, queue: queue)
-        source?.setEventHandler { [weak self] in self?.serve() }; source?.resume()
+        let result = withUnsafePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
+        }
+        guard result == 0 else { throw CocoaError(.fileWriteNoPermission) }
+        bound = true
+        guard chmod(Self.socketPath, 0o666) == 0, listen(fd, 8) == 0 else { throw CocoaError(.fileWriteNoPermission) }
+        socketFD = fd
+        let readSource = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
+        readSource.setEventHandler { [weak self] in self?.serve() }
+        readSource.setCancelHandler {
+            close(fd)
+            unlink(Self.socketPath)
+        }
+        source = readSource
+        started = true
+        readSource.resume()
     }
+
     private func serve() {
         let fd = accept(socketFD, nil, nil)
         guard fd >= 0 else { return }
-        defer { close(fd) }; _ = fcntl(fd, F_SETFL, 0)
-        var timeout = timeval(tv_sec: 2, tv_usec: 0), yes: Int32 = 1
+        defer { close(fd) }
+        _ = fcntl(fd, F_SETFL, 0)
+        var timeout = timeval(tv_sec: 2, tv_usec: 0)
+        var yes: Int32 = 1
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size))
-        var uid: uid_t = 0, gid: gid_t = 0
-        lock.lock(); let owner = ownerUID; lock.unlock()
-        guard getpeereid(fd, &uid, &gid) == 0, uid == 0 || uid == owner else { return }
+        var uid: uid_t = 0
+        var gid: gid_t = 0
+        guard getpeereid(fd, &uid, &gid) == 0, uid == 0 || uid == ownerUID else { return }
         var bytes: [UInt8] = []
+        var buffer = [UInt8](repeating: 0, count: 1024)
         let deadline = ProcessInfo.processInfo.systemUptime + 2
-        while bytes.count < 1024, !bytes.contains(10), ProcessInfo.processInfo.systemUptime < deadline {
-            var byte: UInt8 = 0
-            guard read(fd, &byte, 1) == 1 else { return }; bytes.append(byte)
+        while bytes.count < 1024, ProcessInfo.processInfo.systemUptime < deadline {
+            let remaining = 1024 - bytes.count
+            let count = read(fd, &buffer, remaining)
+            if count < 0 && errno == EINTR { continue }
+            guard count > 0 else { return }
+            let slice = buffer.prefix(count)
+            if let newline = slice.firstIndex(of: 10) {
+                bytes.append(contentsOf: slice[...newline])
+                break
+            }
+            bytes.append(contentsOf: slice)
         }
         guard bytes.last == 10 else { return }
         let command = String(decoding: bytes.dropLast(), as: UTF8.self)
@@ -139,13 +202,17 @@ final class NetworkActivityService: @unchecked Sendable {
         let reply = handle(command)
         let output = Array((reply + "\n").utf8)
         output.withUnsafeBytes { data in
+            guard let base = data.baseAddress else { return }
             var sent = 0
             while sent < data.count {
-                let count = write(fd, data.baseAddress!.advanced(by: sent), data.count - sent)
-                if count <= 0 { break }; sent += count
+                let count = write(fd, base.advanced(by: sent), data.count - sent)
+                if count < 0 && errno == EINTR { continue }
+                if count <= 0 { break }
+                sent += count
             }
         }
     }
+
     private func handle(_ command: String) -> String {
         let encoder = JSONEncoder()
         if command.hasPrefix("credential-allow "), let id = UUID(uuidString: String(command.dropFirst("credential-allow ".count))) {
@@ -157,7 +224,7 @@ final class NetworkActivityService: @unchecked Sendable {
             return (try? String(decoding: encoder.encode(status), as: UTF8.self)) ?? "Unavailable"
         }
         if command == "network-activity" {
-            let statistics = writer.sync {
+            let (currentSummary, currentSummaryError) = writer.sync {
                 let count = summary.rows.count
                 summary.prune()
                 if summary.rows.count != count {
@@ -166,18 +233,19 @@ final class NetworkActivityService: @unchecked Sendable {
                 }
                 return (summary, summaryError)
             }
-            lock.lock()
-            var report = NetworkActivitySnapshot(events: recent.reversed(), observed: observed, dropped: dropped,
-                writeFailures: failures, lastFlow: lastFlow, startedAt: startedAt, retentionBytes: journal.limit * 2,
-                threatProtection: threatProtection.status(), blocked: blocked)
-            lock.unlock()
-            report.summary = statistics.0; report.summaryError = statistics.1
+            var report = lock.withLock {
+                NetworkActivitySnapshot(events: recent.reversed(), observed: observed, dropped: dropped,
+                    writeFailures: failures, lastFlow: lastFlow, startedAt: startedAt, retentionBytes: journal.limit * 2,
+                    threatProtection: threatProtection.status(), blocked: blocked)
+            }
+            report.summary = currentSummary
+            report.summaryError = currentSummaryError
             return (try? String(decoding: encoder.encode(report), as: UTF8.self)) ?? "Activity unavailable"
         }
         if command.hasPrefix("network-workflow ") {
             let token = String(command.dropFirst("network-workflow ".count))
             guard token == "start" || UUID(uuidString: token) != nil else { return "Invalid workflow cursor" }
-            lock.lock(); let lost = dropped, failed = failures; lock.unlock()
+            let (lost, failed) = lock.withLock { (dropped, failures) }
             return writer.sync {
                 do {
                     let page = NetworkWorkflowPage(retained: try journal.events(), after: UUID(uuidString: token),

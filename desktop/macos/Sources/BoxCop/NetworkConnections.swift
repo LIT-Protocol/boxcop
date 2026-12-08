@@ -37,45 +37,64 @@ import UniformTypeIdentifiers
     }
     /// Installs the extension if needed, then enables the filter. macOS asks for each approval.
     func enable() {
-        guard !busy else { return }; busy = true
+        guard !busy else { return }
+        busy = true
         Task {
             _ = await provisioning.enableNetworkFilter()
             await refresh()
             busy = false
         }
     }
+
     func setCredentialProtection(_ enabled: Bool) {
-        guard !busy else { return }; busy = true
+        guard !busy else { return }
+        busy = true
         Task {
             defer { busy = false }
             if enabled && credentials == nil {
-                guard await provisioning.enableNetworkFilter() else { await refresh(); return }
+                guard await provisioning.enableNetworkFilter() else {
+                    await refresh()
+                    return
+                }
             }
             result = await NetworkServiceClient.send(enabled ? "credential-protection-on" : "credential-protection-off") ?? "The extension did not answer. Finish system protection setup and retry."
             await refresh()
         }
     }
+
     func allowCredentialRead(_ id: UUID) {
-        guard !busy else { return }; busy = true
+        guard !busy else { return }
+        busy = true
         Task {
             result = await NetworkServiceClient.send("credential-allow " + id.uuidString) ?? "The extension did not answer."
-            await refresh(); busy = false
+            await refresh()
+            busy = false
         }
     }
+
     func openFullDiskAccess() {
-        NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")!)
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles") {
+            NSWorkspace.shared.open(url)
+        }
     }
+
     func setThreatBlocking(_ enabled: Bool) {
-        guard !busy else { return }; busy = true
+        guard !busy else { return }
+        busy = true
         Task {
             if await NetworkServiceClient.send(enabled ? "network-threat-blocking-on" : "network-threat-blocking-off") == nil {
                 result = "The network extension did not answer. Try again."
-            } else { result = "" }
-            await refresh(); busy = false
+            } else {
+                result = ""
+            }
+            await refresh()
+            busy = false
         }
     }
+
     func removeProtection() async -> Bool {
-        guard !busy else { return false }; busy = true
+        guard !busy else { return false }
+        busy = true
         defer { busy = false }
         let removed = await provisioning.removeExtensions()
         await refresh()
@@ -85,8 +104,10 @@ import UniformTypeIdentifiers
         }
         return removed
     }
+
     func refresh() async {
-        guard !refreshing else { return }; refreshing = true
+        guard !refreshing else { return }
+        refreshing = true
         defer { refreshing = false }
         if provisioning.available { extensionState = await inspection.inspect() }
         let credentialReply = await NetworkServiceClient.send("credential-protection-status")
@@ -104,16 +125,19 @@ import UniformTypeIdentifiers
             filterEnabled = manager.providerConfiguration?.filterDataProviderBundleIdentifier == NetworkFilterControl.identifier && manager.isEnabled
         } catch { filterEnabled = false }
     }
+
     func exportHistory() {
         let panel = NSSavePanel()
-        panel.allowedContentTypes = [.json]; panel.nameFieldStringValue = "BoxCop-network-history.json"
+        panel.allowedContentTypes = [.json]
+        panel.nameFieldStringValue = "BoxCop-network-history.json"
         guard panel.runModal() == .OK, let url = panel.url else { return }
         busy = true
         Task {
             defer { busy = false }
             guard let data = await NetworkServiceClient.send("network-activity-export")?.data(using: .utf8),
                   (try? JSONDecoder().decode([NetworkActivityEvent].self, from: data)) != nil else {
-                result = "Could not export the connection history. Check that outbound control is on."; return
+                result = "Could not export the connection history. Check that outbound control is on."
+                return
             }
             do {
                 try data.write(to: url, options: .atomic)

@@ -351,7 +351,8 @@ struct LayerTestSheet: View {
     private var agentNames: String {
         let found = model.agents.filter { $0.health != .notDetected }.map(\.name)
         let names = found.isEmpty ? ["Claude Code", "Codex", "Cursor"] : found
-        return names.count == 1 ? names[0] : names.dropLast().joined(separator: ", ") + " or " + names[names.count - 1]
+        guard let last = names.last else { return "" }
+        return names.count == 1 ? last : names.dropLast().joined(separator: ", ") + " or " + last
     }
     private func step(_ number: String, _ text: String) -> some View {
         HStack(spacing: 8) {

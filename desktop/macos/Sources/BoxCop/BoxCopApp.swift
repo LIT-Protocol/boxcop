@@ -10,7 +10,7 @@ import BoxCopCore
     @MainActor static func main() {
         let arguments = CommandLine.arguments
         let first = arguments.dropFirst().first
-        if arguments == [arguments[0], "--check-updater-startup"] {
+        if arguments.count == 2 && arguments[1] == "--check-updater-startup" {
             do {
                 print(try AppUpdater.validateStartup() ? "UPDATER_STARTUP_PASS" : "UPDATER_STARTUP_SKIPPED: no update feed configured")
                 exit(0)
@@ -78,10 +78,13 @@ struct BoxCopApp: App {
                     .first { $0.processIdentifier != ProcessInfo.processInfo.processIdentifier }?
                     .activate()
             }
-            let alert = NSAlert(); alert.messageText = "BoxCop is already running"
+            let alert = NSAlert()
+            alert.messageText = "BoxCop is already running"
             alert.informativeText = "Another copy of BoxCop is running, or its data folder cannot be opened. This copy will quit."
-            alert.addButton(withTitle: "Quit"); alert.runModal()
-            NSApp.terminate(nil); return
+            alert.addButton(withTitle: "Quit")
+            alert.runModal()
+            NSApp.terminate(nil)
+            return
         }
         UNUserNotificationCenter.current().delegate = self
         model.updater = updater
@@ -90,7 +93,8 @@ struct BoxCopApp: App {
     }
     // Opening BoxCop again (Finder, Spotlight, Launchpad) must always reach it, even when macOS hides its menu bar icon.
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        model.showWindow(); return true
+        model.showWindow()
+        return true
     }
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,
                                              withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
@@ -118,8 +122,12 @@ struct BoxCopApp: App {
         catch { return false }
         let fd = open(directory.appendingPathComponent("native-owner.lock").path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, mode_t(0o600))
         guard fd >= 0 else { return false }
-        guard flock(fd, LOCK_EX | LOCK_NB) == 0 else { close(fd); return false }
-        ownerFD = fd; return true
+        guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
+            close(fd)
+            return false
+        }
+        ownerFD = fd
+        return true
     }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard !terminating else { return .terminateLater }
@@ -130,7 +138,7 @@ struct BoxCopApp: App {
         }
         // Quit is bounded: by now the engine has had SIGTERM and, 0.3 s later, SIGKILL.
         Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 5_000_000_000)
+            try? await Task.sleep(for: .seconds(5))
             finishTermination(sender)
         }
         return .terminateLater
@@ -138,7 +146,11 @@ struct BoxCopApp: App {
     private func finishTermination(_ sender: NSApplication) {
         guard !terminationReplied else { return }
         terminationReplied = true
-        if ownerFD >= 0 { _ = flock(ownerFD, LOCK_UN); close(ownerFD); ownerFD = -1 }
+        if ownerFD >= 0 {
+            _ = flock(ownerFD, LOCK_UN)
+            close(ownerFD)
+            ownerFD = -1
+        }
         sender.reply(toApplicationShouldTerminate: true)
     }
 }

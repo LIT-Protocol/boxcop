@@ -27,32 +27,47 @@ public final class CredentialSecurityClient {
         var created: OpaquePointer?
         let result = es_new_client(&created) { [weak self] client, message in
             guard let self else {
-                if message.pointee.event_type == ES_EVENT_TYPE_AUTH_OPEN { es_respond_flags_result(client, message, UInt32.max, false) }
+                if message.pointee.event_type == ES_EVENT_TYPE_AUTH_OPEN {
+                    es_respond_flags_result(client, message, UInt32.max, false)
+                }
                 return
             }
             self.handle(client, message)
         }
-        guard result == ES_NEW_CLIENT_RESULT_SUCCESS, let created else { throw StartError.create(result) }
+        guard result == ES_NEW_CLIENT_RESULT_SUCCESS, let created else {
+            throw StartError.create(result)
+        }
         var events = [ES_EVENT_TYPE_AUTH_OPEN, ES_EVENT_TYPE_NOTIFY_EXEC, ES_EVENT_TYPE_NOTIFY_FORK, ES_EVENT_TYPE_NOTIFY_EXIT]
         let subscribed = es_subscribe(created, &events, UInt32(events.count))
-        guard subscribed == ES_RETURN_SUCCESS else { es_delete_client(created); throw StartError.subscribe(subscribed) }
+        guard subscribed == ES_RETURN_SUCCESS else {
+            es_delete_client(created)
+            throw StartError.subscribe(subscribed)
+        }
         client = created
     }
+
     public func refreshFileIndex() {
         let updated = CredentialFileIndex.load(homes: homes)
-        lock.lock(); fileIndex = updated; lock.unlock()
+        lock.withLock { fileIndex = updated }
     }
+
     public func status() -> CredentialProtectionStatus {
-        lock.lock(); defer { lock.unlock() }; return report
+        lock.withLock { report }
     }
+
     public func allowTemporarily(_ id: UUID) -> Bool {
-        lock.lock(); defer { lock.unlock() }; return exceptions.approve(id)
+        lock.withLock { exceptions.approve(id) }
     }
+
     public func stop() {
-        if let client { es_delete_client(client); self.client = nil }
+        if let client {
+            es_delete_client(client)
+            self.client = nil
+        }
     }
+
     private func token(_ value: audit_token_t) -> Data {
-        var value = value; return withUnsafeBytes(of: &value) { Data($0) }
+        withUnsafeBytes(of: value) { Data($0) }
     }
     private func text(_ value: es_string_token_t) -> String {
         EndpointSecurityText.decode(value)
@@ -91,10 +106,10 @@ public final class CredentialSecurityClient {
             if !scoped || !reads {
                 let result = es_respond_flags_result(client, pointer, UInt32.max, false)
                 if result != ES_RESPOND_RESULT_SUCCESS {
-                    lock.lock()
-                    report.responseFailures &+= 1
-                    markDegradedLocked()
-                    lock.unlock()
+                    lock.withLock {
+                        report.responseFailures &+= 1
+                        markDegradedLocked()
+                    }
                     degradedRecorded = true
                 }
                 break
@@ -103,42 +118,42 @@ public final class CredentialSecurityClient {
             var decision = policy.evaluate(path: text(file.path), truncated: file.path_truncated,
                                            reads: true, scope: current)
             let access = CredentialExceptions.Access(process: token(message.process.pointee.audit_token), device: file.stat.st_dev, inode: file.stat.st_ino)
-            lock.lock()
-            if current == .agent, let category = fileIndex[CredentialFileID(file.stat)] {
-                decision = .deny(category)
+            lock.withLock {
+                if current == .agent, let category = fileIndex[CredentialFileID(file.stat)] {
+                    decision = .deny(category)
+                }
+                if exceptions.allows(access) {
+                    decision = .allow
+                }
             }
-            if exceptions.allows(access) { decision = .allow }
-            lock.unlock()
             let flags: UInt32
             if case .deny = decision { flags = 0 } else { flags = UInt32.max }
             // Respond before taking the reporting lock. No I/O, inference or IPC.
             let result = es_respond_flags_result(client, pointer, flags, false)
-            lock.lock()
-            if result != ES_RESPOND_RESULT_SUCCESS {
-                report.responseFailures &+= 1
-                markDegradedLocked()
-                degradedRecorded = true
+            lock.withLock {
+                if result != ES_RESPOND_RESULT_SUCCESS {
+                    report.responseFailures &+= 1
+                    markDegradedLocked()
+                    degradedRecorded = true
+                }
+                if case .unresolvedPath = decision {
+                    report.unresolved &+= 1
+                    report.lastUnresolvedPath = String(text(file.path).prefix(1024))
+                    markDegradedLocked()
+                    degradedRecorded = true
+                }
+                if case let .deny(category) = decision, result == ES_RESPOND_RESULT_SUCCESS {
+                    report.blocked &+= 1
+                    let event = CredentialBlockEvent(process: String(text(message.process.pointee.executable.pointee.path).suffix(512)), credential: category)
+                    report.events.append(event)
+                    exceptions.record(event.id, access: access)
+                    if report.events.count > 50 { report.events.removeFirst() }
+                }
             }
-            if case .unresolvedPath = decision {
-                report.unresolved &+= 1
-                report.lastUnresolvedPath = String(text(file.path).prefix(1024))
-                markDegradedLocked()
-                degradedRecorded = true
-            }
-            if case let .deny(category) = decision, result == ES_RESPOND_RESULT_SUCCESS {
-                report.blocked &+= 1
-                let event = CredentialBlockEvent(process: String(text(message.process.pointee.executable.pointee.path).suffix(512)), credential: category)
-                report.events.append(event)
-                exceptions.record(event.id, access: access)
-                if report.events.count > 50 { report.events.removeFirst() }
-            }
-            lock.unlock()
         default: break
         }
         if tracker.degraded && !degradedRecorded {
-            lock.lock()
-            markDegradedLocked()
-            lock.unlock()
+            lock.withLock { markDegradedLocked() }
             degradedRecorded = true
         }
     }
@@ -153,6 +168,6 @@ public final class CredentialSecurityClient {
 enum EndpointSecurityText {
     static func decode(_ token: es_string_token_t) -> String {
         guard token.length > 0, let data = token.data else { return "" }
-        return String(decoding: UnsafeBufferPointer(start: UnsafeRawPointer(data).assumingMemoryBound(to: UInt8.self), count: token.length), as: UTF8.self)
+        return String(decoding: UnsafeRawBufferPointer(start: data, count: token.length), as: UTF8.self)
     }
 }

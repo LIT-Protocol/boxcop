@@ -48,7 +48,8 @@ public struct NetworkThreatPolicy: Sendable {
         host = host.lowercased()
         let labels = host.split(separator: ".", omittingEmptySubsequences: false)
         guard labels.count >= 2, host.utf8.count <= 253,
-              labels.last!.utf8.contains(where: { (97...122).contains($0) }),
+              let tld = labels.last,
+              tld.utf8.contains(where: { (97...122).contains($0) }),
               labels.allSatisfy({ label in
                   !label.isEmpty && label.utf8.count <= 63 && label.first != "-" && label.last != "-" &&
                   label.utf8.allSatisfy { (97...122).contains($0) || (48...57).contains($0) || $0 == 45 }

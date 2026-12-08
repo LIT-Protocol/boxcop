@@ -89,9 +89,14 @@ public final class JournalEncryption {
         let temp = url.deletingLastPathComponent().appendingPathComponent(".encrypted-\(UUID().uuidString).tmp")
         let fd = openFile(temp.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard fd >= 0 else { throw CocoaError(.fileWriteNoPermission) }
-        defer { close(fd); unlink(temp.path) }
+        var renamed = false
+        defer {
+            close(fd)
+            if !renamed { unlink(temp.path) }
+        }
         try FileHandle(fileDescriptor: fd, closeOnDealloc: false).write(contentsOf: data)
         guard fsync(fd) == 0, rename(temp.path, url.path) == 0 else { throw CocoaError(.fileWriteUnknown) }
+        renamed = true
         let parent = openFile(url.deletingLastPathComponent().path, O_RDONLY | O_CLOEXEC)
         guard parent >= 0 else { throw CocoaError(.fileWriteUnknown) }
         defer { close(parent) }

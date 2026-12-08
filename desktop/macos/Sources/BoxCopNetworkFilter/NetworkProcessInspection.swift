@@ -9,7 +9,9 @@ enum NetworkProcessInspection {
         var result = NetworkProcessMetadata()
         guard let token, token.count == 32 else { return result }
         let words = token.withUnsafeBytes { bytes in (0..<8).map { bytes.loadUnaligned(fromByteOffset: $0 * 4, as: UInt32.self) } }
-        result.uid = words[1]; result.pid = words[5]; result.incarnation = words[7]
+        result.uid = words[1]
+        result.pid = words[5]
+        result.incarnation = words[7]
         var code: SecCode?
         if SecCodeCopyGuestWithAttributes(nil, [kSecGuestAttributeAudit as String: token] as CFDictionary, [], &code) == errSecSuccess, let code {
             let status = SecCodeCheckValidity(code, [], nil)
@@ -38,9 +40,12 @@ enum NetworkProcessInspection {
             let parents = ancestors(pid)
             if currentToken(pid) == token {
                 result.executable = result.executable ?? livePath
-                result.arguments = args; result.ancestors = parents
+                result.arguments = args
+                result.ancestors = parents
                 result.metadataStatus = "live_process_snapshot"
-            } else { result.metadataStatus = "process_exited_or_changed" }
+            } else {
+                result.metadataStatus = "process_exited_or_changed"
+            }
         } else { result.metadataStatus = "audit_identity_only" }
         result.executable = result.executable.map { String($0.prefix(4096)) }
         result.name = result.executable.map { URL(fileURLWithPath: $0).lastPathComponent }
@@ -58,12 +63,16 @@ enum NetworkProcessInspection {
         return status == KERN_SUCCESS ? withUnsafeBytes(of: token) { Data($0) } : nil
     }
     private static func path(_ pid: pid_t) -> String? {
-        var buffer = [CChar](repeating: 0, count: 4096)
+        // PROC_PIDPATHINFO_MAXSIZE is defined as (4 * MAXPATHLEN) in <sys/proc_info.h>.
+        var buffer = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
         guard proc_pidpath(pid, &buffer, UInt32(buffer.count)) > 0 else { return nil }
         return String(cString: buffer)
     }
+
     private static func ancestors(_ pid: pid_t) -> [NetworkProcessAncestor] {
-        var current = pid, seen = Set<pid_t>(), result: [NetworkProcessAncestor] = []
+        var current = pid
+        var seen = Set<pid_t>()
+        var result: [NetworkProcessAncestor] = []
         while current > 1, result.count < 16, seen.insert(current).inserted {
             var info = proc_bsdshortinfo()
             guard proc_pidinfo(current, PROC_PIDT_SHORTBSDINFO, 0, &info, Int32(MemoryLayout.size(ofValue: info))) == MemoryLayout.size(ofValue: info) else { break }
@@ -83,12 +92,15 @@ enum NetworkProcessInspection {
         var index = 4
         while index < size && bytes[index] != 0 { index += 1 } // executable path
         while index < size && bytes[index] == 0 { index += 1 }
-        var result: [String] = [], remaining = 4096
+        var result: [String] = []
+        var remaining = 4096
         while index < size && result.count < min(Int(argc), 64) && remaining > 0 {
             let start = index
             while index < size && bytes[index] != 0 { index += 1 }
             let value = String(decoding: bytes[start..<min(index, start + remaining)], as: UTF8.self)
-            result.append(value); remaining -= value.utf8.count; index += 1
+            result.append(value)
+            remaining -= value.utf8.count
+            index += 1
         }
         return result // Never read environment variables after argv.
     }

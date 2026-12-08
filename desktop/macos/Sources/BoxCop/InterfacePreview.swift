@@ -244,7 +244,11 @@ private struct TrafficLights: View {
                        subject: "cat ~/.netrc", agent: "claude", command: "cat ~/.netrc", policyIDs: ["credential-file-access"])]
     }
     static func blockedConnection(_ now: Date) -> NetworkActivityEvent {
-        var event = NetworkActivityEvent(id: UUID(uuidString: "5F0C1C0E-6C5B-4E0E-9B51-0C4E5B8F2A11")!, timestamp: now.addingTimeInterval(-3100),
+        let previewID = UUID(uuid: (
+            0x5F, 0x0C, 0x1C, 0x0E, 0x6C, 0x5B, 0x4E, 0x0E,
+            0x9B, 0x51, 0x0C, 0x4E, 0x5B, 0x8F, 0x2A, 0x11
+        ))
+        var event = NetworkActivityEvent(id: previewID, timestamp: now.addingTimeInterval(-3100),
             remoteAddress: "203.0.113.44", remotePort: "443", localAddress: nil, localPort: nil, hostname: "cdn.update-checker.example",
             hostnameSource: "flow_remote_hostname", url: nil, transport: "tcp", socketFamily: 2, socketType: 1, socketProtocol: 6, flowType: "socket",
             threat: NetworkThreatMatch(hostname: "cdn.update-checker.example", source: "HaGeZi Threat Intelligence Feeds", revision: "cb6dfce", reason: "listed"))

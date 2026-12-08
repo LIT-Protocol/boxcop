@@ -79,7 +79,7 @@ enum SoftwareInventory {
             fputs("Inventory unavailable or invalid arguments. Use --root PATH and --format inventory|findings|agent.\n", stderr)
             exit(1)
         }
-        FileHandle.standardOutput.write(data)
+        try? FileHandle.standardOutput.write(contentsOf: data)
     }
     static func refresh() async -> SoftwareInventoryReport? {
         await withCheckedContinuation { continuation in

@@ -2,12 +2,12 @@ import Foundation
 
 public enum IdentityValidation {
     public static func bundle(_ value: String) -> Bool {
-        let bytes = Array(value.utf8)
+        let bytes = value.utf8
         func alphanumeric(_ c: UInt8) -> Bool { (65...90).contains(c) || (97...122).contains(c) || (48...57).contains(c) }
         return (1...255).contains(bytes.count) && bytes.first.map(alphanumeric) == true && bytes.allSatisfy { alphanumeric($0) || $0 == 45 || $0 == 46 }
     }
     public static func requestID(_ value: String) -> Bool {
-        let bytes = Array(value.utf8)
+        let bytes = value.utf8
         return (1...64).contains(bytes.count) && bytes.allSatisfy { (65...90).contains($0) || (97...122).contains($0) || (48...57).contains($0) || $0 == 45 || $0 == 95 }
     }
 }

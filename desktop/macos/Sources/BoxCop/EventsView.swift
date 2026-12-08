@@ -195,7 +195,7 @@ struct EventDetail: View {
                 }
                 if let retryMessage { Text(retryMessage).font(.caption) }
                 ForEach(Array(event.actions.enumerated()), id: \.offset) { _, action in button(action) }
-                if let message = message { Text(message).font(.system(size: 11.5)).foregroundStyle(Palette.quiet).lineLimit(2) }
+                if let message { Text(message).font(.system(size: 11.5)).foregroundStyle(Palette.quiet).lineLimit(2) }
                 Spacer()
             }
             .padding(.horizontal, 24).padding(.vertical, 10)

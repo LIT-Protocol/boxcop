@@ -58,15 +58,26 @@ import Sparkle
     }
 
     func checkForUpdates() { controller?.checkForUpdates(nil) }
-    var supportsGentleScheduledUpdateReminders: Bool { true }
-    func standardUserDriverShouldHandleShowingScheduledUpdate(_ update: SUAppcastItem, andInImmediateFocus immediateFocus: Bool) -> Bool {
+
+    nonisolated var supportsGentleScheduledUpdateReminders: Bool { true }
+
+    nonisolated func standardUserDriverShouldHandleShowingScheduledUpdate(_ update: SUAppcastItem, andInImmediateFocus immediateFocus: Bool) -> Bool {
         // BoxCop is a menu bar app: a menu label alone is too easy to miss.
         // Let Sparkle present its update window for every discovered update.
         true
     }
-    func standardUserDriverWillHandleShowingUpdate(_ handleShowingUpdate: Bool, forUpdate update: SUAppcastItem, state: SPUUserUpdateState) {
-        availableVersion = update.displayVersionString
+
+    nonisolated func standardUserDriverWillHandleShowingUpdate(_ handleShowingUpdate: Bool, forUpdate update: SUAppcastItem, state: SPUUserUpdateState) {
+        let version = update.displayVersionString
+        Task { @MainActor in
+            availableVersion = version
+        }
     }
-    func standardUserDriverWillFinishUpdateSession() { availableVersion = nil }
+
+    nonisolated func standardUserDriverWillFinishUpdateSession() {
+        Task { @MainActor in
+            availableVersion = nil
+        }
+    }
 }
 #endif

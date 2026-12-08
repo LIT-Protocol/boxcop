@@ -28,7 +28,7 @@ enum EngineTools {
     static var available: Bool {
         configuration().map { FileManager.default.isExecutableFile(atPath: $0.executableURL.path) } ?? false
     }
-    static var selfExecutable: String { Bundle.main.executablePath ?? CommandLine.arguments[0] }
+    static var selfExecutable: String { Bundle.main.executablePath ?? CommandLine.arguments.first ?? "" }
     /// Where the engine keeps the downloaded triage model. It is always under the home folder, whatever the data directory is.
     static var modelDirectory: URL {
         FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/BoxCop/models", isDirectory: true)
@@ -37,7 +37,8 @@ enum EngineTools {
     static func downloadedModelBytes(in directory: URL = modelDirectory) -> Int64? {
         let keys: Set<URLResourceKey> = [.isRegularFileKey, .fileSizeKey]
         guard let files = FileManager.default.enumerator(at: directory, includingPropertiesForKeys: Array(keys), options: [.skipsHiddenFiles]) else { return nil }
-        var total: Int64 = 0, complete = false
+        var total: Int64 = 0
+        var complete = false
         for case let file as URL in files {
             guard let values = try? file.resourceValues(forKeys: keys), values.isRegularFile == true else { continue }
             let size = Int64(values.fileSize ?? 0)
@@ -50,24 +51,30 @@ enum EngineTools {
     /// Runs the engine once and returns its standard output. Blocks the calling thread; never call it on the main thread from the app.
     static func run(_ arguments: [String], input: Data? = nil, timeout: TimeInterval? = 15, limit: Int = 2 * 1024 * 1024, requireSuccess: Bool = true) -> Data? {
         guard let configuration = configuration() else { return nil }
-        let process = Process(), output = Pipe(), stdin = Pipe()
+        let process = Process()
+        let output = Pipe()
+        let stdinPipe = input != nil ? Pipe() : nil
         process.executableURL = configuration.executableURL
         process.arguments = configuration.arguments + arguments
         process.environment = EngineConfiguration.cleanEnvironment(ProcessInfo.processInfo.environment)
         if configuration.arguments.isEmpty { process.currentDirectoryURL = configuration.executableURL.deletingLastPathComponent() }
-        process.standardInput = input == nil ? FileHandle.nullDevice : stdin
+        process.standardInput = stdinPipe ?? FileHandle.nullDevice
         process.standardOutput = output
         process.standardError = FileHandle.nullDevice
         do { try process.run() } catch { return nil }
         let pid = process.processIdentifier
         let killer = DispatchWorkItem { if process.isRunning { kill(pid, SIGKILL) } }
         if let timeout { DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: killer) }
-        defer { killer.cancel(); try? output.fileHandleForReading.close() }
-        if let input {
-            try? stdin.fileHandleForWriting.write(contentsOf: input)
-            try? stdin.fileHandleForWriting.close()
+        defer {
+            killer.cancel()
+            try? output.fileHandleForReading.close()
         }
-        var bytes = Data(), oversized = false
+        if let input, let stdinPipe {
+            try? stdinPipe.fileHandleForWriting.write(contentsOf: input)
+            try? stdinPipe.fileHandleForWriting.close()
+        }
+        var bytes = Data()
+        var oversized = false
         while let chunk = try? output.fileHandleForReading.read(upToCount: 65536), !chunk.isEmpty {
             if bytes.count + chunk.count <= limit { bytes.append(chunk) } else { oversized = true }
         }

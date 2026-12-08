@@ -13,7 +13,7 @@ import AppKit
         let volume = diskImageVolume(containing: source)
         let app = NSApplication.shared
         app.setActivationPolicy(.regular)
-        app.activate(ignoringOtherApps: true)
+        app.activate()
         let alert = NSAlert()
         alert.messageText = volume == nil ? "Move BoxCop to Applications" : "BoxCop is running from the disk image"
         alert.informativeText = "Move it to Applications to continue. Your setup progress will be saved."
@@ -55,9 +55,10 @@ import AppKit
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/hdiutil")
         process.arguments = ["info", "-plist"]
-        let pipe = Pipe(); process.standardOutput = pipe
+        let pipe = Pipe()
+        process.standardOutput = pipe
         do { try process.run() } catch { return nil }
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        let data = (try? pipe.fileHandleForReading.readToEnd()) ?? Data()
         process.waitUntilExit()
         guard process.terminationStatus == 0,
               let info = (try? PropertyListSerialization.propertyList(from: data, format: nil)) as? [String: Any],

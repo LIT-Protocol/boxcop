@@ -5,7 +5,7 @@ import BoxCopCore
 
 /// Docks one line of guidance under System Settings while a macOS approval is pending.
 /// Window bounds and owners are available without Screen Recording; titles and contents are never read.
-@MainActor final class SystemSettingsHelper: ObservableObject {
+@MainActor final class SystemSettingsHelper {
     private static let settingsBundle = "com.apple.systempreferences"
     private var panel: NSPanel?
     private var text: String?
@@ -20,14 +20,16 @@ import BoxCopCore
         tracking = Task { [weak self] in
             while !Task.isCancelled {
                 self?.position()
-                do { try await Task.sleep(nanoseconds: 200_000_000) } catch { return }
+                do { try await Task.sleep(for: .milliseconds(200)) } catch { return }
             }
         }
     }
 
     func stop() {
-        tracking?.cancel(); tracking = nil
-        panel?.orderOut(nil); panel = nil
+        tracking?.cancel()
+        tracking = nil
+        panel?.orderOut(nil)
+        panel = nil
         text = nil
     }
 

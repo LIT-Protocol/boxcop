@@ -44,14 +44,15 @@ public struct CredentialBlockEvent: Codable, Identifiable, Sendable {
 
 public enum CredentialAgentIdentity {
     // Verified against installed Developer ID binaries. Keep both team AND ID.
+    private static let identities: Set<String> = [
+        "Q6L2SF6YDW:com.anthropic.claudefordesktop",
+        "Q6L2SF6YDW:com.anthropic.claude-code",
+        "2DC432GLL2:codex",
+        "VDXQ22DGB9:com.todesktop.230313mzl4w4u92"
+    ]
+
     public static func recognized(team: String, identifier: String, flags: UInt32) -> Bool {
-        let identities: Set<String> = [
-            "Q6L2SF6YDW:com.anthropic.claudefordesktop",
-            "Q6L2SF6YDW:com.anthropic.claude-code",
-            "2DC432GLL2:codex",
-            "VDXQ22DGB9:com.todesktop.230313mzl4w4u92"
-        ]
         // CS_VALID and !CS_ADHOC from cs_blobs.h. Metadata must originate in ES.
-        return flags & 0x1 != 0 && flags & 0x2 == 0 && identities.contains(team + ":" + identifier)
+        flags & 0x1 != 0 && flags & 0x2 == 0 && identities.contains(team + ":" + identifier)
     }
 }

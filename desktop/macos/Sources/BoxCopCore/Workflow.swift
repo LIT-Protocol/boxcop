@@ -49,12 +49,18 @@ public struct WorkflowTimeline: Sendable {
                                 fields: [String: WorkflowField] = [:], relatedEventIDs: [String] = [], receivedAt: Date? = nil) -> String {
         let id = id ?? UUID().uuidString
         sequence += 1
-        events.append(WorkflowEvent(id: id, sessionID: sessionID, sequence: sequence, observedAt: at, receivedAt: receivedAt ?? Date(),
-                                    kind: kind, phase: phase, collector: collector, provenance: provenance,
-                                    bundleID: bundleID, pid: pid, windowTitle: windowTitle.map { String($0.prefix(512)) },
-                                    availability: availability, fields: fields, relatedEventIDs: Array(relatedEventIDs.prefix(16))))
-        onAppend?(events[events.count - 1])
-        if events.count > capacity { events.removeFirst(); dropped += 1 }
+        let event = WorkflowEvent(
+            id: id, sessionID: sessionID, sequence: sequence, observedAt: at, receivedAt: receivedAt ?? Date(),
+            kind: kind, phase: phase, collector: collector, provenance: provenance,
+            bundleID: bundleID, pid: pid, windowTitle: windowTitle.map { String($0.prefix(512)) },
+            availability: availability, fields: fields, relatedEventIDs: Array(relatedEventIDs.prefix(16))
+        )
+        events.append(event)
+        onAppend?(event)
+        if events.count > capacity {
+            events.removeFirst()
+            dropped += 1
+        }
         return id
     }
     public func exportData(synthetic: Bool = false) throws -> Data {

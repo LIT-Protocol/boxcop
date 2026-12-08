@@ -123,12 +123,6 @@ struct NeedsYouItem: Identifiable {
     private let scriptNotice = InterventionNotice()
     private let settingsHelper = SystemSettingsHelper()
     private lazy var reviewer = WorkflowReviewClient()
-    private var timeline = WorkflowTimeline(capacity: 1000)
-    /// Timeline observation id to Events row id, for findings that cite an observation.
-    private var timelineIDs: [String: String] = [:]
-    private var timelineSeen = Set<String>()
-    private var networkImporter = NetworkWorkflowImporter()
-    private var journal: WorkflowJournal?
     private var packageEnable: Task<Void, Never>?
 
     init(defaults: UserDefaults = .standard, preview: Bool = false, capabilities: Capabilities? = nil) {
@@ -252,7 +246,9 @@ struct NeedsYouItem: Identifiable {
         }
     }
     func showEvent(_ id: String) {
-        eventFilter = EventFilter(); selectedEventID = id; page = .events
+        eventFilter = EventFilter()
+        selectedEventID = id
+        page = .events
         showWindow()
     }
 
@@ -276,7 +272,7 @@ struct NeedsYouItem: Identifiable {
         timer = Task { [weak self] in
             while !Task.isCancelled {
                 await self?.tick()
-                do { try await Task.sleep(nanoseconds: 3_000_000_000) } catch { return }
+                do { try await Task.sleep(for: .seconds(3)) } catch { return }
             }
         }
         if onboardingPresented { showWindow() }
@@ -297,19 +293,21 @@ struct NeedsYouItem: Identifiable {
     }
 
     func stopAndWait() async {
-        timer?.cancel(); settingsHelper.stop()
+        timer?.cancel()
+        settingsHelper.stop()
         epoch &+= 1
-        let engine = client; client = nil
+        let engine = client
+        client = nil
         if capabilities.triageRuntime { await reviewer.stopAndWait() }
         await engine?.stop()
-        await journal?.flush()
     }
 
     // MARK: Engine
 
     private func startEngine() {
         guard !preview, capabilities.engine, client == nil else { return }
-        epoch &+= 1; let expected = epoch
+        epoch &+= 1
+        let expected = epoch
         let engine = EngineClient(requestTimeout: 5, onFailure: { [weak self] failure in
             Task { @MainActor [weak self] in
                 guard let self, self.epoch == expected else { return }
@@ -335,9 +333,12 @@ struct NeedsYouItem: Identifiable {
         }
     }
     private func engineFailed(_ failure: EngineFailure) {
-        let engine = client; client = nil
-        epoch &+= 1; let expected = epoch
-        packageStatus = nil; scriptStatus = nil
+        let engine = client
+        client = nil
+        epoch &+= 1
+        let expected = epoch
+        packageStatus = nil
+        scriptStatus = nil
         NSLog("BoxCop engine failure: %@", failure.rawValue)
         guard let delay = recovery.nextDelay(for: failure, at: ProcessInfo.processInfo.systemUptime) else {
             engineState = .failed(failure.description)
@@ -347,16 +348,22 @@ struct NeedsYouItem: Identifiable {
         engineState = .restarting
         Task { [weak self] in
             await engine?.stop()
-            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            try? await Task.sleep(for: .seconds(delay))
             guard let self, self.epoch == expected else { return }
             self.startEngine()
         }
     }
+
     func restartEngine() {
         recovery = MonitoringRecovery()
-        let engine = client; client = nil; epoch &+= 1
+        let engine = client
+        client = nil
+        epoch &+= 1
         engineState = .stopped
-        Task { await engine?.stop(); startEngine() }
+        Task {
+            await engine?.stop()
+            startEngine()
+        }
     }
     private func request(_ command: EngineCommand) async -> EngineResult? {
         guard let client, engineState == .running else { return nil }
@@ -394,7 +401,7 @@ struct NeedsYouItem: Identifiable {
                     if case let .packageProtection(enabled)? = await self.request(.packageProtection(.enable)) { self.packageStatus = enabled }
                     return
                 }
-                try? await Task.sleep(nanoseconds: 250_000_000)
+                try? await Task.sleep(for: .milliseconds(250))
             }
         }
     }
@@ -551,10 +558,6 @@ struct NeedsYouItem: Identifiable {
 
     // MARK: Agent hooks
 
-    func refreshAgents() async {
-        guard !preview, !busyLayers.contains(.agentChecks) else { return }
-        if let snapshot = await HostAgents.refresh(.status) { agents = snapshot.connections; agentsLoaded = true }
-    }
     func changeHooks(_ mode: HostAgents.Mode) {
         guard !preview, !busyLayers.contains(.agentChecks) else { return }
         busyLayers.insert(.agentChecks)
@@ -693,47 +696,6 @@ struct NeedsYouItem: Identifiable {
             case nil: modelMessage = "The model could not be removed because the engine did not answer. Try again."
             }
             refreshModel()
-        }
-    }
-
-    /// The timeline holds network history and engine security events only.
-    private func runTriage() async {
-        guard !preview, triageEnabled, capabilities.engine, capabilities.triageRuntime, !paused else { return }
-        if journal == nil, let created = try? WorkflowJournal(directory: EngineTools.dataDirectory.appendingPathComponent("workflows")) {
-            journal = created
-            timeline.onAppend = { created.append($0) }
-        }
-        // Engine decisions go in under `engine:<event id>`, the id of their Events row, so a finding that cites one lands on that row.
-        for event in securityEvents.reversed() where timelineSeen.insert(event.id).inserted {
-            if let id = EngineObservation.append(event, to: &timeline) { timelineIDs[id] = id }
-        }
-        var networkState = "disabled_or_unavailable"
-        if network.setupReady {
-            // Bounded catch-up per poll; the cursor continues through retained history on the next one.
-            for _ in 0..<4 {
-                guard let reply = await NetworkServiceClient.send("network-workflow " + (networkImporter.cursor?.uuidString ?? "start")),
-                      let page = try? JSONDecoder().decode(NetworkWorkflowPage.self, from: Data(reply.utf8)) else { networkState = "unavailable"; break }
-                let before = timeline.events.count
-                networkImporter.ingest(page, into: &timeline)
-                for event in timeline.events.suffix(max(0, timeline.events.count - before)) {
-                    if let row = EngineObservation.rowID(for: event) { timelineIDs[event.id] = row }
-                }
-                networkState = page.cursorExpired || page.loggingDropped > 0 || page.writeFailures > 0 ? "incomplete" : page.hasMore ? "catching_up" : "active"
-                if !page.hasMore { break }
-            }
-        }
-        if timelineIDs.count > 4000 {
-            let live = Set(timeline.events.map(\.id))
-            timelineIDs = timelineIDs.filter { live.contains($0.key) }
-        }
-        if timelineSeen.count > 4000 { timelineSeen.formIntersection(Set(securityEvents.map(\.id))) }
-        let sources = [WorkflowSourceState("engine", engineState == .running ? "active" : "unavailable", "Install gate, containment and agent action decisions"),
-                       WorkflowSourceState("network", networkState, "New connections recorded by the network extension")]
-        reviewer.submit(WorkflowContext.build(from: timeline, sources: sources)) { [weak self] message, judgment in
-            guard let self, self.triageEnabled else { return }
-            self.triageMessage = message
-            self.judgment = judgment
-            if let result = judgment?.result { self.explanations = EngineObservation.explanations(result.findings, rows: self.timelineIDs) }
         }
     }
 
@@ -896,7 +858,7 @@ struct NeedsYouItem: Identifiable {
             }
         }
         _ = NSApp.setActivationPolicy(.regular)
-        NSApp.activate(ignoringOtherApps: true)
+        NSApp.activate()
         window?.makeKeyAndOrderFront(nil)
     }
 }

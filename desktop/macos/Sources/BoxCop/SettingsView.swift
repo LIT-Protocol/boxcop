@@ -32,7 +32,11 @@ struct SettingsView: View {
                 actionRow(model.paused ? "Protection is paused" : "Pause protection",
                           model.paused ? "Package checks, containment, threat blocking and credential protection are off."
                                        : "Turns off package checks, containment, threat blocking and credential protection until you resume.") {
-                    Button(model.paused ? "Resume" : "Pause") { if model.paused { model.resume() } else { model.pause() } }.buttonStyle(model.paused ? AnyButtonStyle(.primary) : AnyButtonStyle(.quiet))
+                    if model.paused {
+                        Button("Resume") { model.resume() }.buttonStyle(.primary)
+                    } else {
+                        Button("Pause") { model.pause() }.buttonStyle(.quiet)
+                    }
                 }
                 RowDivider()
                 actionRow("Remove BoxCop's integrations", model.removalMessage.isEmpty
@@ -123,12 +127,5 @@ private struct UpdateRow: View {
         }
         .padding(.horizontal, 12).padding(.vertical, 8)
     }
-}
-
-/// Lets one call site pick between two button styles.
-struct AnyButtonStyle: ButtonStyle {
-    private let body: (Configuration) -> AnyView
-    init<Style: ButtonStyle>(_ style: Style) { body = { AnyView(style.makeBody(configuration: $0)) } }
-    func makeBody(configuration: Configuration) -> some View { body(configuration) }
 }
 #endif

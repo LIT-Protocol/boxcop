@@ -43,6 +43,10 @@ var activityService: NetworkActivityService?
 let threatProtection = NetworkThreatProtection()
 NEProvider.startSystemExtensionMode()
 do {
-    let service = try NetworkActivityService(); try service.start(); activityService = service
-} catch { fputs("BoxCop network activity service unavailable; threat-host blocking remains independent.\n", stderr) }
+    let service = try NetworkActivityService()
+    try service.start()
+    activityService = service
+} catch {
+    fputs("BoxCop network activity service unavailable; threat-host blocking remains independent.\n", stderr)
+}
 dispatchMain()

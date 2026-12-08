@@ -69,58 +69,68 @@ enum NetworkSetupPhase: Equatable { case idle, extensionApproval, filterApproval
                 manager.isEnabled = false
                 try await manager.saveToPreferences()
             }
-        } catch { update("Could not disable the filter; services were not removed. Disable BoxCop in System Settings first."); return false }
-        for identifier in [NetworkFilterControl.identifier] {
-            guard continuation == nil else { return false }
-            let success = await withCheckedContinuation { continuation in
-                self.continuation = continuation
-                let request = OSSystemExtensionRequest.deactivationRequest(forExtensionWithIdentifier: identifier, queue: .main)
-                request.delegate = self; OSSystemExtensionManager.shared.submitRequest(request)
-            }
-            if !success { return false }
+        } catch {
+            update("Could not disable the filter; services were not removed. Disable BoxCop in System Settings first.")
+            return false
         }
+        guard continuation == nil else { return false }
+        let success = await withCheckedContinuation { continuation in
+            self.continuation = continuation
+            let request = OSSystemExtensionRequest.deactivationRequest(forExtensionWithIdentifier: NetworkFilterControl.identifier, queue: .main)
+            request.delegate = self
+            OSSystemExtensionManager.shared.submitRequest(request)
+        }
+        guard success else { return false }
         update("Network and credential protection removed. Connection history and blocking preferences were retained.")
         return true
     }
+
     nonisolated func requestNeedsUserApproval(_ request: OSSystemExtensionRequest) {
         Task { @MainActor in
-        if #available(macOS 15, *) {
-            update("Approve BoxCop in System Settings → General → Login Items & Extensions → Network Extensions.")
-        } else {
-            update("Approve BoxCop in System Settings → Privacy & Security, then return here.")
-        }
-        phaseChanged(.extensionApproval)
-        openApprovalSettings()
+            if #available(macOS 15, *) {
+                update("Approve BoxCop in System Settings → General → Login Items & Extensions → Network Extensions.")
+            } else {
+                update("Approve BoxCop in System Settings → Privacy & Security, then return here.")
+            }
+            phaseChanged(.extensionApproval)
+            openApprovalSettings()
         }
     }
+
     func openApprovalSettings() {
         let pane: String
         if #available(macOS 15, *) { pane = "com.apple.LoginItems-Settings.extension" } else { pane = "com.apple.preference.security?General" }
         if let url = URL(string: "x-apple.systempreferences:" + pane) { NSWorkspace.shared.open(url) }
     }
+
     nonisolated func request(_ request: OSSystemExtensionRequest, actionForReplacingExtension existing: OSSystemExtensionProperties, withExtension ext: OSSystemExtensionProperties) -> OSSystemExtensionRequest.ReplacementAction { .replace }
+
     nonisolated func request(_ request: OSSystemExtensionRequest, didFinishWithResult result: OSSystemExtensionRequest.Result) {
         Task { @MainActor in
-        if result != .completed { activationFailure = "macOS requires a restart to finish this change." }
-        update(activationFailure ?? "")
-        finish(result == .completed)
+            if result != .completed { activationFailure = "macOS requires a restart to finish this change." }
+            update(activationFailure ?? "")
+            finish(result == .completed)
         }
     }
+
     nonisolated func request(_ request: OSSystemExtensionRequest, didFailWithError error: Error) {
         Task { @MainActor in
-        let error = error as NSError
-        if error.domain == OSSystemExtensionErrorDomain && error.code == OSSystemExtensionError.Code.validationFailed.rawValue {
-            let reason = "macOS rejected the network extension’s bundle. Install an updated BoxCop build; changing permissions will not fix this validation error. (Code 9)"
-            activationFailure = reason
-            update(reason)
-        } else {
-            update("System extension request failed (\(error.domain), \(error.code)). Check macOS approval and retry.")
-        }
-        finish(false)
+            let error = error as NSError
+            if error.domain == OSSystemExtensionErrorDomain && error.code == OSSystemExtensionError.Code.validationFailed.rawValue {
+                let reason = "macOS rejected the network extension’s bundle. Install an updated BoxCop build; changing permissions will not fix this validation error. (Code 9)"
+                activationFailure = reason
+                update(reason)
+            } else {
+                update("System extension request failed (\(error.domain), \(error.code)). Check macOS approval and retry.")
+            }
+            finish(false)
         }
     }
+
     private func finish(_ success: Bool) {
-        let pending = continuation; continuation = nil; pending?.resume(returning: success)
+        let pending = continuation
+        continuation = nil
+        pending?.resume(returning: success)
     }
 }
 /// Read-only status requests never activate an extension or prompt for approval.

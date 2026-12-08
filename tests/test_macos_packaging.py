@@ -109,6 +109,9 @@ def test_package_channel_defaults_to_official_feed_and_supports_custom_pin(tmp_p
     default = json.loads((tmp_path / 'channel.json').read_text())
     assert default['url'] == 'https://raw.githubusercontent.com/LIT-Protocol/boxcop/package-feed-v2/policy.json'
     assert len(base64.b64decode(default['public_key'], validate=True)) == 32
+    # The official channel names the keys it replaces, so pinned Macs can move to the new one.
+    assert default['retired_public_keys'] == ['hlaVp1ISRqO9I8oYIeY6vbw7BnnZOveFOwidMh67iOE=']
+    assert default['public_key'] not in default['retired_public_keys']
     monkeypatch.setenv('BOXCOP_PACKAGE_FEED_URL', 'https://feed.example/v1/policy.json')
     with pytest.raises(builder.BuildError):
         builder.prepare_package_channel(tmp_path)
@@ -119,6 +122,13 @@ def test_package_channel_defaults_to_official_feed_and_supports_custom_pin(tmp_p
     channel = json.loads(channel_path.read_text())
     assert channel['public_key'] == public
     assert set(channel) == {'schema', 'url', 'public_key', 'minimum_sequence'}
+    retired = base64.b64encode(b'r' * 32).decode()
+    monkeypatch.setenv('BOXCOP_PACKAGE_FEED_RETIRED_PUBLIC_KEYS_BASE64', retired)
+    assert json.loads(builder.prepare_package_channel(tmp_path).read_text())['retired_public_keys'] == [retired]
+    for bad in (public, 'not-base64', base64.b64encode(b'short').decode()):
+        monkeypatch.setenv('BOXCOP_PACKAGE_FEED_RETIRED_PUBLIC_KEYS_BASE64', bad)
+        with pytest.raises(builder.BuildError):
+            builder.prepare_package_channel(tmp_path)
 
 
 def test_timestamp_retry_never_downgrades_signing_or_swallows_failure(monkeypatch):

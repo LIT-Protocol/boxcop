@@ -149,7 +149,9 @@ Settings → Secrets and variables → Actions → Variables:
 | `BOXCOP_UPDATE_PUBLIC_KEY` | The public half of `BOXCOP_SPARKLE_PRIVATE_KEY` |
 
 Optional: `BOXCOP_PACKAGE_FEED_URL`, `BOXCOP_PACKAGE_FEED_PUBLIC_KEY_BASE64` and
-`BOXCOP_PACKAGE_FEED_MINIMUM_SEQUENCE` override the default package feed.
+`BOXCOP_PACKAGE_FEED_MINIMUM_SEQUENCE` override the default package feed;
+`BOXCOP_PACKAGE_FEED_RETIRED_PUBLIC_KEYS_BASE64` names older keys of a custom feed
+that the new key replaces.
 
 [ci-signing.md](ci-signing.md) explains how the workflow handles the signing
 secrets.

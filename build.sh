@@ -27,6 +27,7 @@ Optional environment variables:
   BOXCOP_PACKAGE_FEED_URL                 Override the official signed package malware feed
   BOXCOP_PACKAGE_FEED_PUBLIC_KEY_BASE64   Ed25519 key that feed is verified with
   BOXCOP_PACKAGE_FEED_MINIMUM_SEQUENCE    Lowest feed sequence this build accepts (default: 1)
+  BOXCOP_PACKAGE_FEED_RETIRED_PUBLIC_KEYS_BASE64  Space-separated older keys of a custom feed that this key replaces
   BOXCOP_UPDATE_FEED_URL   Sparkle appcast URL. Unset (default): the build has no in-app updates
   BOXCOP_UPDATE_PUBLIC_KEY Ed25519 public key for that appcast; required with the URL
 
@@ -96,6 +97,7 @@ done
 export BOXCOP_PACKAGE_FEED_URL="${BOXCOP_PACKAGE_FEED_URL:-}"
 export BOXCOP_PACKAGE_FEED_PUBLIC_KEY_BASE64="${BOXCOP_PACKAGE_FEED_PUBLIC_KEY_BASE64:-}"
 export BOXCOP_PACKAGE_FEED_MINIMUM_SEQUENCE="${BOXCOP_PACKAGE_FEED_MINIMUM_SEQUENCE:-1}"
+export BOXCOP_PACKAGE_FEED_RETIRED_PUBLIC_KEYS_BASE64="${BOXCOP_PACKAGE_FEED_RETIRED_PUBLIC_KEYS_BASE64:-}"
 
 output="${1:-$HOME/Downloads/BoxCop-${channel}-$(date +%Y%m%d-%H%M%S)}"
 printf 'Building current source: %s\nDistribution output: %s\n' "$repo_root" "$output"

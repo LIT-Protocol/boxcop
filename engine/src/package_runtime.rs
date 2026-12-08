@@ -3,7 +3,9 @@
 use crate::event_log::EventLog;
 use crate::fs_util::{atomic_write, home_dir, private_directory};
 use crate::local_package_policy::state_directory;
-use crate::package_channel::{bootstrap_store, bundled_channel};
+use crate::package_channel::{
+    bootstrap_store, bundled_channel, retired_public_keys, rotate_store, KEY_MISMATCH,
+};
 use crate::package_exceptions::{normalize_release, ExceptionError, Exceptions};
 use crate::package_intelligence::PolicyStore;
 use crate::package_proxy::{is_self_test, refresh, Firewall, RegistryServer, UpstreamClient};
@@ -268,12 +270,20 @@ impl PackageRuntime {
             .decode(channel["public_key"].as_str().unwrap_or(""))
             .map_err(|_| "Invalid package feed public key".to_string())?;
         let pin = self.directory.join("public.key");
+        let mut rotated = None;
         if pin.exists() {
             let existing = fs::read(&pin).map_err(|e| e.to_string())?;
             if existing != public {
-                return Err(
-                    "Package signing key changed; explicit key rotation is required".into(),
-                );
+                if !retired_public_keys(channel).contains(&existing) {
+                    return Err(KEY_MISMATCH.into());
+                }
+                // This build replaces the key this Mac was pinned to.
+                self.state.lock().unwrap().message =
+                    "Moving to the new malware list signing key…".to_string();
+                rotated = Some(Arc::new(RwLock::new(rotate_store(
+                    channel,
+                    &self.directory,
+                )?)));
             }
         }
         if self.state.lock().unwrap().server.is_some() {
@@ -281,7 +291,7 @@ impl PackageRuntime {
             return Ok(());
         }
         private_directory(&self.directory).map_err(|e| e.to_string())?;
-        let existing_store = self.state.lock().unwrap().store.clone();
+        let existing_store = rotated.or_else(|| self.state.lock().unwrap().store.clone());
         let mut store = match existing_store {
             Some(s) => s,
             None => Arc::new(RwLock::new(PolicyStore::open(

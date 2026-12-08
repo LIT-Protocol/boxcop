@@ -25,9 +25,15 @@ Then open <http://localhost:8000>.
 
 ## Deploy
 
-Nothing is deployed yet. Any static host works (GitHub Pages, Cloudflare Pages, Netlify,
-S3 or a plain web server). Upload the contents of this directory as they are; the site
-works at a domain root or in a subdirectory.
+GitHub Pages serves this directory at <https://boxcop.litprotocol.com/>.
+Changes to `website/` or the [deployment workflow](../.github/workflows/pages.yml)
+publish when merged to `main`. To redeploy the same revision, run **Deploy
+website to GitHub Pages** from the Actions tab on `main`.
+
+In **Settings → Pages**, use **GitHub Actions** as the source and
+`boxcop.litprotocol.com` as the custom domain. In the `litprotocol.com` DNS
+zone, point the `boxcop` CNAME to `lit-protocol.github.io`. Enable **Enforce
+HTTPS** once GitHub provisions the certificate.
 
 ## Editing rules
 

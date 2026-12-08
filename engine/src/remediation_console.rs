@@ -8,7 +8,7 @@ use serde_json::json;
 use std::ffi::{CStr, CString};
 use std::fs::File;
 use std::io::Write;
-use std::os::fd::{AsRawFd, FromRawFd, RawFd};
+use std::os::fd::{AsRawFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
@@ -226,8 +226,7 @@ impl ConsoleLog {
                 0o600,
             )
             .map_err(|e| e.to_string())?;
-            let mut file = unsafe { File::from_raw_fd(out_fd.as_raw_fd()) };
-            std::mem::forget(out_fd);
+            let mut file = File::from(out_fd);
             file.write_all(&data).map_err(|e| e.to_string())?;
             drop(file);
             let rc = unsafe {

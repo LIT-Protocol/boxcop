@@ -1,74 +1,76 @@
 # Roadmap
 
-This roadmap describes the next steps for BoxCop. [layers.md](layers.md) describes the current
-state of each layer.
+This roadmap describes the next steps for BoxCop. [layers.md](layers.md)
+describes the current state of each layer, [threat-model.md](threat-model.md)
+describes the trust boundaries, and [security-audit.md](security-audit.md)
+tracks open security and engineering findings.
 
-**Priority order:** distinctive prevention, then experience, then supporting
-features, then breadth for organizations.
+**Priority order:** distinctive prevention, then developer experience, then
+broader ecosystem coverage, then optional team workflows.
 
 ## Steps
 
-1. **Generalize containment.** The engine can already run one command contained
-   (`boxcop-engine --contain`), using the same sandbox and allowlist proxy as npm
-   install scripts. Next is applying it automatically to agent-written scripts,
-   downloaded executables and MCP servers. Use sandbox-runtime and nono as the
-   reference for scope.
-2. **Finish the install gate.** Minimum release age, pip and uv routing in the
-   app, wider skill checks, and local discovery of MCP servers.
-3. **Wire triage to enforcement.** First-seen signals, contain-by-default for new
-   code, model explanations and proposed exceptions. The model may only tighten.
-4. **Strengthen outbound control.** Per-app rules, threat-list updates between
-   releases, and secret detection for contained processes (the Pipelock approach).
-5. **Broaden machine health.** OSV matching, Electron and Chromium runtime checks,
-   a plaintext-secret scan.
-6. **Cover desktop agents.** Claude Cowork and the ChatGPT and Codex apps, where
-   hooks or process identity allow.
-7. **Open the project.** BoxCop is GPL-3.0-or-later and developed in public.
-   Still owed: a written threat model and reproducible demos. The disclosure
-   process is in [SECURITY.md](../SECURITY.md).
-8. **A control plane for organizations**, when organizations ask for it: central
-   policy and exceptions, fleet status, audit export. BoxCop has none of this today.
+1. **Harden containment and generalize it.** Switch the `sandbox-exec` profile
+   from default-allow to a write allowlist (package directory, cache, temp), and
+   extend automatic containment beyond npm install scripts to pnpm, Yarn, Bun,
+   Python installers, agent-written scripts, downloaded executables, and MCP
+   servers. Use sandbox-runtime and nono as the reference for scope.
+2. **Finish the install gate.** Minimum release age (cooldown window for new
+   releases), first-class app routing for pip, uv, Yarn, Bun, and Cargo,
+   conditional HTTP requests (`ETag`) for feed refreshes, two-source
+   corroboration / top-package safeguards, wider skill checks, and local
+   discovery of MCP servers.
+3. **Expand Endpoint Security coverage.** Subscribe to `AUTH_CLONE`,
+   `AUTH_RENAME`, `AUTH_LINK`, `AUTH_EXCHANGEDATA`, and `AUTH_COPYFILE`
+   alongside `AUTH_OPEN`; mute uninteresting system paths/processes; add
+   execution and persistence protection (`AUTH_EXEC`, shell profiles,
+   `LaunchAgents`); improve temporary exceptions so retried short-lived commands
+   (`git`, `ssh`) do not immediately re-block; validate live interactive
+   workflows across all recognized agents.
+4. **Strengthen outbound control.** Subdomain/wildcard matching, per-app rules
+   keyed to code-signing identity, out-of-band threat-list updates between app
+   releases, and restricting connection-history reads to the signed app.
+5. **Broaden machine health.** General OSV vulnerability matching alongside
+   reviewed advisories, embedded Electron/Chromium/Tauri runtime checks, and a
+   local plaintext-secret scan.
+6. **Local hardening & publisher integrity.** Replace fixed unauthenticated
+   localhost ports (`8794`/`8795`) with authenticated or ephemeral bindings, and
+   hash-chain unsigned publisher cache state on `package-feed-v2` against the
+   last signed feed.
+7. **Optional team workflows**, if enough individual users and teams ask for it:
+   shared policy bundles and allowlists, lightweight posture visibility, and
+   audit export designed for high-trust engineering teams (not invasive MDM).
+   BoxCop has none of this today; individual use stays free and GPL-3.0.
 
 ## Owed on what exists
 
 - Run install script protection in a signed build at scale, verify its
   per-package host list, and test more escape routes.
 - Give BoxCop its own bundle identifiers and provisioning profiles. It currently
-  keeps `local.sentinel.endpoint` because the profiles we hold are bound to it.
-- Host a public signed package malware feed. Builders currently configure their own.
-- Accept smart triage in the VM lab. It has not passed an acceptance run; see
-  [vm-lab.md](vm-lab.md).
-- Set up an update feed. Builds have no in-app updates until one is configured;
-  see [releasing.md](releasing.md).
-
-## What we need to validate
-
-1. People will install another security app for this, including people who are
-   not developers.
-2. One assembled app beats installing the individual tools, and beats Aikido for
-   individuals.
-3. Contain-by-default for new code does not break ordinary work.
-4. A small local model is accurate enough to triage. If it is not, whether users
-   accept a connected one.
-5. Seatbelt (`sandbox-exec`), which Apple has deprecated, remains a workable base
-   for containment.
-6. Organizations will pay for central management.
+  keeps `local.sentinel.endpoint` because the approved Developer ID and Endpoint
+  Security profiles are bound to it.
+- Reproducible demo scripts for each layer alongside the built-in
+  `npm install boxcop-test-malware` check.
 
 ## Risks
 
-- **Scope.** Six layers is a lot. Integration quality matters more than layer count.
-- **Maintenance load.** We own every layer, and the reference tools keep moving.
+- **Scope.** Five layers is a lot. Integration quality and staying out of the
+  developer's way matter more than layer count.
+- **Maintenance load.** We own every layer, and package managers and coding
+  agents keep moving.
 - **Porting carelessly.** BoxCop is GPL-3.0-or-later. Copying source from an
-  AGPL or source-available tool would put terms on our code that the GPL does not allow. See the porting rule in [layers.md](layers.md).
-- **The macOS boundary.** Without the Endpoint Security entitlement, containment
-  covers only what we launch or route, not everything on the machine.
-- **Model mistakes.** A wrong model verdict must never be able to open a hole.
+  AGPL or source-available tool would put terms on our code that the GPL does
+  not allow. See the porting rule in [layers.md](layers.md).
+- **Deprecated OS primitives.** Seatbelt (`sandbox-exec`) is deprecated by
+  Apple; Endpoint Security covers file/exec boundaries, while network
+  containment needs a long-term path if Seatbelt is eventually removed.
 - **Trust.** A security app that touches networking and package managers can
-  break workflows or add vulnerabilities of its own.
+  break workflows or add vulnerabilities of its own. Every new egress path or
+  relaxation must stay reviewable and tested.
 
 ## Decision rule
 
 Before building a feature, ask whether it prevents a meaningful risk, helps
 someone understand or fix one, or makes existing protection much easier to use.
-Before designing a protection from scratch, check how the reference tools already
-solve it. Do not advertise what does not work yet.
+Before designing a protection from scratch, check how open-source reference
+tools solve it. Do not advertise what does not work yet.

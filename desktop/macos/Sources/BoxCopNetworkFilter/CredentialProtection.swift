@@ -59,8 +59,9 @@ final class CredentialProtection {
         endpwent()
         guard !homes.isEmpty else { state = .init(state: "unavailable", detail: "Could not discover account home directories."); return }
         do {
-            client = try CredentialSecurityClient(homeDirectories: Array(homes))
-            state = client!.status()
+            let created = try CredentialSecurityClient(homeDirectories: Array(homes))
+            client = created
+            state = created.status()
         } catch CredentialSecurityClient.StartError.create(let result) where result == ES_NEW_CLIENT_RESULT_ERR_NOT_PERMITTED {
             state = .init(state: "needsPermission", detail: "Allow BoxCop Network Filter in Full Disk Access, then refresh. Restart agents after protection starts.")
         } catch CredentialSecurityClient.StartError.create(let result) where result == ES_NEW_CLIENT_RESULT_ERR_NOT_ENTITLED {

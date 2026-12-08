@@ -1,7 +1,4 @@
 //! Core rules, classification, redaction, retention, command heuristics, and store invariants.
-//! Covers test_core, test_detector_regressions, test_command_context, test_incident_gaps,
-//! test_retention, test_beta_interventions, test_clock_retention, test_metadata_copies,
-//! test_provenance, and test_classification_pipeline.
 
 use boxcop_engine::classification::ContentClassifier;
 use boxcop_engine::classifier_usage::{empty_counts, ClassifierUsage, QWEN_BACKEND};

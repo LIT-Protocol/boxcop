@@ -370,8 +370,7 @@ pub fn shlex_tokenize(
                     current.push(c);
                 }
             } else {
-                // Double quote: backslash escapes only ", \, $, `, \n in POSIX,
-                // wait: Python shlex escapes only `"`, `\` inside double quotes!
+                // Inside double quotes, backslash escapes only `"` and `\`.
                 if c == '\\' {
                     match chars.peek().copied() {
                         Some('"') | Some('\\') => {

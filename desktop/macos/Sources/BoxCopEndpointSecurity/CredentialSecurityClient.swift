@@ -14,6 +14,7 @@ public final class CredentialSecurityClient {
     private var report = CredentialProtectionStatus(state: "active", detail: "Protecting recognized signed agents and tracked descendants. Restart agents after enabling protection.")
     private var tracker = CredentialProcessTracker()
     private var sequence: UInt64?
+    private var degradedRecorded = false
     private var exceptions = CredentialExceptions()
     private let homes: [String]
     private var fileIndex: [CredentialFileID: String]
@@ -84,12 +85,26 @@ public final class CredentialSecurityClient {
             tracker.exit(token: token(message.process.pointee.audit_token))
         case ES_EVENT_TYPE_AUTH_OPEN:
             let event = message.event.open
+            let scoped = current == .agent || current == .installer
+            let reads = event.fflag & Int32(FREAD) != 0
+            // Fast path: non-agent or write-only opens skip path decoding, policy evaluation, and locking.
+            if !scoped || !reads {
+                let result = es_respond_flags_result(client, pointer, UInt32.max, false)
+                if result != ES_RESPOND_RESULT_SUCCESS {
+                    lock.lock()
+                    report.responseFailures &+= 1
+                    markDegradedLocked()
+                    lock.unlock()
+                    degradedRecorded = true
+                }
+                break
+            }
             let file = event.file.pointee
             var decision = policy.evaluate(path: text(file.path), truncated: file.path_truncated,
-                                           reads: event.fflag & Int32(FREAD) != 0, scope: current)
+                                           reads: true, scope: current)
             let access = CredentialExceptions.Access(process: token(message.process.pointee.audit_token), device: file.stat.st_dev, inode: file.stat.st_ino)
             lock.lock()
-            if current == .agent, event.fflag & Int32(FREAD) != 0, let category = fileIndex[CredentialFileID(file.stat)] {
+            if current == .agent, let category = fileIndex[CredentialFileID(file.stat)] {
                 decision = .deny(category)
             }
             if exceptions.allows(access) { decision = .allow }
@@ -99,8 +114,17 @@ public final class CredentialSecurityClient {
             // Respond before taking the reporting lock. No I/O, inference or IPC.
             let result = es_respond_flags_result(client, pointer, flags, false)
             lock.lock()
-            if result != ES_RESPOND_RESULT_SUCCESS { report.responseFailures &+= 1 }
-            if case .unresolvedPath = decision { report.unresolved &+= 1; report.lastUnresolvedPath = String(text(file.path).prefix(1024)) }
+            if result != ES_RESPOND_RESULT_SUCCESS {
+                report.responseFailures &+= 1
+                markDegradedLocked()
+                degradedRecorded = true
+            }
+            if case .unresolvedPath = decision {
+                report.unresolved &+= 1
+                report.lastUnresolvedPath = String(text(file.path).prefix(1024))
+                markDegradedLocked()
+                degradedRecorded = true
+            }
             if case let .deny(category) = decision, result == ES_RESPOND_RESULT_SUCCESS {
                 report.blocked &+= 1
                 let event = CredentialBlockEvent(process: String(text(message.process.pointee.executable.pointee.path).suffix(512)), credential: category)
@@ -111,11 +135,16 @@ public final class CredentialSecurityClient {
             lock.unlock()
         default: break
         }
-        if tracker.degraded || report.responseFailures > 0 || report.unresolved > 0 {
-            lock.lock(); report.state = "degraded"
-            report.detail = "Some events or paths could not be handled reliably. Coverage is incomplete. Turn protection off and on, then restart agents."
+        if tracker.degraded && !degradedRecorded {
+            lock.lock()
+            markDegradedLocked()
             lock.unlock()
+            degradedRecorded = true
         }
+    }
+    private func markDegradedLocked() {
+        report.state = "degraded"
+        report.detail = "Some events or paths could not be handled reliably. Coverage is incomplete. Turn protection off and on, then restart agents."
     }
     deinit { stop() }
 }

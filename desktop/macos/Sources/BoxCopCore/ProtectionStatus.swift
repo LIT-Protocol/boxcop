@@ -32,7 +32,7 @@ public enum LayerID: String, CaseIterable, Codable, Sendable, Identifiable {
         case .smartTriage: return "A local AI model explains what was blocked and why. Nothing leaves your Mac."
         }
     }
-    /// Layers 1 to 4 stop something. Machine health reports and smart triage explains.
+    /// Enforcing layers actively block. Machine health reports and smart triage explains.
     public var enforces: Bool { self != .machineHealth && self != .smartTriage }
 }
 
@@ -229,7 +229,7 @@ public struct ProtectionSummary: Equatable, Sendable {
             overall = .notProtected
             sentence = layers.contains { $0.state == .working } ? Self.gaps(layers) : "Nothing is enforcing yet. Turn on a layer below."
         } else if enforcingOn.count == enforcing.count && !layers.contains(where: { $0.state == .needsSetup }) {
-            // Layers 1 to 4 are all enforcing and nothing that was turned on is waiting.
+            // All shipped enforcing layers are active and nothing that was turned on is waiting.
             overall = .protected
             sentence = "Installs, scripts and connections are being checked."
         } else {
@@ -238,7 +238,7 @@ public struct ProtectionSummary: Equatable, Sendable {
         }
     }
 
-    /// True when at least one of layers 1 to 4 is enforcing.
+    /// True when at least one enforcing layer is active.
     public var anyEnforcing: Bool { layers.contains { $0.id.enforces && $0.state == .on } }
 
     static func gaps(_ layers: [LayerStatus]) -> String {
@@ -275,6 +275,6 @@ public struct StatusReport: Encodable, Equatable, Sendable {
         }
         return lines.joined(separator: "\n")
     }
-    /// 0 when at least one of layers 1 to 4 is enforcing, otherwise 1.
+    /// 0 when at least one enforcing layer is active, otherwise 1.
     public var exitCode: Int32 { layers.contains { $0.id.enforces && $0.state == .on } ? 0 : 1 }
 }

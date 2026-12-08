@@ -349,19 +349,20 @@ pub fn is_self_test(ecosystem: &str, name: &str) -> bool {
 }
 
 pub fn whole_package(verdicts: &[Value]) -> Value {
-    if verdicts.len() == 1 {
-        verdicts[0].clone()
-    } else {
-        let mut first = verdicts[0].clone();
-        if let Some(obj) = first.as_object_mut() {
-            obj.insert("version".into(), Value::Null);
+    match verdicts {
+        [] => Value::Null,
+        [only] => only.clone(),
+        [first, ..] => {
+            let mut copy = first.clone();
+            if let Some(obj) = copy.as_object_mut() {
+                obj.insert("version".into(), Value::Null);
+            }
+            copy
         }
-        first
     }
 }
 
-/// Parse PEP 427 wheel filename into `(normalized_name, canonical_version)` matching
-/// `packaging.utils.parse_wheel_filename`.
+/// Parse a PEP 427 wheel filename into `(normalized_name, canonical_version)`.
 pub fn parse_wheel_filename(filename: &str) -> Result<(String, String), String> {
     let stem = filename
         .strip_suffix(".whl")
@@ -372,9 +373,6 @@ pub fn parse_wheel_filename(filename: &str) -> Result<(String, String), String> 
     }
     let name_part = parts[0];
     let ver_part = parts[1];
-    if name_part.contains("__") {
-        // PEP 427 forbids double underscores in distribution name? Actually packaging checks canonicalize_name.
-    }
     if parts.len() == 6 {
         let build = parts[2];
         if build.is_empty() || !build.as_bytes()[0].is_ascii_digit() {

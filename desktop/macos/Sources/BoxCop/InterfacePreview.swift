@@ -12,37 +12,51 @@ import BoxCopCore
         _ = NSApplication.shared
         // Overlay scrollers, as in a real window, instead of always-visible tracks.
         UserDefaults.standard.set("WhenScrolling", forKey: "AppleShowScrollBars")
+        func showcase(_ kind: Fixtures.Kind) throws -> AppModel {
+            let model = try Fixtures.model(kind)
+            model.capabilities.version = "1.1.0"
+            // Show only active shipping layers in interface previews (agent hooks are disabled).
+            model.securityEvents.removeAll { $0.layer == .agentActions }
+            if kind == .protected || kind == .active {
+                var creds = CredentialProtectionStatus(state: "active", detail: "Protecting recognized signed agents and tracked descendants.")
+                creds.enabled = true
+                creds.blocked = 1
+                creds.events = [CredentialBlockEvent(process: "/Applications/Cursor.app/Contents/MacOS/Cursor", credential: "SSH private key")]
+                model.network.credentials = creds
+            }
+            return model
+        }
         func window(_ name: String, height: CGFloat = 600, _ make: () throws -> AppModel) throws {
             let model = try make()
             try render(MainView(model: model).overlay(alignment: .topLeading) { TrafficLights() }, name: name,
                        size: NSSize(width: 880, height: height), destination: destination)
         }
-        try window("onboarding") { let model = try Fixtures.model(.protected); model.onboardingPresented = true; return model }
-        try window("overview-protected") { try Fixtures.model(.protected) }
-        try window("overview-partly") { try Fixtures.model(.partly) }
-        try window("overview-not-protected") { try Fixtures.model(.notProtected) }
-        try window("overview-paused") { try Fixtures.model(.paused) }
+        try window("onboarding") { let model = try showcase(.protected); model.onboardingPresented = true; return model }
+        try window("overview-protected") { try showcase(.protected) }
+        try window("overview-partly") { try showcase(.partly) }
+        try window("overview-not-protected") { try showcase(.notProtected) }
+        try window("overview-paused") { try showcase(.paused) }
         try window("events") {
-            let model = try Fixtures.model(.active); model.page = .events; model.selectedEventID = "engine:evt-install"; return model
+            let model = try showcase(.active); model.page = .events; model.selectedEventID = "engine:evt-install"; return model
         }
         try window("events-network-block") {
-            let model = try Fixtures.model(.active); model.page = .events
+            let model = try showcase(.active); model.page = .events
             model.selectedEventID = model.events.first { $0.layer == .outboundControl }?.id; return model
         }
         try window("events-reported") {
-            let model = try Fixtures.model(.active); model.page = .events; model.selectedEventID = "engine:evt-reported"; return model
+            let model = try showcase(.active); model.page = .events; model.selectedEventID = "engine:evt-reported"; return model
         }
-        try window("events-empty") { let model = try Fixtures.model(.notProtected); model.page = .events; return model }
-        try window("protections") { let model = try Fixtures.model(.protected); model.page = .protections; return model }
-        try window("protections-all", height: 1500) { let model = try Fixtures.model(.partly); model.page = .protections; return model }
-        try window("health") { let model = try Fixtures.model(.active); model.page = .health; return model }
-        try window("health-clear") { let model = try Fixtures.model(.protected); model.page = .health; return model }
-        try window("settings") { let model = try Fixtures.model(.protected); model.page = .settings; return model }
-        try window("settings-help", height: 900) { let model = try Fixtures.model(.protected); model.page = .settings; return model }
-        let model = try Fixtures.model(.partly)
+        try window("events-empty") { let model = try showcase(.notProtected); model.page = .events; return model }
+        try window("protections") { let model = try showcase(.protected); model.page = .protections; return model }
+        try window("protections-all", height: 1500) { let model = try showcase(.partly); model.page = .protections; return model }
+        try window("health") { let model = try showcase(.active); model.page = .health; return model }
+        try window("health-clear") { let model = try showcase(.protected); model.page = .health; return model }
+        try window("settings") { let model = try showcase(.protected); model.page = .settings; return model }
+        try window("settings-help", height: 900) { let model = try showcase(.protected); model.page = .settings; return model }
+        let model = try showcase(.partly)
         try render(LayerTestSheet(layer: .installGate, model: model), name: "test-sheet-install-gate", destination: destination)
-        try render(LayerTestSheet(layer: .outboundControl, model: try Fixtures.model(.protected)), name: "test-sheet-outbound-control", destination: destination)
-        try render(MenuPreview(states: [MenuState(try Fixtures.model(.protected)), MenuState(model), MenuState(try Fixtures.model(.paused))]),
+        try render(LayerTestSheet(layer: .outboundControl, model: try showcase(.protected)), name: "test-sheet-outbound-control", destination: destination)
+        try render(MenuPreview(states: [MenuState(try showcase(.protected)), MenuState(model), MenuState(try showcase(.paused))]),
                    name: "menu-bar", destination: destination)
         print("Wrote interface previews to \(destination.path)")
     }

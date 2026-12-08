@@ -3,12 +3,12 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>BoxCop: security for Macs that run AI agents</title>
-<meta name="description" content="One free Mac app that checks what agents install, contains what they run, and watches what leaves. Limited macOS beta. No account.">
+<title>BoxCop: open-source security for Macs that run AI agents</title>
+<meta name="description" content="Free, open-source macOS app (GPL-3.0) that puts local guardrails around AI coding agents and daily package installs. Rust engine, native SwiftUI, zero telemetry.">
 <meta name="color-scheme" content="light dark">
 <meta name="theme-color" content="#0E2147">
 <meta property="og:title" content="BoxCop">
-<meta property="og:description" content="Let your AI agents work. Keep your machine protected.">
+<meta property="og:description" content="Open-source local guardrails for Macs running AI coding agents. No account, no cloud, no telemetry.">
 <meta property="og:type" content="website">
 <link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
 <link rel="icon" href="assets/favicon-64.png" type="image/png" sizes="64x64">
@@ -18,6 +18,7 @@
 <body>
 <a class="skip" href="#main">Skip to content</a>
 
+<main id="main">
 <div class="top">
   <header class="nav wrap">
     <a class="brand" href="#top" aria-label="BoxCop home">
@@ -26,123 +27,32 @@
     </a>
     <nav aria-label="Sections">
       <a href="#layers">Layers</a>
-      <a href="#status">What works today</a>
+      <a href="#local">Privacy</a>
+      <a href="#status">Limits</a>
       <a href="https://github.com/LIT-Protocol/boxcop">GitHub</a>
     </nav>
-    <a class="btn btn-small btn-gold" href="https://github.com/LIT-Protocol/boxcop/releases">Get the beta</a>
+    <a class="btn btn-small btn-gold" href="https://github.com/LIT-Protocol/boxcop/releases/latest/download/BoxCop-arm64.dmg">Download DMG</a>
   </header>
 
-  <main id="main">
   <section class="hero wrap" id="top">
-    <p class="eyebrow"><span class="chip">Limited macOS beta</span> A beat cop for your computer</p>
-    <h1>Let your AI agents work. <span>Keep your machine protected.</span></h1>
-    <p class="lede">One free Mac app that checks what agents install, contains what they run, and watches what leaves.</p>
+    <p class="eyebrow"><span class="chip">Open source · GPL-3.0</span> macOS 14+ · Apple Silicon · Beta</p>
+    <h1>Let your AI agents work. <span>Keep your Mac protected.</span></h1>
+    <p class="lede">A free, local macOS app (~8 MB Rust engine + native SwiftUI) that checks what agents install, sandboxes install scripts, blocks threat hosts, and guards local credentials.</p>
     <div class="actions">
-      <a class="btn btn-gold" href="https://github.com/LIT-Protocol/boxcop/releases">Get the beta</a>
-      <a class="btn btn-ghost" href="#how">See how it works</a>
+      <a class="btn btn-gold" href="https://github.com/LIT-Protocol/boxcop/releases/latest/download/BoxCop-arm64.dmg">Download for macOS</a>
+      <a class="btn btn-ghost" href="https://github.com/LIT-Protocol/boxcop">View source on GitHub</a>
     </div>
-    <p class="fine">macOS 14 or later, Apple silicon. No account.</p>
+    <p class="fine">Developer ID signed &amp; notarized (<a href="https://github.com/LIT-Protocol/boxcop/releases/latest">SHA256SUMS</a>). No account. No telemetry. No root CA / TLS MITM.</p>
   </section>
 
-  <!-- Illustration of the app's Events view. Sample data, built in HTML and CSS. -->
   <div class="wrap stage">
-    <figure class="mock" aria-label="Illustration of the BoxCop Events view showing a blocked install and its explanation">
-      <div class="win">
-        <div class="win-bar" aria-hidden="true">
-          <i></i><i></i><i></i>
-          <b>BoxCop</b>
-        </div>
-        <div class="app-head">
-          <div class="app-id">
-            <img src="assets/boxcop-mark.svg" alt="" width="26" height="26">
-            <strong>BoxCop</strong>
-            <span class="pill pill-ok"><i></i>Protected</span>
-          </div>
-          <div class="tabs" aria-hidden="true">
-            <span>Overview</span><span class="on">Events</span><span>Protections</span><span>Health</span>
-          </div>
-        </div>
-        <div class="app-body">
-          <div class="events">
-            <p class="day">Today</p>
-            <div class="ev sel">
-              <span class="tag tag-block">Blocked</span>
-              <time>2:14 PM</time>
-              <p class="ev-t">Blocked install of a malicious npm package</p>
-              <p class="ev-s">boxcop-test-malware 1.0.0 · Install gate</p>
-            </div>
-            <div class="ev">
-              <span class="tag tag-block">Blocked</span>
-              <time>1:52 PM</time>
-              <p class="ev-t">Install script tried to reach a host that is not allowed</p>
-              <p class="ev-s">203.0.113.9 · Containment</p>
-            </div>
-            <div class="ev">
-              <span class="tag tag-block">Blocked</span>
-              <time>11:30 AM</time>
-              <p class="ev-t">Blocked a connection to a listed malware host</p>
-              <p class="ev-s">Codex · Outbound control</p>
-            </div>
-            <div class="ev">
-              <span class="tag tag-find">Finding</span>
-              <time>10:07 AM</time>
-              <p class="ev-t">An installed runtime has a known security issue</p>
-              <p class="ev-s">Node.js · Machine health</p>
-            </div>
-            <p class="day">Yesterday</p>
-            <div class="ev">
-              <span class="tag tag-block">Blocked</span>
-              <time>4:41 PM</time>
-              <p class="ev-t">Blocked a connection to a threat-list host</p>
-              <p class="ev-s">node · Outbound control</p>
-            </div>
-          </div>
-          <div class="detail">
-            <div class="d-top">
-              <span class="tag tag-block">Blocked</span>
-              <span class="d-meta">Install gate · Today, 2:14 PM</span>
-            </div>
-            <h2 class="d-title">Blocked install of a malicious npm package</h2>
-            <p class="d-subject"><code>boxcop-test-malware@1.0.0</code></p>
-            <dl>
-              <div>
-                <dt>Why</dt>
-                <dd>This release is on the signed list of known malware that BoxCop checks before a package is downloaded.</dd>
-              </div>
-              <div>
-                <dt>What</dt>
-                <dd>npm asked the registry for this package. BoxCop refused the download. Nothing was written to disk, and the package's postinstall script never ran.</dd>
-              </div>
-              <div>
-                <dt>Who started it</dt>
-                <dd>
-                  <span class="chain">
-                    <span class="link">Claude Code</span>
-                    <span class="arrow" aria-hidden="true">→</span>
-                    <span class="link"><code>npm install</code></span>
-                    <span class="arrow" aria-hidden="true">→</span>
-                    <span class="link link-stop">postinstall script</span>
-                  </span>
-                  <span class="chain-note">Stopped before the last step.</span>
-                </dd>
-              </div>
-              <div>
-                <dt>Next steps</dt>
-                <dd>
-                  <ul>
-                    <li>No cleanup is needed. The package is not on this Mac.</li>
-                    <li>Ask the agent to use a different package or an earlier release.</li>
-                  </ul>
-                </dd>
-              </div>
-            </dl>
-            <div class="d-actions" aria-hidden="true">
-              <span class="fake-btn">Copy details</span>
-            </div>
-          </div>
-        </div>
-      </div>
-      <figcaption>Illustration of the Events view with sample data. Every block says why it happened, what was stopped, who started it and what to do next.</figcaption>
+    <figure class="shot">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="assets/app-events-dark.png">
+        <source media="(prefers-color-scheme: light)" srcset="assets/app-events-light.png">
+        <img src="assets/app-events-light.png" alt="BoxCop native macOS Events window showing blocked malicious npm installs, a blocked postinstall script connection, a blocked outbound threat host, and machine health findings" width="1760" height="1200">
+      </picture>
+      <figcaption>Native SwiftUI Events view (sample events). Every block names what stopped it, why it happened, and which coding agent or process started it.</figcaption>
     </figure>
   </div>
 </div>
@@ -150,94 +60,75 @@
 <section class="band problem" id="how">
   <div class="wrap narrow">
     <p class="kicker">The problem</p>
-    <p class="big">An AI agent on your Mac runs with your full access. So does everything it installs, downloads or writes.</p>
-    <p class="body">That Mac holds your credentials, private files, logged-in browser sessions and work data. One compromised package or one hostile web page is enough to put all of it within reach. Most people will never read the scripts their agents run, and they should not have to.</p>
+    <p class="big">An AI coding agent on your Mac runs with your full user permissions. So does everything it installs or executes.</p>
+    <p class="body">That Mac holds your SSH keys, cloud credentials, private repos, and logged-in sessions. One compromised npm package or one rogue postinstall script is enough to reach them. BoxCop puts fast, deterministic checks at the main local choke points without getting in your way.</p>
   </div>
 </section>
 
 <section class="band" id="layers">
   <div class="wrap">
-    <p class="kicker">Four layers</p>
+    <p class="kicker">Five local choke points</p>
     <h2 class="h">What can go wrong, and what stops it</h2>
-    <p class="sub">Each layer answers one risk. The descriptions below cover what the beta does now. The <a href="#status">status table</a> lists the limits.</p>
+    <p class="sub">Each layer is opt-in and enforces one boundary locally. See the <a href="#status">limits table</a> and <a href="https://github.com/LIT-Protocol/boxcop/blob/main/docs/threat-model.md">threat model</a> for what is out of scope.</p>
     <ol class="layers">
       <li>
         <span class="num">1</span>
-        <p class="risk"><b>Risk</b> An agent installs something malicious, such as a compromised npm or PyPI release.</p>
+        <p class="risk"><b>Risk</b> An agent installs a compromised or typosquatted npm or PyPI release.</p>
         <h3>Install gate</h3>
-        <p>A local registry firewall checks each npm and PyPI download against a signed malware list and refuses listed releases, both confirmed malware and releases reported but not yet confirmed. The install fails in the terminal with an error that names BoxCop.</p>
+        <p>A local read-only registry proxy checks npm, pnpm, and PyPI requests against an hourly Ed25519-signed malware feed (Datadog, OpenSSF/OSV, GitHub). Blocked versions are marked deprecated/yanked so ranges resolve cleanly while explicit pins fail loudly.</p>
       </li>
       <li>
         <span class="num">2</span>
-        <p class="risk"><b>Risk</b> Allowed code behaves badly when it runs, such as an install script that sends your credentials out.</p>
+        <p class="risk"><b>Risk</b> A package not yet on any blocklist runs a hostile postinstall script.</p>
         <h3>Containment</h3>
-        <p>npm dependency install scripts run in a sandbox. Their network access goes through a local allowlist, and they cannot write to your shell or npm configuration. This works without knowing the package is bad.</p>
+        <p>npm dependency install scripts run under macOS <code>sandbox-exec</code> with all direct networking denied, forced through a loopback allowlist proxy that verifies TLS SNI on <code>CONNECT</code> tunnels and blocks writes to shell profiles, <code>~/.npmrc</code>, and LaunchAgents.</p>
       </li>
       <li>
         <span class="num">3</span>
-        <p class="risk"><b>Risk</b> Data leaves through any app on the machine, such as a connection to a malware host.</p>
+        <p class="risk"><b>Risk</b> Any process or helper connects to a known C2 or malware-delivery host.</p>
         <h3>Outbound control</h3>
-        <p>A network extension records each app's new connections with the process and its signing identity, and blocks hosts on a threat list.</p>
+        <p>A macOS Network Extension (<code>NEFilterDataProvider</code>) blocks listed HaGeZi threat hostnames before payload transfer and records connection metadata in an AES-256-GCM encrypted local journal.</p>
       </li>
       <li>
         <span class="num">4</span>
-        <p class="risk"><b>Risk</b> The machine is already weak, with outdated runtimes and apps.</p>
+        <p class="risk"><b>Risk</b> A prompt-injected agent or child process reads your SSH or cloud keys.</p>
+        <h3>Credential protection <span class="badge-beta">Opt-in beta</span></h3>
+        <p>Built into the same system extension via Apple Endpoint Security (<code>AUTH_OPEN</code>). Blocks read opens of SSH private keys, AWS/gcloud credentials, <code>~/.npmrc</code>, <code>~/.pypirc</code>, and <code>~/.netrc</code> by signed Claude, Codex, and Cursor trees.</p>
+      </li>
+      <li>
+        <span class="num">5</span>
+        <p class="risk"><b>Risk</b> Outdated local apps or language runtimes leave known holes on the machine.</p>
         <h3>Machine health</h3>
-        <p>BoxCop inventories apps, Homebrew, Python, npm and runtimes, shows reviewed findings, and walks you through the fix for the ones it can update.</p>
+        <p>Read-only metadata inventory of <code>/Applications</code>, Homebrew, Python, npm, and version managers (never executes inspected binaries) with hand-reviewed findings and guided Homebrew/Pillow updates.</p>
       </li>
     </ol>
   </div>
 </section>
 
-<section class="band" id="one-app">
-  <div class="wrap">
-    <p class="kicker">One install</p>
-    <h2 class="h">One app for four protections</h2>
-    <p class="sub">Good defenses exist for each piece of this problem. Each is a separate tool with its own setup, updates and alert style, and most assume a security-minded developer.</p>
-    <div class="compare">
-      <div class="col col-them">
-        <h3>What people install today</h3>
-        <ul>
-          <li><b>Package firewall</b><span>blocks malicious packages at install</span></li>
-          <li><b>Sandbox runner</b><span>restricts a command's network and files</span></li>
-          <li><b>Per-app firewall</b><span>controls outbound connections</span></li>
-          <li><b>Agent hooks and scanners</b><span>check agent actions and skills</span></li>
-          <li><b>Vulnerability scanner</b><span>finds outdated software</span></li>
-          <li><b>Secret and injection checkers</b><span>look for leaked keys and hostile prompts</span></li>
-        </ul>
-        <p class="tally">Six installs. Six configurations. Six kinds of alert.</p>
-      </div>
-      <div class="col col-us">
-        <h3><img src="assets/boxcop-mark.svg" alt="" width="30" height="30"> BoxCop</h3>
-        <ul>
-          <li><b>One install</b><span>One permission flow, and one place to see what was blocked.</span></li>
-          <li><b>Layers share context</b><span>BoxCop can tell you that a blocked connection came from an install script that an agent started. Separate tools cannot know that.</span></li>
-          <li><b>Plain-language explanations</b><span>Each block says why, what, who started it and what to do next.</span></li>
-          <li><b>Defaults that need no config file</b><span>Written for people who will never read a script.</span></li>
-        </ul>
-        <p class="tally">Four of the six categories are in the beta, each with limits listed below. Secret and prompt-injection checks are planned and not built.</p>
-      </div>
-    </div>
-  </div>
-</section>
-
 <section class="band alt" id="local">
   <div class="wrap">
-    <p class="kicker">Privacy</p>
-    <h2 class="h">Local first</h2>
+    <p class="kicker">Privacy and footprint</p>
+    <h2 class="h">Verifiably local, tiny footprint</h2>
+    <p class="sub">Zero accounts, analytics, telemetry, or crash uploads. CI runs <code>boxcop-engine</code> inside a macOS sandbox denying all non-loopback networking and audits every networking call site on every pull request (<a href="https://github.com/LIT-Protocol/boxcop/blob/main/docs/network-egress.md">network egress list</a>).</p>
     <ul class="facts">
-      <li><h3>No account</h3><p>Download it and run it. There is no sign-up, token or enrollment.</p></li>
-      <li><h3>Nothing uploaded by default</h3><p>BoxCop does not send your source, secrets, shell history or browsing anywhere.</p></li>
-      <li><h3>Your data stays put</h3><p>Events, history and settings live in one folder on your Mac.</p></li>
+      <li><h3>No account or cloud</h3><p>Download the signed DMG or build from source. The malware feed is downloaded whole and matched locally, so nobody sees what you install.</p></li>
+      <li><h3>No custom root CA</h3><p>No local TLS MITM certificate pushed into Keychain, Node, Python, Git, or browsers. Certificate pinning stays intact.</p></li>
+      <li><h3>CI-proven zero egress</h3><p>Automated tests fail if a new socket, HTTP crate, Swift networking API, or undocumented hostname enters the codebase.</p></li>
     </ul>
+    <dl class="metrics" aria-label="Measured Apple Silicon footprint">
+      <div><dt>Rust engine binary</dt><dd>7.8 MB</dd></div>
+      <div><dt>Release DMG</dt><dd>9.8 MB</dd></div>
+      <div><dt>Idle engine memory</dt><dd>8.8 MiB RSS</dd></div>
+      <div><dt>Status RPC latency</dt><dd>8 µs median</dd></div>
+    </dl>
   </div>
 </section>
 
 <section class="band" id="status">
   <div class="wrap">
-    <p class="kicker">Limited macOS beta</p>
-    <h2 class="h">What works today</h2>
-    <p class="sub">BoxCop is a limited macOS beta. This table is the current state of each layer, including what it does not do. The app shows "Protected" only for layers that are enforcing.</p>
+    <p class="kicker">Honest limits</p>
+    <h2 class="h">What works today — and what does not</h2>
+    <p class="sub">BoxCop is a beta security tool. Every layer documents its exact limits below and in our published <a href="https://github.com/LIT-Protocol/boxcop/blob/main/docs/security-audit.md">security audit</a>.</p>
     <div class="table-wrap">
       <table class="status">
         <thead>
@@ -246,40 +137,46 @@
         <tbody>
           <tr>
             <th scope="row">1. Install gate</th>
-            <td data-label="Built today">Local registry firewall that refuses npm and PyPI releases on a signed malware feed: confirmed malware, and releases reported as malware but not yet confirmed. A blocked version fails with an error that names BoxCop, and version ranges resolve to the highest clean version. Opt-in routing for npm and pnpm.</td>
-            <td data-label="Current limits">Reported releases include research and borderline packages, so a harmless release can be refused; you can allow one exact release from its event. Confirmed malware cannot be allowed. No minimum release age. No pip or uv routing in the app. No checks for MCP servers or editor extensions.</td>
+            <td data-label="Built today">Local registry firewall refusing npm and PyPI releases on an hourly Ed25519-signed malware feed (confirmed and reported tiers). Opt-in <code>~/.npmrc</code> routing for npm and pnpm; manual <code>--index-url</code> for pip/uv.</td>
+            <td data-label="Current limits">Feed-based only (no minimum release age yet). Reported tier can occasionally block borderline packages until allowed one release at a time. Direct URLs, git deps, private registries, and existing caches bypass it.</td>
           </tr>
           <tr>
             <th scope="row">2. Containment</th>
-            <td data-label="Built today">npm dependency install scripts run sandboxed. Network goes through a local allowlist proxy. Writes to shell and npm configuration are denied. Blocks are reported with the package and the agent.</td>
-            <td data-label="Current limits">npm install scripts only. Nothing yet for agent-written scripts, downloaded programs, MCP servers, pnpm, Yarn or Python.</td>
+            <td data-label="Built today">npm dependency install scripts run under <code>sandbox-exec</code> with a loopback allowlist proxy (TLS SNI + HTTP Host verification) and persistence-path write denials. One-off CLI mode via <code>boxcop-engine --contain</code>.</td>
+            <td data-label="Current limits">Automatic containment covers npm install scripts at install time only (not pnpm, Yarn, Bun, Python, or MCP servers yet). Default-allow filesystem profile; relies on Apple's deprecated <code>sandbox-exec</code>.</td>
           </tr>
           <tr>
             <th scope="row">3. Outbound control</th>
-            <td data-label="Built today">Network extension that records each app's new connections with process and signing identity, and blocks hostnames on a bundled threat list.</td>
-            <td data-label="Current limits">Exact-host reputation only. No per-app rules. No inspection of request contents or secrets. The list updates only with app releases.</td>
+            <td data-label="Built today">Signed Network Extension recording new outgoing flows with process, ancestry, and code-signing identity in an AES-256-GCM journal, and dropping listed HaGeZi threat hostnames.</td>
+            <td data-label="Current limits">Exact hostnames only (no subdomain matching, direct-IP blocking, per-app rules, or payload inspection). Bundled threat list updates with app releases.</td>
           </tr>
           <tr>
-            <th scope="row">4. Machine health</th>
-            <td data-label="Built today">Automatic inventory of apps, Homebrew, Python, npm and runtimes with reviewed findings. Guided updates for a small number of packages.</td>
-            <td data-label="Current limits">Findings are hand-reviewed, not general CVE coverage. No checks of runtimes embedded in apps. No scan for plaintext secrets.</td>
+            <th scope="row">4. Credential protection <span class="badge-beta">Beta</span></th>
+            <td data-label="Built today">Endpoint Security (<code>AUTH_OPEN</code>) in the signed system extension blocking reads of SSH/AWS/gcloud/registry credentials by signed Claude Desktop, Claude Code, Codex CLI, and Cursor trees.</td>
+            <td data-label="Current limits">Opt-in; requires Full Disk Access and agent restart. Hooks <code>AUTH_OPEN</code> only (does not cover <code>clonefile</code>/<code>rename</code>/<code>link</code>, env vars, Keychain/<code>ssh-agent</code> APIs, or inherited FDs).</td>
+          </tr>
+          <tr>
+            <th scope="row">5. Machine health</th>
+            <td data-label="Built today">Read-only metadata inventory of apps, Homebrew, Python, npm, and version managers with hand-reviewed advisories and guided updates for selected Homebrew formulae and Pillow.</td>
+            <td data-label="Current limits">Curated advisory set rather than general OSV/CVE matching. No embedded Electron/Chromium runtime checks or plaintext-secret scan on disk yet.</td>
           </tr>
         </tbody>
       </table>
     </div>
-    <p class="note">BoxCop covers what it launches or routes, not every process on the Mac. Like any security tool, it can miss things and it can be wrong about a block. BoxCop is open source under the GPL-3.0 license, and it does not phone home.</p>
+    <p class="note">Try the install gate in 30 seconds without touching real malware: turn on <b>Install gate</b> and run <code>npm install boxcop-test-malware</code>. Pull requests and bug reports are welcome — see <a href="https://github.com/LIT-Protocol/boxcop/blob/main/CONTRIBUTING.md">CONTRIBUTING.md</a>.</p>
   </div>
 </section>
 
 <section class="band pricing" id="pricing">
   <div class="wrap narrow">
-    <p class="kicker">Pricing</p>
-    <p class="big">Free for individuals, with all four layers.</p>
-    <p class="body">A paid control plane for organizations is planned.</p>
+    <p class="kicker">Open source first</p>
+    <p class="big">Free and GPL-3.0 for individuals.</p>
+    <p class="body">All five layers, full source, no account, and no CLA. If enough developers and engineering teams adopt BoxCop, we plan to offer an optional team plan for orgs that trust their engineers and want shared policies and extra security — never creepy MDM surveillance.</p>
     <div class="actions">
-      <a class="btn btn-gold" href="https://github.com/LIT-Protocol/boxcop/releases">Get the beta</a>
+      <a class="btn btn-gold" href="https://github.com/LIT-Protocol/boxcop/releases/latest/download/BoxCop-arm64.dmg">Download for macOS</a>
+      <a class="btn btn-ghost" href="https://github.com/LIT-Protocol/boxcop">Star or contribute on GitHub</a>
     </div>
-    <p class="fine">macOS 14 or later, Apple silicon. No account.</p>
+    <p class="fine">macOS 14 or later, Apple Silicon. No account, no telemetry.</p>
   </div>
 </section>
 </main>
@@ -290,8 +187,10 @@
       <img src="assets/boxcop-mark.svg" alt="" width="30" height="30">
       <span>BoxCop</span>
     </a>
-    <p>Built by Lit Protocol. GPL-3.0 licensed.</p>
+    <p>Built by <a href="https://litprotocol.com">Lit Protocol</a>. GPL-3.0-or-later.</p>
     <a href="https://github.com/LIT-Protocol/boxcop">GitHub</a>
+    <a href="https://github.com/LIT-Protocol/boxcop/blob/main/docs/threat-model.md">Threat model</a>
+    <a href="https://github.com/LIT-Protocol/boxcop/blob/main/docs/security-audit.md">Security audit</a>
     <p class="yr">2026</p>
   </div>
 </footer>

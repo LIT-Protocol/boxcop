@@ -17,15 +17,17 @@ BoxCop** in its menu opens the main window.
 
 ## First launch
 
-Setup is one screen. It lists the four layers with a switch and one sentence for
-each. The install gate, containment and machine health are selected
-to begin with, and outbound control too in a build that includes the network
-extension. Choose the layers you want and click **Turn
-on protection**. Anything macOS still needs from you then appears on Overview
-under "Needs you".
+Setup is one screen. It lists the four main layers with a switch and one sentence
+for each. The install gate, containment and machine health are selected to begin
+with, and outbound control too in a signed release build. Choose the layers you
+want and click **Turn on protection**. Anything macOS still needs from you then
+appears on Overview under "Needs you".
 
-On upgrade, BoxCop removes its old agent hooks. Previously downloaded model files
-remain in `~/Library/Application Support/BoxCop/models/workflow/`.
+Optional **Credential protection (beta)** is off by default and can be enabled
+under **Protections** in signed release builds. It uses Apple's Endpoint
+Security framework to block recognized coding agents and their descendants from
+reading common local credential files, and requires Full Disk Access plus an
+agent restart.
 
 Some layers need something from you or from macOS:
 
@@ -34,6 +36,7 @@ Some layers need something from you or from macOS:
 | Install gate | Starts a local registry check and routes npm and pnpm through it by adding a marked block to `~/.npmrc` | Nothing |
 | Containment | Routes npm install scripts through BoxCop's sandbox wrapper, with another marked line in `~/.npmrc` | Nothing |
 | Outbound control | Installs a network extension that records new connections and blocks listed hosts | Approve the extension in System Settings, then allow the network filter. Signed builds only. |
+| Credential protection *(opt-in beta)* | Uses Endpoint Security (`AUTH_OPEN`) in the same extension to deny reads of SSH/AWS/gcloud/registry credentials by recognized agents | Enable under **Protections**, grant Full Disk Access to **BoxCop Network Filter**, and restart agents. Signed builds only. |
 | Machine health | Scans installed software for reviewed findings | Nothing |
 
 You can change any of this later under Protections.
@@ -86,7 +89,7 @@ The other layers show their own results:
 
 ```text
 BoxCop: Partly protected
-[x] Install gate: on. Feed dated 2026-11-12.
+[x] Install gate: on. Feed dated 2026-12-08.
 [x] Containment: on. npm install scripts run sandboxed.
 [ ] Outbound control: needs setup. Approve BoxCop in System Settings, under Login Items & Extensions, Network Extensions.
 [x] Machine health: on. No findings need your attention.
@@ -120,8 +123,8 @@ registry check.
 ## Pause
 
 Pause, in the menu bar menu or under **Pause protection** in Settings, turns off
-package checks, containment and threat blocking until you resume. While paused, the app says
-"Paused".
+package checks, containment, threat blocking and credential protection until you
+resume. While paused, the app says "Paused".
 
 If you quit BoxCop without pausing, the routing in `~/.npmrc` stays. npm installs
 then fail, and contained install scripts have no network, until BoxCop is open
@@ -156,4 +159,8 @@ BoxCop reduces risk. It does not make an agent safe to trust with everything.
 - Containment is automatic only for npm install scripts.
 - Outbound control blocks by hostname reputation. It does not inspect what is
   sent.
-Each layer's limits are listed in [layers.md](layers.md).
+- Credential protection hooks `AUTH_OPEN` only and does not cover environment
+  variables, Keychain/`ssh-agent` APIs, or inherited file descriptors.
+
+Each layer's limits are listed in [layers.md](layers.md), and the full boundary
+analysis is in [threat-model.md](threat-model.md).

@@ -1,7 +1,4 @@
-//! Software inventory, advisories (exposure/feed/november/remaining), findings, skill security, and supply chain tests.
-//! Covers test_software_inventory, test_software_findings, test_feed_advisories,
-//! test_feed_advisories_extended, test_feed_advisories_november, test_feed_advisories_remaining,
-//! test_skill_security, and test_supply_chain.
+//! Software inventory, reviewed advisories, findings, skill security, and supply chain tests.
 
 use boxcop_engine::deployment_metadata::IMAGES;
 use boxcop_engine::engine::Engine;

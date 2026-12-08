@@ -16,13 +16,13 @@ use crate::software_findings::{agent_prompt, findings_report};
 use crate::software_remediation::{items as remediation_items, load_results};
 use crate::supply_chain::assess;
 use regex::Regex;
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::ffi::{CStr, CString, OsStr};
 use std::fs::File;
 use std::io::{Cursor, Write};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
@@ -98,26 +98,30 @@ pub fn parse_plist(data: &[u8]) -> Result<plist::Value, String> {
         .map_err(|e| format!("invalid cleaned plist: {e}"))
 }
 
-pub fn defaults(home: Option<&Path>) -> Vec<PathBuf> {
+fn default_roots(home: Option<&Path>) -> Vec<(PathBuf, &'static str)> {
     let home = home.map(PathBuf::from).unwrap_or_else(home_dir);
     vec![
-        PathBuf::from("/Applications"),
-        home.join("Applications"),
-        PathBuf::from("/opt/homebrew/Cellar"),
-        PathBuf::from("/usr/local/Cellar"),
-        home.join(".pyenv/versions"),
-        home.join(".local/share/uv/python"),
-        home.join(".asdf/installs"),
-        home.join(".local/share/mise/installs"),
-        home.join(".nvm/versions/node"),
-        home.join(".rbenv/versions"),
-        home.join("Library/Python"),
-        home.join(".wasmtime"),
-        PathBuf::from("/Library/PrivilegedHelperTools"),
-        PathBuf::from("/Library/LaunchDaemons"),
-        PathBuf::from("/opt/homebrew/Caskroom"),
-        PathBuf::from("/usr/local/Caskroom"),
+        (PathBuf::from("/Applications"), "apps"),
+        (home.join("Applications"), "apps"),
+        (PathBuf::from("/opt/homebrew/Cellar"), "cellar"),
+        (PathBuf::from("/usr/local/Cellar"), "cellar"),
+        (home.join(".pyenv/versions"), "versions"),
+        (home.join(".local/share/uv/python"), "versions"),
+        (home.join(".asdf/installs"), "managers"),
+        (home.join(".local/share/mise/installs"), "managers"),
+        (home.join(".nvm/versions/node"), "versions"),
+        (home.join(".rbenv/versions"), "versions"),
+        (home.join("Library/Python"), "runtime"),
+        (home.join(".wasmtime"), "wasmtime"),
+        (PathBuf::from("/Library/PrivilegedHelperTools"), "helpers"),
+        (PathBuf::from("/Library/LaunchDaemons"), "helpers"),
+        (PathBuf::from("/opt/homebrew/Caskroom"), "caskroom"),
+        (PathBuf::from("/usr/local/Caskroom"), "caskroom"),
     ]
+}
+
+pub fn defaults(home: Option<&Path>) -> Vec<PathBuf> {
+    default_roots(home).into_iter().map(|(p, _)| p).collect()
 }
 
 pub fn open_root(path: &Path) -> Result<OwnedFd, std::io::Error> {
@@ -258,6 +262,8 @@ pub struct Scan {
     root_entry_limit: usize,
     pub incomplete: bool,
     seen: HashSet<String>,
+    npm_feed: HashSet<&'static str>,
+    homebrew_feed: HashSet<&'static str>,
 }
 
 impl Default for Scan {
@@ -291,6 +297,8 @@ impl Scan {
             root_entry_limit: max_entries,
             incomplete: false,
             seen: HashSet::new(),
+            npm_feed: feed_advisories::ecosystem_packages("npm"),
+            homebrew_feed: feed_advisories::ecosystem_packages("homebrew"),
         }
     }
 
@@ -729,8 +737,6 @@ impl Scan {
                 return;
             }
         };
-        let npm_feed = feed_advisories::ecosystem_packages("npm");
-        let homebrew_feed = feed_advisories::ecosystem_packages("homebrew");
         let dir_flags = libc::O_RDONLY
             | libc::O_DIRECTORY
             | libc::O_NOFOLLOW
@@ -894,7 +900,8 @@ impl Scan {
                     } else {
                         dir_name.to_string()
                     };
-                    if !REVIEWED_NAMES.contains(&hint.as_str()) && !npm_feed.contains(hint.as_str())
+                    if !REVIEWED_NAMES.contains(&hint.as_str())
+                        && !self.npm_feed.contains(hint.as_str())
                     {
                         return Ok(());
                     }
@@ -989,7 +996,7 @@ impl Scan {
                                 return Ok(());
                             }
                         };
-                        if homebrew_feed.contains(package) {
+                        if self.homebrew_feed.contains(package) {
                             let spec_ok = source_obj
                                 .and_then(|s| s.get("spec"))
                                 .and_then(|v| v.as_str())
@@ -1017,21 +1024,19 @@ impl Scan {
 
     pub fn run(&mut self, roots: Option<&[PathBuf]>) -> Value {
         let automatic = roots.is_none();
-        let owned_roots: Vec<PathBuf> = match roots {
-            Some(r) => r.to_vec(),
+        let owned_roots: Vec<(PathBuf, Option<&'static str>)> = match roots {
+            Some(r) => r.iter().cloned().map(|p| (p, None)).collect(),
             None => {
                 self.limitation("Automatic checks cover supported app metadata, Homebrew receipts, runtime versions and installed Python/npm package metadata. Source trees, embedded libraries and nonstandard layouts are excluded.");
-                defaults(None)
+                default_roots(None)
+                    .into_iter()
+                    .map(|(p, m)| (p, Some(m)))
+                    .collect()
             }
         };
-        let modes = [
-            "apps", "apps", "cellar", "cellar", "versions", "versions", "managers", "managers",
-            "versions", "versions", "runtime", "wasmtime", "helpers", "helpers", "caskroom",
-            "caskroom",
-        ];
         let capped_len = owned_roots.len().min(32);
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
-        for (index, raw_root) in owned_roots.iter().take(32).enumerate() {
+        for (index, (raw_root, mode)) in owned_roots.iter().take(32).enumerate() {
             self.root_entries = self.entries;
             let reserve = 1000usize.min(self.max_entries / capped_len.max(1));
             let remaining_roots = capped_len - index - 1;
@@ -1058,12 +1063,12 @@ impl Scan {
             }
             match open_root(&root) {
                 Ok(fd) => {
-                    let mode = if automatic {
-                        modes.get(index).copied()
-                    } else {
-                        None
-                    };
-                    self.walk(fd.as_raw_fd(), &root, 0, mode);
+                    self.walk(
+                        fd.as_raw_fd(),
+                        &root,
+                        0,
+                        if automatic { *mode } else { None },
+                    );
                     if self.issue_count > issue_start {
                         self.roots[root_idx]["state"] = json!("partial");
                     }
@@ -1127,8 +1132,7 @@ pub fn save_report(report: &Value, directory: &Path) -> Result<(), String> {
             0o600,
         )
         .map_err(|e| e.to_string())?;
-        let mut file = unsafe { File::from_raw_fd(out_fd.as_raw_fd()) };
-        std::mem::forget(out_fd);
+        let mut file = File::from(out_fd);
         file.write_all(&data).map_err(|e| e.to_string())?;
         file.flush().map_err(|e| e.to_string())?;
         file.sync_all().map_err(|e| e.to_string())?;
@@ -1234,6 +1238,5 @@ pub fn main(argv: &[String]) -> i32 {
             println!("{out}");
         }
     }
-    let _ = Map::<String, Value>::new();
     0
 }

@@ -18,7 +18,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ffi::CString;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -384,8 +384,7 @@ pub fn log_failure_in(base_dir: &Path, argv: &[String], error: &UpdateError) -> 
     .map_err(|e| e.to_string())?;
     drop(dir);
 
-    let mut file = unsafe { File::from_raw_fd(fd.as_raw_fd()) };
-    std::mem::forget(fd);
+    let mut file = File::from(fd);
     let finfo = fstat_fd(file.as_raw_fd()).map_err(|e| e.to_string())?;
     if !is_reg(finfo.st_mode) || finfo.st_uid != current_uid() || finfo.st_nlink != 1 {
         return Ok(());
@@ -1395,8 +1394,7 @@ pub fn load_results_in(base_dir: &Path) -> Vec<Value> {
     };
     drop(dir);
 
-    let mut file = unsafe { File::from_raw_fd(fd.as_raw_fd()) };
-    std::mem::forget(fd);
+    let mut file = File::from(fd);
     let Ok(info) = fstat_fd(file.as_raw_fd()) else {
         return Vec::new();
     };
@@ -1479,8 +1477,7 @@ pub fn save_result_in(base_dir: &Path, result: &Value) -> Result<Value, String> 
             0o600,
         )
         .map_err(|e| e.to_string())?;
-        let mut file = unsafe { File::from_raw_fd(out_fd.as_raw_fd()) };
-        std::mem::forget(out_fd);
+        let mut file = File::from(out_fd);
         file.write_all(&data).map_err(|e| e.to_string())?;
         file.flush().map_err(|e| e.to_string())?;
         file.sync_all().map_err(|e| e.to_string())?;

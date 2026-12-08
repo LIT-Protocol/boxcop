@@ -9,7 +9,7 @@ use std::sync::LazyLock;
 pub const REVIEWED_AT: &str = "2026-11-03";
 
 pub fn ecosystem_packages(ecosystem: &str) -> HashSet<&'static str> {
-    let mut set: HashSet<&'static str> = match ecosystem {
+    let set: HashSet<&'static str> = match ecosystem {
         "python" => ["langflow", "lmdeploy", "sglang", "pgadmin4"]
             .into_iter()
             .collect(),
@@ -72,7 +72,6 @@ pub fn ecosystem_packages(ecosystem: &str) -> HashSet<&'static str> {
             .collect(),
         _ => HashSet::new(),
     };
-    let _ = &mut set;
     set
 }
 
@@ -542,20 +541,8 @@ pub fn findings(name: &str, version: &str) -> Vec<Value> {
                     || ((11, 4, 0)..(11, 4, 10)).contains(&ver)
                 {
                     state = "affected_version";
-                } else {
-                    let fix = match (ver.0, ver.1) {
-                        (10, 6) => Some((10, 6, 19)),
-                        (11, 3) => Some((11, 3, 19)),
-                        (11, 4) => Some((11, 4, 10)),
-                        _ => None,
-                    };
-                    if let Some(f) = fix {
-                        state = if ver < f {
-                            "update_available"
-                        } else {
-                            "fixed_for_advisory"
-                        };
-                    }
+                } else if matches!((ver.0, ver.1), (10, 6) | (11, 3) | (11, 4)) {
+                    state = "fixed_for_advisory";
                 }
             }
         }
@@ -649,20 +636,8 @@ pub fn findings(name: &str, version: &str) -> Vec<Value> {
                     || ((26, 7, 0)..(26, 7, 2)).contains(&ver)
                 {
                     state = "affected_version";
-                } else {
-                    let fix = match (ver.0, ver.1) {
-                        (26, 4) => Some((26, 4, 15)),
-                        (26, 6) => Some((26, 6, 6)),
-                        (26, 7) => Some((26, 7, 2)),
-                        _ => None,
-                    };
-                    if let Some(f) = fix {
-                        state = if ver < f {
-                            "update_available"
-                        } else {
-                            "fixed_for_advisory"
-                        };
-                    }
+                } else if matches!((ver.0, ver.1), (26, 4) | (26, 6) | (26, 7)) {
+                    state = "fixed_for_advisory";
                 }
             }
         }
@@ -674,38 +649,15 @@ pub fn findings(name: &str, version: &str) -> Vec<Value> {
                         || ((2, 22, 0)..=(2, 22, 3)).contains(&ver)
                     {
                         state = "affected_version";
-                    } else {
-                        let fix = match (ver.0, ver.1) {
-                            (2, 18) => Some((2, 18, 12)),
-                            (2, 21) => Some((2, 21, 8)),
-                            (2, 22) => Some((2, 22, 4)),
-                            _ => None,
-                        };
-                        if let Some(f) = fix {
-                            state = if ver < f {
-                                "update_available"
-                            } else {
-                                "fixed_for_advisory"
-                            };
-                        }
+                    } else if matches!((ver.0, ver.1), (2, 18) | (2, 21) | (2, 22)) {
+                        state = "fixed_for_advisory";
                     }
                 } else if ((3, 0, 0)..=(3, 1, 7)).contains(&ver)
                     || ((3, 2, 0)..=(3, 2, 3)).contains(&ver)
                 {
                     state = "affected_version";
-                } else {
-                    let fix = match (ver.0, ver.1) {
-                        (3, 1) => Some((3, 1, 8)),
-                        (3, 2) => Some((3, 2, 4)),
-                        _ => None,
-                    };
-                    if let Some(f) = fix {
-                        state = if ver < f {
-                            "update_available"
-                        } else {
-                            "fixed_for_advisory"
-                        };
-                    }
+                } else if matches!((ver.0, ver.1), (3, 1) | (3, 2)) {
+                    state = "fixed_for_advisory";
                 }
             }
         }

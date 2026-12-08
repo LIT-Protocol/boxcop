@@ -189,7 +189,9 @@ struct NeedsYouItem: Identifiable {
     func fixable(_ layer: LayerStatus) -> Bool {
         layer.state == .needsSetup && (layer.id != .smartTriage || judgment?.setup?.state == "error")
     }
-    func layer(_ id: LayerID) -> LayerStatus { layers.first { $0.id == id }! }
+    func layer(_ id: LayerID) -> LayerStatus {
+        layers.first { $0.id == id } ?? LayerStatus(id, .unavailable, "This layer is not enabled in this build.")
+    }
     var summary: ProtectionSummary { ProtectionSummary(layers: layers, paused: paused) }
 
     // MARK: Events

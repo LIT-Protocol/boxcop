@@ -1,5 +1,4 @@
 //! Software remediation planner, preview, fingerprint approval, apply/rescan, and console snapshot tests.
-//! Covers test_software_remediation and test_remediation_console.
 
 use boxcop_engine::exposure_advisories::findings;
 use boxcop_engine::remediation_console::ConsoleLog;

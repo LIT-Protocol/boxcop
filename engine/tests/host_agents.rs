@@ -1,5 +1,4 @@
 //! Host agent integrations, deterministic hook evaluation, receipts, health, and scoped verification.
-//! Covers test_host_agents, test_host_agent_health, test_host_agent_verification, and test_broader_hooks.
 
 use boxcop_engine::commands::credential_file_reference;
 use boxcop_engine::fs_util::format_iso_utc;

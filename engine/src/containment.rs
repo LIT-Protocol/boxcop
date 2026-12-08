@@ -16,7 +16,7 @@ use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicI32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use tempfile::Builder;
 
 pub const UNAVAILABLE: i32 = 126;
@@ -149,7 +149,6 @@ pub struct RunGuard {
     log: Option<EventLog>,
     allow_private: bool,
     pub token: String,
-    blocked: Mutex<Vec<(String, u16)>>,
 }
 
 impl RunGuard {
@@ -167,7 +166,6 @@ impl RunGuard {
             log,
             allow_private,
             token: random_hex(16),
-            blocked: Mutex::new(Vec::new()),
         }
     }
 }
@@ -190,12 +188,6 @@ impl ProxyGuard for RunGuard {
                 || (matches!(port, 80 | 443) && self.allowed.contains(&(host.to_string(), None))));
         if !allowed {
             let clipped: String = host.chars().take(253).collect();
-            {
-                let mut guard = self.blocked.lock().unwrap();
-                if !guard.iter().any(|(h, p)| h == &clipped && *p == port) && guard.len() < 256 {
-                    guard.push((clipped.clone(), port));
-                }
-            }
             if let Some(ref log) = self.log {
                 let dest = if clipped.is_empty() {
                     "an unnamed destination"

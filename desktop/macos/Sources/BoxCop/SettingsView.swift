@@ -36,7 +36,7 @@ struct SettingsView: View {
                 }
                 RowDivider()
                 actionRow("Remove BoxCop's integrations", model.removalMessage.isEmpty
-                          ? "Removes the agent hooks, package routing, script routing, network filtering and credential protection. Do this before deleting the app." : model.removalMessage) {
+                          ? "Removes package routing, script routing, network filtering, credential protection, and any legacy agent hooks. Do this before deleting the app." : model.removalMessage) {
                     Button("Remove") { confirmRemoval = true }.buttonStyle(QuietButtonStyle(tint: Palette.red))
                 }
             }
@@ -65,9 +65,9 @@ struct SettingsView: View {
             }
         }
         .confirmationDialog("Remove BoxCop's integrations?", isPresented: $confirmRemoval, titleVisibility: .visible) {
-            Button("Remove hooks, routing and system protection", role: .destructive) { model.removeIntegrations() }
+            Button("Remove routing and system protection", role: .destructive) { model.removeIntegrations() }
         } message: {
-            Text("Agents, npm and pip go back to how they were before BoxCop. Your event history and settings stay on this Mac.")
+            Text("npm, pnpm, pip and system extensions go back to how they were before BoxCop. Your event history and settings stay on this Mac.")
         }
     }
 

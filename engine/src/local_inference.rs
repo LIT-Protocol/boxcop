@@ -16,7 +16,6 @@ use std::net::TcpListener;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Condvar, Mutex};
@@ -629,13 +628,11 @@ impl LocalInference {
         }
         cmd.env("LLAMA_API_KEY", &self.key);
 
-        let child = {
+        {
             let mut guard = self.inner.lock().unwrap();
             if guard.closed {
                 return Err(InferenceError::Runtime("Inference stopped".into()));
             }
-            // SAFETY: pre_exec does nothing unsafe; inherited fd has CLOEXEC cleared.
-            let _ = unsafe { cmd.pre_exec(|| Ok(())) };
             let child = cmd.spawn().map_err(|e| InferenceError::Io(e.to_string()))?;
             let pid_bytes = child.id().to_string();
             unsafe {
@@ -648,9 +645,7 @@ impl LocalInference {
                 );
             }
             guard.server = Some(child);
-            guard.server.as_ref().unwrap().id()
-        };
-        let _ = child;
+        }
         drop(inherited);
 
         let deadline = Instant::now() + Duration::from_secs(180);

@@ -1,5 +1,4 @@
 //! Install-script containment and `--contain` sandboxed execution tests.
-//! Covers test_package_scripts and test_containment.
 
 use base64::Engine as _;
 use boxcop_engine::containment::{self, parse_host, run_profile, RunOptions};
@@ -20,7 +19,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tempfile::TempDir;
 
 struct TestReceiver {
@@ -501,5 +500,4 @@ fn containment_profile_host_parsing_and_real_sandbox_effects() {
     assert!(!out_direct.contains("ALLOWED_SERVER_BODY"));
 
     let _ = fs::remove_dir_all(&root);
-    let _ = Instant::now();
 }

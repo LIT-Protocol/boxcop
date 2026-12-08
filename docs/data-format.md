@@ -9,7 +9,7 @@ event format the app shows, and the files BoxCop writes.
 | Mode | Purpose |
 | --- | --- |
 | `--data-dir DIR` | The pipe service the app keeps running. See the next section. |
-| `--self-test` | Offline check of the frozen engine. Prints one line of JSON and exits 0 on success. |
+| `--self-test` | Offline check of the compiled engine. Prints one line of JSON and exits 0 on success. |
 | `--protection-status --data-dir DIR` | One-shot state of package and script routing. |
 | `--host-agent-hook claude\|codex\|cursor` | Evaluates one agent action from standard input and prints the agent's allow or deny response. |
 | `--host-agent-integrations auto\|install\|status\|remove` | Manages BoxCop's entries in agent settings. |
@@ -27,7 +27,7 @@ event format the app shows, and the files BoxCop writes.
 ```
 
 It touches no user data, opens no network connection and loads no model. The
-build runs it against the frozen engine before and after signing.
+build runs it against the compiled engine before and after signing.
 
 `--protection-status` output:
 

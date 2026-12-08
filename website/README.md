@@ -7,8 +7,8 @@ The marketing site for BoxCop. It is a static page with no build step:
 - `assets/`: the BoxCop mark, the app icon and the favicons, copied from `../brand/`.
 
 There is no JavaScript, no framework, no external font, no CDN, no tracker and no cookie.
-The app window in the hero is an HTML and CSS illustration with sample data, not a
-screenshot. Replace it when real screenshots exist.
+The hero uses real light and dark screenshots rendered from `BoxCop --dev-interface-preview`
+(`assets/app-events-light.png` and `assets/app-events-dark.png`).
 
 ## Preview locally
 
@@ -37,7 +37,6 @@ works at a domain root or in a subdirectory.
   sees every agent action or has no false positives.
 - BoxCop is licensed under GPL-3.0-or-later and the GitHub repository is public,
   so the site may say it is open source under the GPL and link to the source.
-- The hero illustration follows the real app: the navigation reads Overview, Events,
-  Protections, Health, and an event is marked "Blocked" or "Finding". BoxCop has no
-  approval step, so do not show held or approved actions.
+- Keep the hero screenshots (`assets/app-events-light.png` and `assets/app-events-dark.png`)
+  and `docs/images/` in sync when UI changes ship.
 - If the brand files change, copy them again from `../brand/` into `assets/`.

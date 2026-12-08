@@ -120,8 +120,9 @@ These are not fixed. Most are design limits that need more than a patch.
   `127.0.0.1:8794` and `:8795` without authentication. Another local user who
   binds the port first receives the routed requests.
 - **The Endpoint Security handler is serial and unmuted.** Every file open on
-  the machine passes through it. No deadline miss was found; it is a
-  performance risk.
+  the machine passes through it (non-agent and write-only opens now take a
+  zero-lock fast path, but kernel-level path/process muting is still needed to
+  eliminate callback volume altogether).
 
 ### Low
 
@@ -139,8 +140,6 @@ These are not fixed. Most are design limits that need more than a patch.
 - The install gate refetches full package metadata for every tarball and
   redownloads the whole feed every 15 minutes with no conditional request.
 - Hook removal rewrites the agent config with sorted keys, after an exact backup.
-- `desktop/macos/scripts/ci_swift_tests.sh` expects a single test bundle and
-  fails with newer Swift toolchains that build one per target.
 
 ## Checked and found sound
 

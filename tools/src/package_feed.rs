@@ -738,7 +738,6 @@ pub fn collect(opts: CollectOptions<'_>) -> Result<(Vec<Value>, Value, Value), S
         }),
     );
 
-    let _ = base64::engine::general_purpose::STANDARD;
     Ok((records, Value::Object(metadata), github))
 }
 

@@ -3,7 +3,7 @@ import Darwin
 import SystemConfiguration
 import BoxCopCore
 
-/// Machine-wide, observation-only service. Flow callbacks never wait for this queue.
+/// Machine-wide extension control and journal service. Flow callbacks never wait for this queue.
 final class NetworkActivityService: @unchecked Sendable {
     static let socketPath = "/var/run/local.boxcop.network.sock"
     static let root = URL(fileURLWithPath: "/Library/Application Support/BoxCopNetwork.noindex")
@@ -32,10 +32,12 @@ final class NetworkActivityService: @unchecked Sendable {
             guard lstat(path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR, info.st_uid == 0, info.st_mode & 0o022 == 0 else { throw CocoaError(.fileReadNoPermission) }
         }
         if mkdir(Self.root.path, 0o700) != 0 && errno != EEXIST { throw CocoaError(.fileWriteNoPermission) }
-        // One service per machine.
-        lockFD = open(Self.root.appendingPathComponent("service.lock").path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
-        guard lockFD >= 0 else { throw CocoaError(.fileLocking) }
-        guard flock(lockFD, LOCK_EX | LOCK_NB) == 0 else { close(lockFD); lockFD = -1; throw CocoaError(.fileLocking) }
+        // One service per machine. Close lockFD if initialization throws before `deinit` can run.
+        let acquiredLockFD = open(Self.root.appendingPathComponent("service.lock").path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard acquiredLockFD >= 0 else { throw CocoaError(.fileLocking) }
+        guard flock(acquiredLockFD, LOCK_EX | LOCK_NB) == 0 else { close(acquiredLockFD); throw CocoaError(.fileLocking) }
+        var initialized = false
+        defer { if !initialized { close(acquiredLockFD) } }
         journal = try NetworkActivityJournal(directory: Self.root)
         let ownerFile = Self.root.appendingPathComponent("activity-owner.txt")
         let fd = open(ownerFile.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
@@ -55,6 +57,8 @@ final class NetworkActivityService: @unchecked Sendable {
             let data = Data(String(uid).utf8)
             guard FileManager.default.createFile(atPath: ownerFile.path, contents: data, attributes: [.posixPermissions: 0o600]) else { throw CocoaError(.fileWriteNoPermission) }
         }
+        lockFD = acquiredLockFD
+        initialized = true
         recent = Array(try journal.events().suffix(100))
         do {
             summaryStore = try NetworkSummaryStore(directory: Self.root)

@@ -163,21 +163,21 @@ pub fn validate_context(context: &Value) -> Result<(), String> {
         return Err("Invalid enforcement mode".into());
     }
 
-    for (name, limit) in [
-        ("events", 64usize),
-        ("links", 256),
-        ("artifacts", 64),
-        ("sources", 16),
-        ("issues", 32),
-    ] {
+    let checked_array = |name: &str, limit: usize| -> Result<&[Value], String> {
         let arr = obj[name]
             .as_array()
             .ok_or_else(|| "Invalid collection".to_string())?;
         if arr.len() > limit {
             return Err("Invalid collection".into());
         }
-    }
-    for issue in obj["issues"].as_array().unwrap() {
+        Ok(arr.as_slice())
+    };
+    let events = checked_array("events", 64)?;
+    let links = checked_array("links", 256)?;
+    let artifacts = checked_array("artifacts", 64)?;
+    let sources = checked_array("sources", 16)?;
+    let issues = checked_array("issues", 32)?;
+    for issue in issues {
         check_text(issue, 128)?;
     }
 
@@ -200,7 +200,7 @@ pub fn validate_context(context: &Value) -> Result<(), String> {
     let optional_event: HashSet<&str> = ["bundleID", "pid", "windowTitle"].into_iter().collect();
 
     let mut ids: HashSet<String> = HashSet::new();
-    for ev_val in obj["events"].as_array().unwrap() {
+    for ev_val in events {
         let ev = ev_val
             .as_object()
             .ok_or_else(|| "Invalid event".to_string())?;
@@ -288,7 +288,7 @@ pub fn validate_context(context: &Value) -> Result<(), String> {
         for reference in related {
             check_event_id(reference)?;
         }
-        let kind = ev["kind"].as_str().unwrap();
+        let kind = check_text(&ev["kind"], 128)?;
         if (kind == ENGINE_KIND) != ev_id.starts_with(ENGINE_PREFIX) {
             return Err("Security event identity mismatch".into());
         }
@@ -297,7 +297,7 @@ pub fn validate_context(context: &Value) -> Result<(), String> {
         }
     }
 
-    for link_val in obj["links"].as_array().unwrap() {
+    for link_val in links {
         let link = link_val
             .as_object()
             .ok_or_else(|| "Invalid link".to_string())?;
@@ -323,7 +323,7 @@ pub fn validate_context(context: &Value) -> Result<(), String> {
         check_text(&link["relation"], 128)?;
     }
 
-    for art_val in obj["artifacts"].as_array().unwrap() {
+    for art_val in artifacts {
         let art = art_val
             .as_object()
             .ok_or_else(|| "Invalid artifact".to_string())?;
@@ -354,7 +354,7 @@ pub fn validate_context(context: &Value) -> Result<(), String> {
         }
     }
 
-    for src_val in obj["sources"].as_array().unwrap() {
+    for src_val in sources {
         let src = src_val
             .as_object()
             .ok_or_else(|| "Invalid source state".to_string())?;
@@ -410,13 +410,13 @@ impl WorkflowContextStore {
         if let Some(ref judge) = self.judge {
             judge.clear();
         }
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.context = None;
         st.accepted_at = None;
     }
 
     pub fn for_judgment(&self) -> Option<Value> {
-        let st = self.state.lock().unwrap();
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let accepted = st.accepted_at?;
         if (self.clock)() - accepted > 15.0 {
             return None;
@@ -427,16 +427,21 @@ impl WorkflowContextStore {
     pub fn accept(&self, context: &Value, classifier: &ContentClassifier) -> Result<Value, String> {
         validate_context(context)?;
         {
-            let mut st = self.state.lock().unwrap();
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.context = Some(context.clone());
             st.accepted_at = Some((self.clock)());
         }
         let mut signals: Vec<Value> = Vec::new();
         let mut classified: usize = 0;
         let mut omitted: usize = 0;
-        let events = context["events"].as_array().unwrap();
+        let events = context["events"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
         for event in events.iter().rev() {
-            let fields = event["fields"].as_object().unwrap();
+            let Some(fields) = event["fields"].as_object() else {
+                continue;
+            };
             let decision = fields
                 .get("decision")
                 .and_then(|d| d.get("value"))
@@ -479,14 +484,14 @@ impl WorkflowContextStore {
                 }
             }
         }
-        let issues_nonempty = !context["issues"].as_array().unwrap().is_empty();
+        let issues_nonempty = context["issues"]
+            .as_array()
+            .is_some_and(|arr| !arr.is_empty());
         let omitted_events = context["omittedEvents"].as_i64().unwrap_or(0) > 0;
         let timeline_dropped = context["timelineDropped"].as_i64().unwrap_or(0) > 0;
         let inactive_source = context["sources"]
             .as_array()
-            .unwrap()
-            .iter()
-            .any(|s| s["state"].as_str() != Some("active"));
+            .is_some_and(|arr| arr.iter().any(|s| s["state"].as_str() != Some("active")));
         let incomplete =
             omitted > 0 || issues_nonempty || omitted_events || timeline_dropped || inactive_source;
         if let Some(ref judge) = self.judge {
@@ -494,11 +499,12 @@ impl WorkflowContextStore {
         }
         let judgment = self.judge.as_ref().map(|j| j.status());
         signals.truncate(16);
+        let link_count = context["links"].as_array().map_or(0, Vec::len);
         Ok(json!({
             "judgment": judgment,
             "contextID": context["contextID"],
             "eventCount": events.len(),
-            "linkCount": context["links"].as_array().unwrap().len(),
+            "linkCount": link_count,
             "incomplete": incomplete,
             "classifiedFields": classified,
             "omittedTextFields": omitted,

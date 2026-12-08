@@ -81,7 +81,7 @@ impl ClassifierUsage {
             return Err("Invalid classifier usage counter".into());
         }
         let persist = {
-            let mut st = self.state.lock().unwrap();
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             *st.counts
                 .entry(backend.to_string())
                 .or_default()
@@ -92,7 +92,7 @@ impl ClassifierUsage {
         if persist {
             if let Some(ref s) = self.store {
                 if s.record_classifier_usage(backend, counter).is_err() {
-                    let mut st = self.state.lock().unwrap();
+                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                     st.persistence_ok = false;
                 }
             }
@@ -101,7 +101,7 @@ impl ClassifierUsage {
     }
 
     pub fn snapshot(&self) -> UsageSnapshot {
-        let st = self.state.lock().unwrap();
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         UsageSnapshot {
             persistence_ok: st.persistence_ok,
             backends: st.counts.clone(),

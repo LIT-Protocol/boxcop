@@ -76,7 +76,7 @@ fn validate_request(request: &Value) -> Result<(), String> {
 
     let mut expected: HashSet<&'static str> = ["version", "id", "op"].into_iter().collect();
     match operation {
-        "status" | "shutdown" => {}
+        "status" | "shutdown" | "workflow_clear" => {}
         "package_protection" => {
             expected.insert("action");
         }
@@ -94,7 +94,6 @@ fn validate_request(request: &Value) -> Result<(), String> {
         "workflow_context" => {
             expected.insert("context");
         }
-        "workflow_clear" => {}
         _ => return Err("Invalid operation".into()),
     }
 
@@ -120,96 +119,99 @@ fn validate_request(request: &Value) -> Result<(), String> {
         return Err("Invalid fields".into());
     }
 
-    if operation == "package_protection" {
-        let action = obj
-            .get("action")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| "Invalid package action".to_string())?;
-        if !release && !matches!(action, "status" | "enable" | "disable") {
-            return Err("Invalid package action".into());
-        }
-        if release {
-            let eco = obj
-                .get("ecosystem")
+    match operation {
+        "package_protection" => {
+            let action = obj
+                .get("action")
                 .and_then(|v| v.as_str())
-                .ok_or_else(|| "Invalid ecosystem".to_string())?;
-            if !matches!(eco, "npm" | "PyPI") {
-                return Err("Invalid ecosystem".into());
+                .ok_or_else(|| "Invalid package action".to_string())?;
+            if !release && !matches!(action, "status" | "enable" | "disable") {
+                return Err("Invalid package action".into());
             }
-            let pkg = obj
-                .get("package")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| "Invalid release".to_string())?;
-            let ver = obj
-                .get("package_version")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| "Invalid release".to_string())?;
-            let pkg_len = pkg.chars().count();
-            let ver_len = ver.chars().count();
-            if pkg_len == 0 || pkg_len > 214 || ver_len == 0 || ver_len > 128 {
-                return Err("Invalid release".into());
-            }
-        }
-    } else if operation == "script_protection" {
-        let action = obj
-            .get("action")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| "Invalid install-script action".to_string())?;
-        if !matches!(action, "status" | "enable" | "disable" | "allow" | "revoke") {
-            return Err("Invalid install-script action".into());
-        }
-        for key in ["package", "host"] {
-            let val = obj
-                .get(key)
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| "Invalid install-script rule".to_string())?;
-            if val.chars().count() > 255 {
-                return Err("Invalid install-script rule".into());
+            if release {
+                let eco = obj
+                    .get("ecosystem")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "Invalid ecosystem".to_string())?;
+                if !matches!(eco, "npm" | "PyPI") {
+                    return Err("Invalid ecosystem".into());
+                }
+                let pkg = obj
+                    .get("package")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "Invalid release".to_string())?;
+                let ver = obj
+                    .get("package_version")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "Invalid release".to_string())?;
+                let pkg_len = pkg.chars().count();
+                let ver_len = ver.chars().count();
+                if pkg_len == 0 || pkg_len > 214 || ver_len == 0 || ver_len > 128 {
+                    return Err("Invalid release".into());
+                }
             }
         }
-    } else if operation == "workflow_context" {
-        let ctx = obj
-            .get("context")
-            .ok_or_else(|| "Invalid context".to_string())?;
-        validate_context(ctx)?;
-    } else if operation == "approve_command" {
-        let event_id = obj
-            .get("event_id")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| "Invalid event id".to_string())?;
-        if event_id.chars().count() != 36 {
-            return Err("Invalid event id".into());
+        "script_protection" => {
+            let action = obj
+                .get("action")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "Invalid install-script action".to_string())?;
+            if !matches!(action, "status" | "enable" | "disable" | "allow" | "revoke") {
+                return Err("Invalid install-script action".into());
+            }
+            for key in ["package", "host"] {
+                let val = obj
+                    .get(key)
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "Invalid install-script rule".to_string())?;
+                if val.chars().count() > 255 {
+                    return Err("Invalid install-script rule".into());
+                }
+            }
         }
-    } else if operation == "security_events" {
-        let limit = obj
-            .get("limit")
-            .and_then(as_exact_i64)
-            .ok_or_else(|| "Invalid limit".to_string())?;
-        if !(1..=200).contains(&limit) {
-            return Err("Invalid limit".into());
+        "workflow_context" => {
+            let ctx = obj
+                .get("context")
+                .ok_or_else(|| "Invalid context".to_string())?;
+            validate_context(ctx)?;
         }
+        "approve_command" => {
+            let event_id = obj
+                .get("event_id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "Invalid event id".to_string())?;
+            if event_id.chars().count() != 36 {
+                return Err("Invalid event id".into());
+            }
+        }
+        "security_events" => {
+            let limit = obj
+                .get("limit")
+                .and_then(as_exact_i64)
+                .ok_or_else(|| "Invalid limit".to_string())?;
+            if !(1..=200).contains(&limit) {
+                return Err("Invalid limit".into());
+            }
+        }
+        _ => {}
     }
     Ok(())
 }
 
 fn ensure_package_runtime(engine: &Engine) -> Arc<PackageRuntime> {
-    let mut guard = engine.package_runtime.lock().unwrap();
-    if let Some(ref rt) = *guard {
-        return rt.clone();
-    }
-    let rt = Arc::new(PackageRuntime::default());
-    *guard = Some(rt.clone());
-    rt
+    let mut guard = engine
+        .package_runtime
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    Arc::clone(guard.get_or_insert_with(|| Arc::new(PackageRuntime::default())))
 }
 
 fn ensure_script_runtime(engine: &Engine) -> Arc<ScriptRuntime> {
-    let mut guard = engine.script_runtime.lock().unwrap();
-    if let Some(ref rt) = *guard {
-        return rt.clone();
-    }
-    let rt = Arc::new(ScriptRuntime::default());
-    *guard = Some(rt.clone());
-    rt
+    let mut guard = engine
+        .script_runtime
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    Arc::clone(guard.get_or_insert_with(|| Arc::new(ScriptRuntime::default())))
 }
 
 fn dispatch(request: &Value, engine: &Engine) -> Result<Value, String> {
@@ -245,14 +247,14 @@ fn dispatch(request: &Value, engine: &Engine) -> Result<Value, String> {
             let pkg_dir = engine
                 .package_runtime
                 .lock()
-                .unwrap()
+                .unwrap_or_else(|e| e.into_inner())
                 .as_ref()
                 .map(|r| r.directory.clone())
                 .unwrap_or_else(package_state_directory);
             let script_dir = engine
                 .script_runtime
                 .lock()
-                .unwrap()
+                .unwrap_or_else(|e| e.into_inner())
                 .as_ref()
                 .map(|r| r.directory.clone())
                 .unwrap_or_else(package_scripts::state_directory);
@@ -283,17 +285,15 @@ fn dispatch(request: &Value, engine: &Engine) -> Result<Value, String> {
             let registry = engine
                 .package_runtime
                 .lock()
-                .unwrap()
+                .unwrap_or_else(|e| e.into_inner())
                 .as_ref()
-                .map(|r| r.has_server())
-                .unwrap_or(false);
+                .is_some_and(|r| r.has_server());
             let scripts = engine
                 .script_runtime
                 .lock()
-                .unwrap()
+                .unwrap_or_else(|e| e.into_inner())
                 .as_ref()
-                .map(|r| r.has_proxy())
-                .unwrap_or(false);
+                .is_some_and(|r| r.has_proxy());
             let mut obj = Map::new();
             obj.insert("ready".to_string(), json!(true));
             obj.insert("protocol".to_string(), json!(1));
@@ -367,34 +367,6 @@ fn encode_frame(response: &Value) -> Vec<u8> {
     }
 }
 
-fn write_raw_fd(fd: RawFd, data: &[u8]) -> io::Result<()> {
-    let mut offset = 0;
-    while offset < data.len() {
-        let n = unsafe {
-            libc::write(
-                fd,
-                data[offset..].as_ptr() as *const libc::c_void,
-                data.len() - offset,
-            )
-        };
-        if n < 0 {
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(err);
-        }
-        if n == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::WriteZero,
-                "Response pipe closed",
-            ));
-        }
-        offset += n as usize;
-    }
-    Ok(())
-}
-
 fn check_directory(info: &libc::stat, final_dir: bool) -> Result<(), String> {
     let mode = info.st_mode & 0o7777;
     if !is_dir(info.st_mode) {
@@ -454,12 +426,11 @@ pub fn private_store(raw_path: &str, timeout_secs: u64) -> Result<Store, String>
     let mut parts: Vec<String> = Vec::new();
     for comp in path.components() {
         match comp {
-            Component::RootDir => {}
+            Component::RootDir | Component::CurDir => {}
             Component::Normal(p) => {
                 let s = p.to_str().ok_or_else(|| "Invalid UTF-8 path".to_string())?;
                 parts.push(s.to_string());
             }
-            Component::CurDir => {}
             Component::ParentDir | Component::Prefix(_) => {
                 return Err("An absolute private data directory is required".into());
             }
@@ -470,8 +441,7 @@ pub fn private_store(raw_path: &str, timeout_secs: u64) -> Result<Store, String>
     }
 
     let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
-    let c_root = CString::new("/").unwrap();
-    let root_raw = unsafe { libc::open(c_root.as_ptr(), flags) };
+    let root_raw = unsafe { libc::open(c"/".as_ptr(), flags) };
     if root_raw < 0 {
         return Err(io::Error::last_os_error().to_string());
     }
@@ -566,73 +536,54 @@ pub fn serve<R: BufRead, W: Write>(
     }
 }
 
-struct RawFdWriter(RawFd);
-impl Write for RawFdWriter {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        write_raw_fd(self.0, buf)?;
-        Ok(buf.len())
+struct UmaskGuard(libc::mode_t);
+
+impl UmaskGuard {
+    fn set(mask: libc::mode_t) -> Self {
+        Self(unsafe { libc::umask(mask) })
     }
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
+}
+
+impl Drop for UmaskGuard {
+    fn drop(&mut self) {
+        unsafe {
+            libc::umask(self.0);
+        }
     }
 }
 
 pub fn main_with_args(arguments: &[String]) -> i32 {
-    if arguments.first().map(|s| s.as_str()) == Some("--package-setup") {
-        return package_service::management_main(&arguments[1..]);
-    }
-    if arguments.len() == 1 && arguments[0] == "--self-test" {
-        return self_test::main();
-    }
-    if arguments.first().map(|s| s.as_str()) == Some("--protection-status") {
-        return self_test::protection_status(&arguments[1..]);
-    }
-    if arguments.first().map(|s| s.as_str()) == Some("--contain") {
-        return containment::main_args(&arguments[1..]);
-    }
-    if arguments.first().map(|s| s.as_str()) == Some("--software-remediation") {
-        return software_remediation::main(&arguments[1..]);
-    }
-    if arguments.first().map(|s| s.as_str()) == Some("--software-inventory") {
-        return software_inventory::main(&arguments[1..]);
-    }
-    if matches!(
-        arguments.first().map(|s| s.as_str()),
-        Some("--host-agent-hook" | "--host-agent-integrations")
-    ) {
-        return host_agents::main(arguments);
+    match arguments.first().map(String::as_str) {
+        Some("--package-setup") => return package_service::management_main(&arguments[1..]),
+        Some("--self-test") if arguments.len() == 1 => return self_test::main(),
+        Some("--protection-status") => return self_test::protection_status(&arguments[1..]),
+        Some("--contain") => return containment::main_args(&arguments[1..]),
+        Some("--software-remediation") => return software_remediation::main(&arguments[1..]),
+        Some("--software-inventory") => return software_inventory::main(&arguments[1..]),
+        Some("--host-agent-hook" | "--host-agent-integrations") => {
+            return host_agents::main(arguments);
+        }
+        _ => {}
     }
 
-    let previous_mask = unsafe { libc::umask(0o077) };
-    let code = (|| {
-        if arguments.len() != 2 || arguments[0] != "--data-dir" {
+    let _umask_guard = UmaskGuard::set(0o077);
+    if arguments.len() != 2 || arguments[0] != "--data-dir" {
+        let _ = io::stderr().write_all(b"BoxCop engine could not start.\n");
+        return 2;
+    }
+    let store = match private_store(&arguments[1], 10) {
+        Ok(s) => s,
+        Err(_) => {
             let _ = io::stderr().write_all(b"BoxCop engine could not start.\n");
             return 2;
         }
-        let store = match private_store(&arguments[1], 10) {
-            Ok(s) => s,
-            Err(_) => {
-                let _ = io::stderr().write_all(b"BoxCop engine could not start.\n");
-                return 2;
-            }
-        };
-        let engine = Engine::new(store);
-        let stdin = io::stdin();
-        let reader = BufReader::new(stdin.lock());
-        let writer = RawFdWriter(libc::STDOUT_FILENO);
-        let exit_code = serve(reader, writer, &engine).unwrap_or(1);
-        if let Some(pkg) = engine.package_runtime.lock().unwrap().as_ref() {
-            pkg.close();
-        }
-        if let Some(scr) = engine.script_runtime.lock().unwrap().as_ref() {
-            scr.close();
-        }
-        exit_code
-    })();
-    unsafe {
-        libc::umask(previous_mask);
-    }
-    code
+    };
+    let engine = Engine::new(store);
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let exit_code = serve(BufReader::new(stdin.lock()), stdout.lock(), &engine).unwrap_or(1);
+    engine.close_runtimes();
+    exit_code
 }
 
 pub fn main_entry() -> i32 {

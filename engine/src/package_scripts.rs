@@ -1,7 +1,9 @@
 //! Contain dependency install scripts: no network except an allowlisting local proxy.
 
 use crate::event_log::EventLog;
-use crate::fs_util::{atomic_write, format_iso_utc_secs, home_dir, private_directory, random_hex};
+use crate::fs_util::{
+    atomic_write, create_private_new, format_iso_utc_secs, home_dir, private_directory, random_hex,
+};
 use crate::http_util::{
     accept_backoff, bind_loopback, read_http_request, wake_loopback, write_http_response,
     HttpRequest, Semaphore, MAX_CONNECTIONS,
@@ -13,11 +15,11 @@ use chrono::Utc;
 use regex::Regex;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeSet, VecDeque};
-use std::ffi::CString;
-use std::fs::{self, File};
+use std::fmt::Write as _;
+use std::fs;
 use std::io::{self, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
-use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -342,8 +344,7 @@ pub fn sandbox_available() -> bool {
     if !cfg!(target_os = "macos") {
         return false;
     }
-    let c_path = CString::new(SANDBOX).unwrap();
-    if unsafe { libc::access(c_path.as_ptr(), libc::X_OK) } != 0 {
+    if unsafe { libc::access(c"/usr/bin/sandbox-exec".as_ptr(), libc::X_OK) } != 0 {
         return false;
     }
     Command::new(SANDBOX)
@@ -579,14 +580,13 @@ impl Guard {
             agent,
             started: Instant::now(),
         };
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.runs.push_back(info);
         while st.runs.len() > 512
             || st
                 .runs
                 .front()
-                .map(|r| r.started.elapsed() > Duration::from_secs(7200))
-                .unwrap_or(false)
+                .is_some_and(|r| r.started.elapsed() > Duration::from_secs(7200))
         {
             st.runs.pop_front();
         }
@@ -596,18 +596,16 @@ impl Guard {
     pub fn decide_detail(&self, token: Option<&str>, host_raw: &str, port: u16) -> bool {
         let host = host_raw.to_ascii_lowercase();
         let host = host.trim_end_matches('.');
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let run = token.and_then(|tok| st.runs.iter().find(|r| r.token == tok).cloned());
         let pkg = run.as_ref().and_then(|r| r.package.as_deref());
         let allowed = self.ports.contains(&port)
             && is_valid_host(host)
             && (DEFAULT_HOSTS.contains(&host)
-                || pkg
-                    .map(|p| {
-                        package_default_hosts(p).contains(&host)
-                            || st.exceptions.contains(&(p.to_string(), host.to_string()))
-                    })
-                    .unwrap_or(false));
+                || pkg.is_some_and(|p| {
+                    package_default_hosts(p).contains(&host)
+                        || st.exceptions.contains(&(p.to_string(), host.to_string()))
+                }));
         if !allowed {
             let host_clipped: String = host.chars().take(253).collect();
             self.record_blocked(&mut st, run.as_ref(), &host_clipped, port);
@@ -702,7 +700,7 @@ impl Guard {
         if !is_valid_package(package) || !is_valid_host(host) {
             return Err("Choose a package name and a destination hostname".into());
         }
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let pair = (package.to_string(), host.to_string());
         if action == "allow" {
             st.exceptions.insert(pair);
@@ -722,7 +720,7 @@ impl Guard {
     }
 
     pub fn snapshot(&self) -> (Vec<Value>, Vec<Value>) {
-        let st = self.state.lock().unwrap();
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let blocked = st
             .blocked
             .iter()
@@ -773,7 +771,7 @@ impl ProxyGuard for Guard {
     }
 
     fn tunnel_refused(&self, token: Option<&str>, sni_host: &str, port: u16) {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let run = token.and_then(|tok| st.runs.iter().find(|r| r.token == tok).cloned());
         self.record_blocked(&mut st, run.as_ref(), sni_host, port);
     }
@@ -809,7 +807,7 @@ impl ProxyServer {
         if !self.stop.swap(true, Ordering::SeqCst) {
             wake_loopback(self.port);
         }
-        if let Some(h) = self.handle.lock().unwrap().take() {
+        if let Some(h) = self.handle.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let _ = h.join();
         }
     }
@@ -963,7 +961,7 @@ pub fn client_hello_sni(data: &[u8]) -> ClientHelloSni {
     let mut needed: Option<usize> = None;
     let mut rest = data;
     let mut first = true;
-    while needed.map(|n| handshake.len() < n).unwrap_or(true) {
+    while needed.is_none_or(|n| handshake.len() < n) {
         let bad = if first {
             ClientHelloSni::NotTls
         } else {
@@ -1317,8 +1315,12 @@ fn handle_proxy_connection(
     // name. Forwarding the client's own Host would let it reach any other site served
     // from the approved host's addresses (shared CDN edges route plain HTTP by Host).
     match parsed.port() {
-        Some(explicit) => head_buf.push_str(&format!("Host: {host}:{explicit}\r\n")),
-        None => head_buf.push_str(&format!("Host: {host}\r\n")),
+        Some(explicit) => {
+            let _ = write!(head_buf, "Host: {host}:{explicit}\r\n");
+        }
+        None => {
+            let _ = write!(head_buf, "Host: {host}\r\n");
+        }
     }
     for (name, value) in &req.headers {
         let lower = name.to_ascii_lowercase();
@@ -1328,7 +1330,7 @@ fn handle_proxy_connection(
         ) {
             continue;
         }
-        head_buf.push_str(&format!("{name}: {value}\r\n"));
+        let _ = write!(head_buf, "{name}: {value}\r\n");
     }
     head_buf.push_str("Connection: close\r\n\r\n");
     if upstream.write_all(head_buf.as_bytes()).is_err() {
@@ -1419,7 +1421,7 @@ impl ControlServer {
         if !self.stop.swap(true, Ordering::SeqCst) {
             let _ = UnixStream::connect(&self.path);
         }
-        if let Some(h) = self.handle.lock().unwrap().take() {
+        if let Some(h) = self.handle.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let _ = h.join();
         }
         let _ = fs::remove_file(&self.path);
@@ -1432,31 +1434,26 @@ impl Drop for ControlServer {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn peer_pid(stream: &UnixStream) -> Option<i32> {
+    let mut pid: libc::pid_t = 0;
+    let mut len: libc::socklen_t = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
+    // SOL_LOCAL = 0, LOCAL_PEERPID = 2 on macOS
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            0,
+            2,
+            (&mut pid as *mut libc::pid_t).cast::<libc::c_void>(),
+            &mut len,
+        )
+    };
+    (rc == 0).then_some(pid)
+}
+
+#[cfg(not(target_os = "macos"))]
 fn peer_pid(_stream: &UnixStream) -> Option<i32> {
-    #[cfg(target_os = "macos")]
-    {
-        let mut pid: libc::pid_t = 0;
-        let mut len: libc::socklen_t = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
-        // SOL_LOCAL = 0, LOCAL_PEERPID = 2 on macOS
-        let rc = unsafe {
-            libc::getsockopt(
-                _stream.as_raw_fd(),
-                0,
-                2,
-                (&mut pid as *mut libc::pid_t).cast::<libc::c_void>(),
-                &mut len,
-            )
-        };
-        if rc == 0 {
-            Some(pid)
-        } else {
-            None
-        }
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        None
-    }
+    None
 }
 
 fn handle_control_connection(mut stream: UnixStream, guard: Arc<Guard>, initiator_fn: InitiatorFn) {
@@ -1583,15 +1580,24 @@ impl ScriptRuntime {
     }
 
     pub fn has_proxy(&self) -> bool {
-        self.state.lock().unwrap().proxy.is_some()
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .proxy
+            .is_some()
     }
 
     pub fn proxy_port(&self) -> Option<u16> {
-        self.state.lock().unwrap().proxy.as_ref().map(|p| p.port)
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .proxy
+            .as_ref()
+            .map(|p| p.port)
     }
 
     pub fn status(&self) -> Value {
-        let st = self.state.lock().unwrap();
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         self.status_locked(&st)
     }
 
@@ -1625,7 +1631,7 @@ impl ScriptRuntime {
     }
 
     pub fn command(&self, action: &str, package: &str, host: &str) -> Value {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if !st.closed {
             let mut effective = action;
             if effective != "status" {
@@ -1633,10 +1639,7 @@ impl ScriptRuntime {
             }
             if effective == "status" && !st.initialized {
                 st.initialized = true;
-                if routing_status(&self.home, &self.shell)
-                    .map(|(managed, _)| managed)
-                    .unwrap_or(false)
-                {
+                if routing_status(&self.home, &self.shell).is_ok_and(|(managed, _)| managed) {
                     effective = "enable";
                 }
             }
@@ -1686,25 +1689,11 @@ impl ScriptRuntime {
         let tmp_shell = self
             .directory
             .join(format!(".boxcop-script-shell.{}", random_hex(4)));
-        let c_tmp = CString::new(tmp_shell.as_os_str().as_bytes())
-            .map_err(|_| "Invalid shell path".to_string())?;
-        let fd = unsafe {
-            libc::open(
-                c_tmp.as_ptr(),
-                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC,
-                0o700 as libc::c_uint,
-            )
-        };
-        if fd < 0 {
-            return Err(io::Error::last_os_error().to_string());
-        }
         let write_res = (|| -> io::Result<()> {
-            let mut file = unsafe { File::from_raw_fd(fd) };
+            let mut file = create_private_new(&tmp_shell, 0o700)?;
             file.write_all(wrapper(&self.directory, self.port, REGISTRY_PORT).as_bytes())?;
             file.flush()?;
-            unsafe {
-                libc::fchmod(file.as_raw_fd(), 0o755);
-            }
+            file.set_permissions(fs::Permissions::from_mode(0o755))?;
             Ok(())
         })();
         if let Err(e) = write_res {
@@ -1770,7 +1759,7 @@ impl ScriptRuntime {
     }
 
     pub fn close(&self) {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.closed = true;
         self.stop_locked(&mut st);
     }

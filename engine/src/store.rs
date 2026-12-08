@@ -1,14 +1,14 @@
 //! SQLite decision audit store and local review copies of denied hook commands.
 
 use crate::classifier_usage::{empty_counts, UsageBackend, UsageMap, BACKENDS, COUNTERS};
-use crate::fs_util::private_directory;
+use crate::fs_util::{open_lock_file, private_directory};
 use crate::models::{policies, PolicyStatus, Record};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::ffi::CString;
-use std::os::unix::ffi::OsStrExt;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -44,22 +44,10 @@ impl Store {
                 private_directory(parent).map_err(|e| e.to_string())?;
             }
         }
-        let c_path = CString::new(path.as_os_str().as_bytes())
-            .map_err(|_| "Invalid database path".to_string())?;
-        let fd = unsafe {
-            libc::open(
-                c_path.as_ptr(),
-                libc::O_CREAT | libc::O_RDWR | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                0o600 as libc::c_uint,
-            )
-        };
-        if fd < 0 {
-            return Err(std::io::Error::last_os_error().to_string());
-        }
-        unsafe {
-            libc::fchmod(fd, 0o600);
-            libc::close(fd);
-        }
+        let file = open_lock_file(&path).map_err(|e| e.to_string())?;
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|e| e.to_string())?;
+        drop(file);
 
         let store = Self { path, timeout_secs };
         let conn = store.connect(None)?;

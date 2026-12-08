@@ -2,29 +2,37 @@
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use rand::{rngs::SysRng, TryRng};
-use std::ffi::CString;
-use std::fs::{self, File};
+use std::ffi::{CStr, CString};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
-/// Return the user's home directory, respecting the `HOME` environment variable first
-/// (matching Python's `Path.home()`).
+/// Return the user's home directory, respecting `HOME` first and falling back to `getpwuid_r`.
 pub fn home_dir() -> PathBuf {
     if let Ok(home) = std::env::var("HOME") {
         if !home.is_empty() {
             return PathBuf::from(home);
         }
     }
-    // Fallback via getpwuid if HOME is unset.
-    unsafe {
-        let pw = libc::getpwuid(libc::getuid());
-        if !pw.is_null() && !(*pw).pw_dir.is_null() {
-            let cstr = std::ffi::CStr::from_ptr((*pw).pw_dir);
-            return PathBuf::from(std::ffi::OsStr::from_bytes(cstr.to_bytes()));
-        }
+    let uid = current_uid();
+    let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut buf = vec![0u8; 4096];
+    let mut result: *mut libc::passwd = std::ptr::null_mut();
+    let rc = unsafe {
+        libc::getpwuid_r(
+            uid,
+            &mut pwd,
+            buf.as_mut_ptr().cast::<libc::c_char>(),
+            buf.len(),
+            &mut result,
+        )
+    };
+    if rc == 0 && !result.is_null() && !pwd.pw_dir.is_null() {
+        let cstr = unsafe { CStr::from_ptr(pwd.pw_dir) };
+        return PathBuf::from(std::ffi::OsStr::from_bytes(cstr.to_bytes()));
     }
     PathBuf::from("/")
 }
@@ -82,6 +90,35 @@ pub fn private_directory(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Open an existing path read-only without following symlinks (`O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`).
+pub fn open_readonly_nofollow(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+}
+
+/// Open or create an owner-only (`0o600`) lock file without following symlinks.
+pub fn open_lock_file(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+}
+
+/// Create a brand-new file exclusively (`O_CREAT | O_EXCL | O_NOFOLLOW`) with `mode`.
+pub fn create_private_new(path: &Path, mode: u32) -> io::Result<File> {
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(mode)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+}
+
 /// Atomically write `data` to `path` via an owner-only (`0o600`) temporary file in the same
 /// directory, fsyncing before rename.
 pub fn atomic_write(path: &Path, data: &[u8]) -> io::Result<()> {
@@ -93,28 +130,15 @@ pub fn atomic_write(path: &Path, data: &[u8]) -> io::Result<()> {
     let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("tmp");
     let tmp_name = format!(".{name}.{}", random_hex(8));
     let tmp_path = parent.join(&tmp_name);
-    let c_tmp = CString::new(tmp_path.as_os_str().as_bytes())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in path"))?;
-    let fd = unsafe {
-        libc::open(
-            c_tmp.as_ptr(),
-            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            0o600 as libc::c_uint,
-        )
-    };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
+    let mut file = create_private_new(&tmp_path, 0o600)?;
     let write_res = (|| -> io::Result<()> {
-        let mut file = unsafe { File::from_raw_fd(fd) };
-        unsafe {
-            libc::fchmod(file.as_raw_fd(), 0o600);
-        }
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
         file.write_all(data)?;
         file.flush()?;
         file.sync_all()?;
         Ok(())
     })();
+    drop(file);
     if let Err(err) = write_res {
         let _ = fs::remove_file(&tmp_path);
         return Err(err);
@@ -144,8 +168,7 @@ pub fn open_root(path: &Path) -> Result<OwnedFd, io::Error> {
     }
     let flags =
         libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
-    let root_c = CString::new("/").unwrap();
-    let raw = unsafe { libc::open(root_c.as_ptr(), flags) };
+    let raw = unsafe { libc::open(c"/".as_ptr(), flags) };
     if raw < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -275,12 +298,77 @@ pub fn flock_unlock(fd: RawFd) {
     }
 }
 
-/// Exact equivalent of Python's `posixpath.normpath`.
+/// Descriptor-backed POSIX directory iterator (`F_DUPFD_CLOEXEC` + `fdopendir`).
+pub struct DirStream {
+    ptr: *mut libc::DIR,
+}
+
+impl DirStream {
+    pub fn from_dir_fd(fd: RawFd) -> io::Result<Self> {
+        let dup_fd = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+        if dup_fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let dir = unsafe { libc::fdopendir(dup_fd) };
+        if dir.is_null() {
+            let err = io::Error::last_os_error();
+            unsafe {
+                libc::close(dup_fd);
+            }
+            return Err(err);
+        }
+        Ok(Self { ptr: dir })
+    }
+
+    pub fn next_entry(&mut self) -> io::Result<Option<Vec<u8>>> {
+        loop {
+            unsafe {
+                set_errno(0);
+                let ent = libc::readdir(self.ptr);
+                if ent.is_null() {
+                    let err = io::Error::last_os_error();
+                    if err.raw_os_error().unwrap_or(0) == 0 {
+                        return Ok(None);
+                    }
+                    return Err(err);
+                }
+                let name_ptr = (*ent).d_name.as_ptr();
+                let bytes = CStr::from_ptr(name_ptr).to_bytes();
+                if bytes == b"." || bytes == b".." {
+                    continue;
+                }
+                return Ok(Some(bytes.to_vec()));
+            }
+        }
+    }
+}
+
+impl Drop for DirStream {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe {
+                libc::closedir(self.ptr);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+unsafe fn set_errno(v: i32) {
+    *libc::__error() = v;
+}
+
+#[cfg(target_os = "linux")]
+unsafe fn set_errno(v: i32) {
+    *libc::__errno_location() = v;
+}
+
+/// Normalize a POSIX path lexically (collapsing `.`, `..`, and repeated slashes).
 pub fn posix_normpath(path: &str) -> String {
     if path.is_empty() {
         return ".".to_string();
     }
-    let mut initial_slashes = if path.starts_with('/') { 1 } else { 0 };
+    let mut initial_slashes = usize::from(path.starts_with('/'));
     // POSIX allows one or two initial slashes, but treats three or more as single slash.
     if initial_slashes == 1 && path.starts_with("//") && !path.starts_with("///") {
         initial_slashes = 2;
@@ -347,8 +435,7 @@ pub fn shlex_split_posix(input: &str) -> Result<Vec<String>, String> {
     shlex_tokenize(input, " \t\r\n", "")
 }
 
-/// POSIX `shlex.shlex(input, posix=True, punctuation_chars=punct)` with `whitespace_split=True`
-/// and custom `whitespace` (matching `server/supply_chain.py`).
+/// POSIX shell-style tokenizer with configurable whitespace and punctuation delimiters.
 pub fn shlex_tokenize(
     input: &str,
     whitespace: &str,
@@ -358,7 +445,7 @@ pub fn shlex_tokenize(
     let mut current = String::new();
     let mut in_token = false;
     let mut quote: Option<char> = None;
-    let mut chars = input.chars().peekable();
+    let mut chars = input.chars();
     let mut in_punct = false;
 
     while let Some(c) = chars.next() {
@@ -372,13 +459,11 @@ pub fn shlex_tokenize(
             } else {
                 // Inside double quotes, backslash escapes only `"` and `\`.
                 if c == '\\' {
-                    match chars.peek().copied() {
-                        Some('"') | Some('\\') => {
-                            current.push(chars.next().unwrap());
-                        }
-                        Some(_) => {
+                    match chars.next() {
+                        Some(next @ ('"' | '\\')) => current.push(next),
+                        Some(next) => {
                             current.push('\\');
-                            current.push(chars.next().unwrap());
+                            current.push(next);
                         }
                         None => return Err("No closing quotation".into()),
                     }
@@ -411,7 +496,7 @@ pub fn shlex_tokenize(
         }
 
         if !in_token && c == '#' {
-            // Python shlex skips comments starting with '#' when not inside a token.
+            // Skip '#' comments when not inside a token.
             for next in chars.by_ref() {
                 if next == '\n' {
                     if punctuation_chars.contains('\n') {

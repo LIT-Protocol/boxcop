@@ -158,22 +158,15 @@ impl UpstreamClient for HttpUpstream {
             return Err(UpstreamError::Status(resp.status()));
         }
         let mut data = Vec::new();
-        let mut reader = resp.into_reader();
-        let mut buf = [0u8; 65536];
-        loop {
-            let n = reader
-                .read(&mut buf)
-                .map_err(|e| UpstreamError::Transport(e.to_string()))?;
-            if n == 0 {
-                break;
-            }
-            data.extend_from_slice(&buf[..n]);
-            if data.len() > limit {
-                return Err(UpstreamError::SizeLimit(format!(
-                    "Registry metadata exceeds limit of {} MiB",
-                    limit / (1024 * 1024)
-                )));
-            }
+        resp.into_reader()
+            .take((limit as u64).saturating_add(1))
+            .read_to_end(&mut data)
+            .map_err(|e| UpstreamError::Transport(e.to_string()))?;
+        if data.len() > limit {
+            return Err(UpstreamError::SizeLimit(format!(
+                "Registry metadata exceeds limit of {} MiB",
+                limit / (1024 * 1024)
+            )));
         }
         serde_json::from_slice(&data).map_err(|e| UpstreamError::Invalid(e.to_string()))
     }
@@ -325,27 +318,20 @@ pub fn replacement<'a>(refused: &str, clean: impl IntoIterator<Item = &'a str>) 
     if all.is_empty() {
         return None;
     }
-    let releases: Vec<(SemverKey, &str)> = all
-        .iter()
-        .filter(|(k, _)| matches!(k.stage, Stage::Release))
-        .cloned()
-        .collect();
-    let ranked = if !releases.is_empty() { releases } else { all };
+    let has_release = all.iter().any(|(k, _)| matches!(k.stage, Stage::Release));
     let limit = semver_key(refused);
-    let older: Vec<(SemverKey, &str)> = match limit {
-        Some(ref lim) => ranked.iter().filter(|(k, _)| k < lim).cloned().collect(),
-        None => Vec::new(),
+    let pick = |only_older: bool| {
+        all.iter()
+            .filter(|(k, _)| !has_release || matches!(k.stage, Stage::Release))
+            .filter(|(k, _)| !only_older || limit.as_ref().is_some_and(|lim| k < lim))
+            .max_by(|a, b| a.0.cmp(&b.0))
+            .map(|(_, cand)| (*cand).to_string())
     };
-    let pool = if !older.is_empty() { older } else { ranked };
-    pool.into_iter()
-        .max_by(|a, b| a.0.cmp(&b.0))
-        .map(|(_, cand)| cand.to_string())
+    pick(true).or_else(|| pick(false))
 }
 
 pub fn is_self_test(ecosystem: &str, name: &str) -> bool {
-    package_name(ecosystem, name)
-        .map(|n| n.eq_ignore_ascii_case(TEST_PACKAGE))
-        .unwrap_or(false)
+    package_name(ecosystem, name).is_ok_and(|n| n.eq_ignore_ascii_case(TEST_PACKAGE))
 }
 
 pub fn whole_package(verdicts: &[Value]) -> Value {
@@ -465,7 +451,7 @@ impl Firewall {
                 "self_test": true,
             })
         } else {
-            let guard = self.store.read().unwrap();
+            let guard = self.store.read().unwrap_or_else(|e| e.into_inner());
             match (&guard.policy, candidate) {
                 (Some(policy), Some(cand)) => policy.assess(ecosystem, name, cand),
                 _ => json!({"decision": "unknown", "reports": []}),
@@ -965,7 +951,6 @@ impl Firewall {
 
 static NPM_FAILURE_PATH_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^/((?:@[^/]+/)?[^/]+)(?:/-/[^/]+|/[^/]+)?$").unwrap());
-static NON_ASCII_PRINTABLE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[^ -~]").unwrap());
 
 pub struct RegistryServer {
     pub firewall: Arc<Firewall>,
@@ -998,7 +983,7 @@ impl RegistryServer {
         if !self.stop.swap(true, Ordering::SeqCst) {
             wake_loopback(self.port);
         }
-        if let Some(handle) = self.handle.lock().unwrap().take() {
+        if let Some(handle) = self.handle.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let _ = handle.join();
         }
     }
@@ -1095,13 +1080,14 @@ fn record_registry_failure(
             } else {
                 dec.clone()
             };
-            if (req_path.starts_with("/npm/")
+            if req_path.starts_with("/npm/")
                 || req_path.starts_with("/pnpm/")
-                || trimmed.contains("/-/"))
-                && NPM_FAILURE_PATH_RE.is_match(&trimmed)
+                || trimmed.contains("/-/")
             {
-                let cap = NPM_FAILURE_PATH_RE.captures(&trimmed).unwrap();
-                (Some("npm"), Some(cap[1].to_string()))
+                match NPM_FAILURE_PATH_RE.captures(&trimmed) {
+                    Some(cap) => (Some("npm"), Some(cap[1].to_string())),
+                    None => (None, None),
+                }
             } else {
                 (None, None)
             }
@@ -1230,7 +1216,11 @@ fn handle_request(
 
     let outcome: Result<(), FirewallError> = (|| {
         if target == "/status" {
-            let mut status_val = firewall.store.read().unwrap().status();
+            let mut status_val = firewall
+                .store
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .status();
             if let Some(obj) = status_val.as_object_mut() {
                 obj.insert(
                     "blocked_requests".into(),
@@ -1273,8 +1263,7 @@ fn handle_request(
                 && matches!(parameter.trim(), "" | "q=1" | "q=1.0");
             let pnpm_client = req
                 .header("User-Agent")
-                .map(|ua| ua.contains("pnpm/"))
-                .unwrap_or(false);
+                .is_some_and(|ua| ua.contains("pnpm/"));
             let value = firewall.npm(target, &base, pnpm_client, compact)?;
             respond_json(stream, is_head, 200, &value, "application/json", None);
             return Ok(());
@@ -1335,10 +1324,16 @@ fn handle_request(
                             .collect()
                     })
                     .unwrap_or_default();
-                let sanitized_reason: String = NON_ASCII_PRINTABLE
-                    .replace_all(&message, "?")
+                let sanitized_reason: String = message
                     .chars()
                     .take(500)
+                    .map(|c| {
+                        if c.is_ascii_graphic() || c == ' ' {
+                            c
+                        } else {
+                            '?'
+                        }
+                    })
                     .collect();
                 let reason = format!("{code} - {sanitized_reason}");
                 respond_json(
@@ -1505,10 +1500,15 @@ where
     if parsed.scheme() != "https" || !parsed.username().is_empty() || parsed.password().is_some() {
         return Err("Snapshot updates require HTTPS".into());
     }
-    match fetch(url_str).and_then(|data| store.write().unwrap().install(&data)) {
+    match fetch(url_str).and_then(|data| {
+        store
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .install(&data)
+    }) {
         Ok(()) => {}
         Err(_) => {
-            store.write().unwrap().error =
+            store.write().unwrap_or_else(|e| e.into_inner()).error =
                 Some("Update failed; retaining last verified policy".to_string());
         }
     }

@@ -1,10 +1,10 @@
 //! Storage shared by legacy model cleanup and the local inference runtime.
 
-use crate::fs_util::{flock_exclusive, flock_unlock, home_dir, is_dir, is_symlink, lstat_path};
-use std::ffi::CString;
+use crate::fs_util::{
+    flock_exclusive, flock_unlock, home_dir, is_dir, is_symlink, lstat_path, open_lock_file,
+};
 use std::fs;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::ffi::OsStrExt;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -19,19 +19,7 @@ pub fn model_directory() -> PathBuf {
 /// Acquire an exclusive non-blocking lock on `path`. Returns `Ok(Some(fd))` if acquired,
 /// `Ok(None)` if held elsewhere, or `Err` on symlink/IO failure.
 pub fn try_lock(path: &Path) -> Result<Option<OwnedFd>, std::io::Error> {
-    let c_path = CString::new(path.as_os_str().as_bytes())
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in path"))?;
-    let raw = unsafe {
-        libc::open(
-            c_path.as_ptr(),
-            libc::O_CREAT | libc::O_RDWR | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            0o600 as libc::c_uint,
-        )
-    };
-    if raw < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    let fd = OwnedFd::from(open_lock_file(path)?);
     match flock_exclusive(fd.as_raw_fd(), true) {
         Ok(()) => Ok(Some(fd)),
         Err(e)
@@ -99,7 +87,7 @@ pub fn remove_model(
         let entry = entry?;
         let path = entry.path();
         let ext = path.extension().and_then(|e| e.to_str());
-        if matches!(ext, Some("gguf") | Some("part")) {
+        if matches!(ext, Some("gguf" | "part")) {
             let st = lstat_path(&path)?;
             if !is_dir(st.st_mode) {
                 let size = st.st_size.max(0) as u64;

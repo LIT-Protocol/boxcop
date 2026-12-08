@@ -2,7 +2,8 @@
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
 /// Most connections one loopback listener serves at once. Each one holds a thread and a
 /// file descriptor before its request has been read, so an unbounded count lets any local
@@ -17,26 +18,37 @@ pub fn accept_backoff() {
 
 pub struct Semaphore {
     max: usize,
-    used: Mutex<usize>,
-    cv: Condvar,
+    used: AtomicUsize,
 }
 
 impl Semaphore {
     pub fn new(max: usize) -> Self {
         Self {
             max,
-            used: Mutex::new(0),
-            cv: Condvar::new(),
+            used: AtomicUsize::new(0),
         }
     }
 
     pub fn try_acquire(self: &Arc<Self>) -> Option<SemaphoreGuard> {
-        let mut used = self.used.lock().unwrap();
-        if *used >= self.max {
-            return None;
+        let mut current = self.used.load(Ordering::Acquire);
+        loop {
+            if current >= self.max {
+                return None;
+            }
+            match self.used.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Some(SemaphoreGuard {
+                        sem: Arc::clone(self),
+                    });
+                }
+                Err(observed) => current = observed,
+            }
         }
-        *used += 1;
-        Some(SemaphoreGuard { sem: self.clone() })
     }
 }
 
@@ -46,9 +58,19 @@ pub struct SemaphoreGuard {
 
 impl Drop for SemaphoreGuard {
     fn drop(&mut self) {
-        let mut used = self.sem.used.lock().unwrap();
-        *used = used.saturating_sub(1);
-        self.sem.cv.notify_one();
+        let mut current = self.sem.used.load(Ordering::Acquire);
+        loop {
+            let next = current.saturating_sub(1);
+            match self.sem.used.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(observed) => current = observed,
+            }
+        }
     }
 }
 

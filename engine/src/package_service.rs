@@ -101,7 +101,7 @@ pub fn management_main(argv: &[String]) -> i32 {
     })();
     match res {
         Ok(val) => {
-            println!("{}", serde_json::to_string(&val).unwrap());
+            println!("{val}");
             0
         }
         Err(err) => {
@@ -116,7 +116,7 @@ pub fn management_main(argv: &[String]) -> i32 {
             if let Some(obj) = val.as_object_mut() {
                 obj.insert("summary".to_string(), Value::String(err));
             }
-            println!("{}", serde_json::to_string(&val).unwrap());
+            println!("{val}");
             1
         }
     }

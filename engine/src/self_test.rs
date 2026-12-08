@@ -20,7 +20,7 @@ use rand::{rngs::SysRng, TryRng};
 use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tempfile::Builder;
@@ -196,7 +196,7 @@ pub fn run_self_test() -> Value {
 pub fn main() -> i32 {
     let report = run_self_test();
     let ok = report.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
-    println!("{}", serde_json::to_string(&report).unwrap());
+    println!("{report}");
     if ok {
         0
     } else {
@@ -221,8 +221,7 @@ pub fn registry_listening(port: u16) -> bool {
     };
     value
         .as_object()
-        .map(|o| o.contains_key("unknown_policy") && o.contains_key("blocked_requests"))
-        .unwrap_or(false)
+        .is_some_and(|o| o.contains_key("unknown_policy") && o.contains_key("blocked_requests"))
 }
 
 pub fn scripts_listening(port: u16) -> bool {
@@ -288,11 +287,9 @@ pub fn protection_status_value(
 pub fn protection_status(arguments: &[String]) -> i32 {
     match protection_status_value(arguments, None, None, None) {
         Ok(val) => {
-            println!("{}", serde_json::to_string(&val).unwrap());
+            println!("{val}");
             0
         }
         Err(code) => code,
     }
 }
-
-use std::path::PathBuf;

@@ -236,7 +236,7 @@ impl Publisher {
     }
 
     fn with_exclusive<T, F: FnOnce() -> Result<T, String>>(&self, f: F) -> Result<T, String> {
-        let _guard = self.update_lock.lock().unwrap();
+        let _guard = self.update_lock.lock().unwrap_or_else(|e| e.into_inner());
         let lock_path = self.directory.join("publisher.lock");
         let file = OpenOptions::new()
             .create(true)
@@ -261,7 +261,7 @@ impl Publisher {
             .get("sha256")
             .and_then(|v| v.as_str())
             .ok_or("Invalid current pointer")?;
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if st.cached.as_ref().map(|c| c.digest.as_str()) != Some(digest) {
             st.cached = Some(self.release(digest)?);
         }
@@ -438,7 +438,7 @@ impl Publisher {
             )
             .map_err(|e| e.to_string())?;
             let _ = fs::remove_file(self.directory.join("pending.json"));
-            self.state.lock().unwrap().error = None;
+            self.state.lock().unwrap_or_else(|e| e.into_inner()).error = None;
             atomic_write(
                 &self.directory.join("status.json"),
                 &canonical(&json!({"last_success": unix_now(), "error": Value::Null}))?,
@@ -458,7 +458,7 @@ impl Publisher {
                 let sha = val["sha256"].as_str().unwrap_or("");
                 let cand = self.release(sha)?;
                 if cand.policy.status()["stale"].as_bool() != Some(true) {
-                    self.state.lock().unwrap().error =
+                    self.state.lock().unwrap_or_else(|e| e.into_inner()).error =
                         Some(format!("Candidate held for review: {}", cand.digest));
                     return Ok(());
                 }
@@ -467,7 +467,7 @@ impl Publisher {
             let candidate = self.stage(collector, token.as_deref(), false)?;
             let sha = candidate["sha256"].as_str().unwrap_or("");
             if candidate["requires_review"].as_bool() == Some(true) {
-                self.state.lock().unwrap().error =
+                self.state.lock().unwrap_or_else(|e| e.into_inner()).error =
                     Some(format!("Candidate held for review: {sha}"));
             } else {
                 self.promote(sha, false)?;
@@ -476,9 +476,14 @@ impl Publisher {
         })();
         if let Err(err) = step {
             let msg = format!("Publisher update failed: {err}");
-            self.state.lock().unwrap().error = Some(msg);
+            self.state.lock().unwrap_or_else(|e| e.into_inner()).error = Some(msg);
         }
-        let err_copy = self.state.lock().unwrap().error.clone();
+        let err_copy = self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .error
+            .clone();
         if let Some(err_str) = err_copy {
             let _ = atomic_write(
                 &self.directory.join("status.json"),
@@ -504,7 +509,7 @@ impl Publisher {
         let err = self
             .state
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .error
             .clone()
             .map(Value::String)
@@ -560,7 +565,7 @@ impl PublisherServer {
     pub fn shutdown(&self) {
         self.stop.store(true, Ordering::SeqCst);
         wake_loopback(self.port);
-        if let Some(h) = self.handle.lock().unwrap().take() {
+        if let Some(h) = self.handle.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let _ = h.join();
         }
     }
@@ -703,8 +708,10 @@ pub fn cli_main(args: &[String]) -> i32 {
         eprintln!("Invalid 32-byte signing key");
         return 1;
     }
-    let mut key_arr = [0u8; 32];
-    key_arr.copy_from_slice(&raw_bytes);
+    let Ok(key_arr) = <[u8; 32]>::try_from(raw_bytes.as_slice()) else {
+        eprintln!("Invalid 32-byte signing key");
+        return 1;
+    };
     let publisher = match Publisher::open(&state_dir, SigningKey::from_bytes(&key_arr)) {
         Ok(p) => Arc::new(p),
         Err(e) => {
@@ -718,7 +725,10 @@ pub fn cli_main(args: &[String]) -> i32 {
             let token = std::env::var("GITHUB_TOKEN").ok();
             match publisher.stage(&default_collector, token.as_deref(), full) {
                 Ok(v) => {
-                    println!("{}", serde_json::to_string_pretty(&v).unwrap());
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&v).unwrap_or_else(|_| v.to_string())
+                    );
                     0
                 }
                 Err(e) => {
@@ -734,7 +744,10 @@ pub fn cli_main(args: &[String]) -> i32 {
             };
             match publisher.promote(&digest, true) {
                 Ok(v) => {
-                    println!("{}", serde_json::to_string_pretty(&v).unwrap());
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&v).unwrap_or_else(|_| v.to_string())
+                    );
                     0
                 }
                 Err(e) => {

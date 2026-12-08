@@ -127,14 +127,16 @@ pub fn command_findings(command: &str) -> Vec<Finding> {
     if words.len() > 512 {
         return Vec::new();
     }
-    let mut segments: Vec<Vec<String>> = vec![Vec::new()];
+    let mut segments: Vec<Vec<String>> = Vec::new();
+    let mut current: Vec<String> = Vec::new();
     for word in words {
         if !word.is_empty() && word.chars().all(|c| matches!(c, ';' | '&' | '|' | '\n')) {
-            segments.push(Vec::new());
+            segments.push(std::mem::take(&mut current));
         } else {
-            segments.last_mut().unwrap().push(word);
+            current.push(word);
         }
     }
+    segments.push(current);
     let mut found: Vec<Finding> = Vec::new();
     let mut seen: HashSet<Finding> = HashSet::new();
     let mut push_unique = |f: Finding| {
@@ -160,13 +162,12 @@ pub fn command_findings(command: &str) -> Vec<Finding> {
             exe = "pip";
             rest = &rest[2..];
         }
-        if exe == "uv" && rest.first().map(|s| s.as_str()) == Some("pip") {
+        if exe == "uv" && rest.first().map(String::as_str) == Some("pip") {
             exe = "pip";
             rest = &rest[1..];
         }
-        if (PIP_EXE_RE.is_match(exe) && rest.first().map(|s| s.as_str()) == Some("install"))
-            || (exe == "uv"
-                && matches!(rest.first().map(|s| s.as_str()), Some("add") | Some("tool")))
+        if (PIP_EXE_RE.is_match(exe) && rest.first().map(String::as_str) == Some("install"))
+            || (exe == "uv" && matches!(rest.first().map(String::as_str), Some("add" | "tool")))
         {
             for arg in &rest[1..] {
                 if let Some(caps) = PIP_SPEC_RE.captures(arg) {
@@ -178,8 +179,8 @@ pub fn command_findings(command: &str) -> Vec<Finding> {
         }
         if matches!(exe, "npm" | "pnpm" | "yarn")
             && matches!(
-                rest.first().map(|s| s.as_str()),
-                Some("install") | Some("i") | Some("add")
+                rest.first().map(String::as_str),
+                Some("install" | "i" | "add")
             )
         {
             for arg in &rest[1..] {

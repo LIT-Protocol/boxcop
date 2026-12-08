@@ -5,18 +5,16 @@
 //! without exact bindings are deliberately ineligible.
 
 use crate::fs_util::{
-    current_uid, fstat_fd, is_dir, is_reg, is_symlink, lstat_path, parse_timestamp, stat_ctime_ns,
-    stat_mtime_ns,
+    create_private_new, current_uid, fstat_fd, is_dir, is_reg, is_symlink, lstat_path,
+    open_readonly_nofollow, parse_timestamp, stat_ctime_ns, stat_mtime_ns,
 };
 use chrono::{DateTime, Utc};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::ffi::CString;
-use std::fs::{self, File};
+use std::fs;
 use std::io::{Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd};
-use std::os::unix::ffi::OsStrExt;
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
@@ -71,18 +69,7 @@ pub fn file_identity(path: &Path) -> Result<Value, String> {
     };
     let invoked = lstat_path(&abs).map_err(|e| e.to_string())?;
     let resolved = fs::canonicalize(&abs).map_err(|e| e.to_string())?;
-    let c_res =
-        CString::new(resolved.as_os_str().as_bytes()).map_err(|_| "NUL in path".to_string())?;
-    let raw_fd = unsafe {
-        libc::open(
-            c_res.as_ptr(),
-            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
-        )
-    };
-    if raw_fd < 0 {
-        return Err(std::io::Error::last_os_error().to_string());
-    }
-    let mut file = unsafe { File::from_raw_fd(raw_fd) };
+    let mut file = open_readonly_nofollow(&resolved).map_err(|e| e.to_string())?;
     let before = fstat_fd(file.as_raw_fd()).map_err(|e| e.to_string())?;
     if !is_reg(before.st_mode) || before.st_size < 0 || before.st_size > 512 * 1024 * 1024 {
         return Err("Not a bounded regular file".into());
@@ -134,8 +121,7 @@ fn walk_cursor_runtime(root: &Path, dir: &Path, manifest: &mut Vec<Value>) -> Re
         if is_dir(meta.st_mode) {
             dirs.push(path);
         } else if is_symlink(meta.st_mode) {
-            // Check whether symlink points to a directory (os.walk puts symlinked dirs in dirs).
-            if fs::metadata(&path).map(|m| m.is_dir()).unwrap_or(false) {
+            if fs::metadata(&path).is_ok_and(|m| m.is_dir()) {
                 return Err("Unsupported runtime directory link".into());
             }
             files.push(path);
@@ -202,7 +188,7 @@ pub fn vendor_identity(harness: &str, vendor: &Path, kind: &str) -> Result<Value
         }
         let mut manifest = Vec::new();
         walk_cursor_runtime(root, root, &mut manifest)?;
-        // Match Python's json.dumps(manifest, sort_keys=True) (default separators ", " and ": ").
+        // Compact JSON with deterministic key order (BTreeMap-backed serde_json::Map).
         let encoded = serde_json::to_string(&Value::Array(manifest)).map_err(|e| e.to_string())?;
         let mut hasher = Sha256::new();
         hasher.update(encoded.as_bytes());
@@ -284,18 +270,7 @@ pub fn evidence_path(directory: &Path, harness: &str, tool: &str) -> PathBuf {
 }
 
 pub fn read_evidence(path: &Path) -> Result<Value, std::io::Error> {
-    let c_path = CString::new(path.as_os_str().as_bytes())
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in path"))?;
-    let raw_fd = unsafe {
-        libc::open(
-            c_path.as_ptr(),
-            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
-        )
-    };
-    if raw_fd < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    let file = unsafe { File::from_raw_fd(raw_fd) };
+    let file = open_readonly_nofollow(path)?;
     let info = fstat_fd(file.as_raw_fd())?;
     if !is_reg(info.st_mode)
         || info.st_uid != current_uid()
@@ -347,8 +322,7 @@ pub fn record(directory: &Path, report: &Value) -> Result<(), String> {
     let checks_ok = report
         .get("checks")
         .and_then(|v| v.as_object())
-        .map(|m| !m.is_empty() && m.values().all(|v| v.as_bool() == Some(true)))
-        .unwrap_or(false);
+        .is_some_and(|m| !m.is_empty() && m.values().all(|v| v.as_bool() == Some(true)));
     let passed = report.get("status").and_then(|v| v.as_str()) == Some("PASS") && checks_ok;
     let (_, scope_desc) = scope_info(scenario).ok_or("Unknown scenario")?;
     let evidence = json!({
@@ -368,19 +342,8 @@ pub fn record(directory: &Path, report: &Value) -> Result<(), String> {
         return Err("Unsafe evidence directory".into());
     }
     let tmp_path = directory.join(format!(".verification-{}", Uuid::new_v4().simple()));
-    let c_tmp = CString::new(tmp_path.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
-    let raw_fd = unsafe {
-        libc::open(
-            c_tmp.as_ptr(),
-            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            0o600 as libc::c_uint,
-        )
-    };
-    if raw_fd < 0 {
-        return Err(std::io::Error::last_os_error().to_string());
-    }
+    let mut file = create_private_new(&tmp_path, 0o600).map_err(|e| e.to_string())?;
     let res = (|| -> Result<(), String> {
-        let mut file = unsafe { File::from_raw_fd(raw_fd) };
         let data = serde_json::to_vec(&evidence).map_err(|e| e.to_string())?;
         file.write_all(&data).map_err(|e| e.to_string())?;
         file.flush().map_err(|e| e.to_string())?;
@@ -434,11 +397,7 @@ pub fn verification(
             .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid"))?;
         let expected_tool = action_for(harness, scenario)
             .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid"))?;
-        let schema_ok = evidence.get("schema").and_then(|v| v.as_i64()) == Some(1)
-            && !evidence
-                .get("schema")
-                .map(|v| v.is_boolean())
-                .unwrap_or(false);
+        let schema_ok = evidence.get("schema").and_then(|v| v.as_i64()) == Some(1);
         let vendor_version = evidence
             .get("vendor_version")
             .and_then(|v| v.as_str())

@@ -1,7 +1,7 @@
 //! Registry protection runtime owned by the BoxCop engine.
 
 use crate::event_log::EventLog;
-use crate::fs_util::{atomic_write, home_dir, private_directory};
+use crate::fs_util::{atomic_write, create_private_new, home_dir, private_directory};
 use crate::local_package_policy::state_directory;
 use crate::package_channel::{
     bootstrap_store, bundled_channel, retired_public_keys, rotate_store, KEY_MISMATCH,
@@ -14,13 +14,10 @@ use crate::security_events::FIREWALL_LOG;
 use base64::Engine as _;
 use rand::{rngs::SysRng, TryRng};
 use serde_json::{json, Value};
-use std::ffi::CString;
 use std::fs;
 use std::io::Write;
-use std::os::fd::FromRawFd;
-use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
 use std::thread;
 use std::time::Duration;
 
@@ -104,16 +101,20 @@ impl PackageRuntime {
         self
     }
 
+    fn lock_state(&self) -> MutexGuard<'_, RuntimeState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     pub fn has_server(&self) -> bool {
-        self.state.lock().unwrap().server.is_some()
+        self.lock_state().server.is_some()
     }
 
     pub fn server_port(&self) -> Option<u16> {
-        self.state.lock().unwrap().server.as_ref().map(|s| s.port)
+        self.lock_state().server.as_ref().map(|s| s.port)
     }
 
     pub fn status(&self, exception_error: Option<String>) -> Value {
-        let st = self.state.lock().unwrap();
+        let st = self.lock_state();
         let (routed, configured) = match package_routing::status(&self.home) {
             Ok(r) => (r.managed, r.configured),
             Err(_) => (true, false),
@@ -121,7 +122,7 @@ impl PackageRuntime {
         let policy = st
             .store
             .as_ref()
-            .map(|s| s.read().unwrap().status())
+            .map(|s| s.read().unwrap_or_else(|e| e.into_inner()).status())
             .unwrap_or_else(|| json!({}));
         let available = st.server.is_some() && !st.closed;
         let mut message = st.message.clone();
@@ -160,12 +161,12 @@ impl PackageRuntime {
             if is_self_test(eco, pkg) {
                 return Some("The BoxCop test package cannot be allowed.".to_string());
             }
-            let store_opt = self.state.lock().unwrap().store.clone();
+            let store_opt = self.lock_state().store.clone();
             let Some(store_lock) = store_opt else {
                 return Some("Turn on the install gate before allowing a release.".to_string());
             };
             let decision = {
-                let guard = store_lock.read().unwrap();
+                let guard = store_lock.read().unwrap_or_else(|e| e.into_inner());
                 let Some(ref policy) = guard.policy else {
                     return Some("Turn on the install gate before allowing a release.".to_string());
                 };
@@ -214,13 +215,10 @@ impl PackageRuntime {
         }
         let mut effective_op = operation;
         let should_spawn = {
-            let mut st = self.state.lock().unwrap();
+            let mut st = self.lock_state();
             if effective_op == "status" && !st.initialized {
                 st.initialized = true;
-                if package_routing::status(&self.home)
-                    .map(|r| r.managed)
-                    .unwrap_or(false)
-                {
+                if package_routing::status(&self.home).is_ok_and(|r| r.managed) {
                     effective_op = "enable";
                 }
             }
@@ -250,16 +248,16 @@ impl PackageRuntime {
         let res = if operation == "disable" {
             package_routing::disable(&self.home, &self.directory).map(|()| {
                 self.stop_server();
-                self.state.lock().unwrap().message = "Package routing disabled".to_string();
+                self.lock_state().message = "Package routing disabled".to_string();
             })
         } else {
             self.enable_inner()
         };
         if let Err(err) = res {
-            let mut st = self.state.lock().unwrap();
+            let mut st = self.lock_state();
             st.message = err;
         }
-        self.state.lock().unwrap().busy = false;
+        self.lock_state().busy = false;
     }
 
     fn enable_inner(self: &Arc<Self>) -> Result<(), String> {
@@ -278,7 +276,7 @@ impl PackageRuntime {
                     return Err(KEY_MISMATCH.into());
                 }
                 // This build replaces the key this Mac was pinned to.
-                self.state.lock().unwrap().message =
+                self.lock_state().message =
                     "Moving to the new malware list signing key…".to_string();
                 rotated = Some(Arc::new(RwLock::new(rotate_store(
                     channel,
@@ -286,12 +284,12 @@ impl PackageRuntime {
                 )?)));
             }
         }
-        if self.state.lock().unwrap().server.is_some() {
+        if self.lock_state().server.is_some() {
             package_routing::enable(&self.home, &self.directory)?;
             return Ok(());
         }
         private_directory(&self.directory).map_err(|e| e.to_string())?;
-        let existing_store = rotated.or_else(|| self.state.lock().unwrap().store.clone());
+        let existing_store = rotated.or_else(|| self.lock_state().store.clone());
         let mut store = match existing_store {
             Some(s) => s,
             None => Arc::new(RwLock::new(PolicyStore::open(
@@ -301,16 +299,11 @@ impl PackageRuntime {
         };
         let min_seq = channel["minimum_sequence"].as_i64().unwrap_or(1);
         let needs_bootstrap = {
-            let guard = store.read().unwrap();
-            guard
-                .policy
-                .as_ref()
-                .map(|p| p.sequence() < min_seq)
-                .unwrap_or(true)
+            let guard = store.read().unwrap_or_else(|e| e.into_inner());
+            guard.policy.as_ref().is_none_or(|p| p.sequence() < min_seq)
         };
         if needs_bootstrap {
-            self.state.lock().unwrap().message =
-                "Downloading and verifying the malware list…".to_string();
+            self.lock_state().message = "Downloading and verifying the malware list…".to_string();
             store = Arc::new(RwLock::new(bootstrap_store(channel, &self.directory)?));
         }
         if !pin.exists() {
@@ -318,17 +311,7 @@ impl PackageRuntime {
         }
         let key_path = self.directory.join("artifact-link.key");
         if !key_path.exists() {
-            let c_key = CString::new(key_path.as_os_str().as_bytes())
-                .map_err(|_| "Invalid key path".to_string())?;
-            let fd = unsafe {
-                libc::open(
-                    c_key.as_ptr(),
-                    libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC,
-                    0o600 as libc::c_uint,
-                )
-            };
-            if fd >= 0 {
-                let mut f = unsafe { fs::File::from_raw_fd(fd) };
+            if let Ok(mut f) = create_private_new(&key_path, 0o600) {
                 let mut secret_bytes = [0u8; 32];
                 SysRng
                     .try_fill_bytes(&mut secret_bytes)
@@ -363,7 +346,7 @@ impl PackageRuntime {
             }
         };
         let start_updater = {
-            let mut st = self.state.lock().unwrap();
+            let mut st = self.lock_state();
             if st.closed {
                 server.shutdown();
                 return Ok(());
@@ -400,7 +383,7 @@ impl PackageRuntime {
         let url = channel["url"].as_str().unwrap_or("").to_string();
         loop {
             let store_opt = {
-                let st = self.state.lock().unwrap();
+                let st = self.lock_state();
                 if st.closed {
                     return;
                 }
@@ -417,14 +400,14 @@ impl PackageRuntime {
                     let _ = refresh(&store, &url);
                 }
             }
-            let st = self.state.lock().unwrap();
+            let st = self.lock_state();
             if st.closed {
                 return;
             }
             let (st, _) = self
                 .closed_cv
                 .wait_timeout(st, Duration::from_secs(900))
-                .unwrap();
+                .unwrap_or_else(|e| e.into_inner());
             if st.closed {
                 return;
             }
@@ -432,7 +415,7 @@ impl PackageRuntime {
     }
 
     fn stop_server(&self) {
-        let srv = self.state.lock().unwrap().server.take();
+        let srv = self.lock_state().server.take();
         if let Some(s) = srv {
             s.shutdown();
         }
@@ -440,7 +423,7 @@ impl PackageRuntime {
 
     pub fn close(&self) {
         {
-            let mut st = self.state.lock().unwrap();
+            let mut st = self.lock_state();
             st.closed = true;
             self.closed_cv.notify_all();
         }

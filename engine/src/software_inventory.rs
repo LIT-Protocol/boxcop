@@ -8,7 +8,7 @@ use crate::exposure_advisories::{self, REVIEWED_AT};
 use crate::feed_advisories::{self, REVIEWED_AT as FEED_REVIEWED_AT};
 use crate::fs_util::{
     current_uid, fstat_fd, fstatat_nofollow, home_dir, is_dir, is_reg, is_symlink, now_iso_utc,
-    open_root as fs_open_root, openat_raw, stat_ctime_ns, stat_mtime_ns,
+    open_root as fs_open_root, openat_raw, stat_ctime_ns, stat_mtime_ns, DirStream,
 };
 use crate::inventory_metadata;
 use crate::november_advisories::REVIEWED_AT as NOVEMBER_REVIEWED_AT;
@@ -19,9 +19,9 @@ use regex::Regex;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
-use std::ffi::{CStr, CString, OsStr};
+use std::ffi::{CString, OsStr};
 use std::fs::File;
-use std::io::{Cursor, Write};
+use std::io::{Cursor, Read, Write};
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -185,66 +185,6 @@ fn parse_metadata_headers(data: &[u8]) -> (String, String) {
     (name.unwrap_or_default(), version.unwrap_or_default())
 }
 
-struct DirStream {
-    ptr: *mut libc::DIR,
-}
-
-impl DirStream {
-    fn from_dir_fd(fd: RawFd) -> Result<Self, std::io::Error> {
-        let dup_fd = unsafe { libc::dup(fd) };
-        if dup_fd < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        let dir = unsafe { libc::fdopendir(dup_fd) };
-        if dir.is_null() {
-            let err = std::io::Error::last_os_error();
-            unsafe { libc::close(dup_fd) };
-            return Err(err);
-        }
-        Ok(Self { ptr: dir })
-    }
-
-    fn next_entry(&mut self) -> Result<Option<Vec<u8>>, std::io::Error> {
-        loop {
-            unsafe {
-                // Reset errno before readdir so we can distinguish EOF from error.
-                set_errno(0);
-                let ent = libc::readdir(self.ptr);
-                if ent.is_null() {
-                    let e = std::io::Error::last_os_error();
-                    if e.raw_os_error() == Some(0) {
-                        return Ok(None);
-                    }
-                    return Err(e);
-                }
-                let name = CStr::from_ptr((*ent).d_name.as_ptr()).to_bytes();
-                if name == b"." || name == b".." {
-                    continue;
-                }
-                return Ok(Some(name.to_vec()));
-            }
-        }
-    }
-}
-
-impl Drop for DirStream {
-    fn drop(&mut self) {
-        if !self.ptr.is_null() {
-            unsafe { libc::closedir(self.ptr) };
-        }
-    }
-}
-
-#[cfg(target_os = "macos")]
-unsafe fn set_errno(v: i32) {
-    *libc::__error() = v;
-}
-
-#[cfg(target_os = "linux")]
-unsafe fn set_errno(v: i32) {
-    *libc::__errno_location() = v;
-}
-
 pub struct Scan {
     pub entries: usize,
     pub bytes: usize,
@@ -353,8 +293,8 @@ impl Scan {
         max_size: usize,
     ) -> Result<(Vec<u8>, libc::stat), String> {
         let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
-        let child = openat_raw(fd, name, flags, 0).map_err(|e| e.to_string())?;
-        let before = fstat_fd(child.as_raw_fd()).map_err(|e| e.to_string())?;
+        let mut file = File::from(openat_raw(fd, name, flags, 0).map_err(|e| e.to_string())?);
+        let before = fstat_fd(file.as_raw_fd()).map_err(|e| e.to_string())?;
         if !is_reg(before.st_mode) || before.st_size < 0 || (before.st_size as usize) > max_size {
             return Err("not bounded regular metadata".into());
         }
@@ -364,29 +304,18 @@ impl Scan {
             if !self.available() {
                 return Err("scan bound".into());
             }
-            let want = 65536.min(max_size + 1 - data.len());
-            let n = unsafe {
-                libc::read(
-                    child.as_raw_fd(),
-                    buf.as_mut_ptr() as *mut libc::c_void,
-                    want,
-                )
-            };
-            if n < 0 {
-                let err = std::io::Error::last_os_error();
-                if err.kind() == std::io::ErrorKind::Interrupted {
-                    continue;
+            let want = buf.len().min(max_size + 1 - data.len());
+            match file.read(&mut buf[..want]) {
+                Ok(0) => break,
+                Ok(n) => {
+                    data.extend_from_slice(&buf[..n]);
+                    self.bytes += n;
                 }
-                return Err(err.to_string());
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e.to_string()),
             }
-            if n == 0 {
-                break;
-            }
-            let n = n as usize;
-            data.extend_from_slice(&buf[..n]);
-            self.bytes += n;
         }
-        let after = fstat_fd(child.as_raw_fd()).map_err(|e| e.to_string())?;
+        let after = fstat_fd(file.as_raw_fd()).map_err(|e| e.to_string())?;
         if data.len() > max_size
             || (
                 before.st_dev,
@@ -589,27 +518,26 @@ impl Scan {
             return Err("invalid Composer package list".into());
         }
         let mut names = HashSet::new();
+        let mut validated: Vec<(&str, Option<&Value>)> = Vec::with_capacity(packages.len());
         for pkg in packages {
-            let Some(name) = pkg
-                .as_object()
-                .and_then(|m| m.get("name"))
-                .and_then(|v| v.as_str())
-            else {
+            let Some(obj) = pkg.as_object() else {
+                return Err("invalid Composer package".into());
+            };
+            let Some(name) = obj.get("name").and_then(|v| v.as_str()) else {
                 return Err("invalid Composer package".into());
             };
             let lower = name.to_ascii_lowercase();
             if !names.insert(lower) {
                 return Err("duplicate Composer package".into());
             }
+            validated.push((name, obj.get("version")));
         }
-        for pkg in packages {
+        for (name, version) in validated {
             if !self.available() {
                 return Ok(());
             }
             self.entries += 1;
-            let obj = pkg.as_object().unwrap();
-            let name = obj["name"].as_str().unwrap();
-            match obj.get("version") {
+            match version {
                 None => self.package(name, "", "composer", path, data, Some(info)),
                 Some(Value::String(ver)) => {
                     self.package(name, ver, "composer", path, data, Some(info))
@@ -665,8 +593,7 @@ impl Scan {
         } else if path
             .file_name()
             .and_then(|s| s.to_str())
-            .map(|s| s.to_ascii_lowercase().contains("popcorn"))
-            .unwrap_or(false)
+            .is_some_and(|s| s.to_ascii_lowercase().contains("popcorn"))
         {
             if let Some(ver) = version {
                 self.record(
@@ -691,8 +618,7 @@ impl Scan {
             "caskroom" => (name == "clickhouse").then_some("cask"),
             "cask" => (name == ".metadata").then_some("metadata"),
             "cellar" => Some("formula"),
-            "formula" => Some("runtime"),
-            "versions" => Some("runtime"),
+            "formula" | "versions" => Some("runtime"),
             "managers" => Some("versions"),
             "wasmtime" => (name == "bin").then_some("metadata"),
             "runtime" => {
@@ -1123,7 +1049,6 @@ pub fn save_report(report: &Value, directory: &Path) -> Result<(), String> {
     }
     let tmp_name = format!(".inventory-{}", Uuid::new_v4().simple());
     let c_tmp = CString::new(tmp_name.as_bytes()).map_err(|e| e.to_string())?;
-    let c_dst = CString::new("software-inventory.json").unwrap();
     let res = (|| -> Result<(), String> {
         let out_fd = openat_raw(
             fd.as_raw_fd(),
@@ -1142,7 +1067,7 @@ pub fn save_report(report: &Value, directory: &Path) -> Result<(), String> {
                 fd.as_raw_fd(),
                 c_tmp.as_ptr(),
                 fd.as_raw_fd(),
-                c_dst.as_ptr(),
+                c"software-inventory.json".as_ptr(),
             )
         };
         if rc < 0 {
@@ -1175,8 +1100,10 @@ pub fn main(argv: &[String]) -> i32 {
                 roots.push(PathBuf::from(&argv[i]));
             }
             s if s.starts_with("--root=") => {
-                has_roots = true;
-                roots.push(PathBuf::from(&s["--root=".len()..]));
+                if let Some(root) = s.strip_prefix("--root=") {
+                    has_roots = true;
+                    roots.push(PathBuf::from(root));
+                }
             }
             "--cache" => cache = true,
             "--format" => {
@@ -1188,7 +1115,9 @@ pub fn main(argv: &[String]) -> i32 {
                 format = argv[i].clone();
             }
             s if s.starts_with("--format=") => {
-                format = s["--format=".len()..].to_string();
+                if let Some(fmt) = s.strip_prefix("--format=") {
+                    format = fmt.to_string();
+                }
             }
             other => {
                 eprintln!("error: unrecognized argument: {other}");

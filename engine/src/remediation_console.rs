@@ -2,13 +2,14 @@
 
 use crate::fs_util::{
     current_uid, fstat_fd, fstatat_nofollow, home_dir, now_iso_utc, open_root, openat_raw,
+    stat_mtime_ns, DirStream,
 };
 use regex::Regex;
 use serde_json::json;
-use std::ffi::{CStr, CString};
+use std::ffi::CString;
 use std::fs::File;
 use std::io::Write;
-use std::os::fd::{AsRawFd, RawFd};
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
@@ -18,7 +19,7 @@ static ITEM_ID_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[a-f0-9]{24}
 static JSON_NAME_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[a-f0-9]{24}\.json$").unwrap());
 
-/// Incremental UTF-8 decoder matching Python's `codecs.getincrementaldecoder('utf-8')(errors='replace')`.
+/// Incremental UTF-8 decoder replacing invalid byte sequences with U+FFFD.
 #[derive(Default)]
 struct Utf8StreamDecoder {
     pending: Vec<u8>,
@@ -122,8 +123,8 @@ impl ConsoleLog {
 
     pub fn append(&mut self, text: &str) {
         self.text.push_str(text);
-        if self.text.chars().count() > self.limit {
-            let total_chars = self.text.chars().count();
+        let total_chars = self.text.chars().count();
+        if total_chars > self.limit {
             let skip = total_chars - self.limit;
             let tail: String = self.text.chars().skip(skip).collect();
             // Avoid retaining partial leading lines/credentials when truncating.
@@ -162,8 +163,7 @@ impl ConsoleLog {
         if pinfo.st_uid != current_uid() || (pinfo.st_mode & 0o7777) != 0o700 {
             return Ok(());
         }
-        let c_sub = CString::new("software-console").unwrap();
-        let rc = unsafe { libc::mkdirat(parent.as_raw_fd(), c_sub.as_ptr(), 0o700) };
+        let rc = unsafe { libc::mkdirat(parent.as_raw_fd(), c"software-console".as_ptr(), 0o700) };
         if rc < 0 {
             let err = std::io::Error::last_os_error();
             if err.kind() != std::io::ErrorKind::AlreadyExists {
@@ -185,12 +185,15 @@ impl ConsoleLog {
         }
 
         // Bound total storage as well as each snapshot. Never follow entries.
-        let mut files: Vec<(i64, i64, String)> = Vec::new();
-        for name in list_dir_fd(directory.as_raw_fd())? {
-            if JSON_NAME_RE.is_match(&name) {
-                if let Ok(st) = fstatat_nofollow(directory.as_raw_fd(), &name) {
-                    #[allow(clippy::unnecessary_cast)]
-                    files.push((st.st_mtime as i64, st.st_mtime_nsec as i64, name));
+        let mut files: Vec<(i128, String)> = Vec::new();
+        let mut stream =
+            DirStream::from_dir_fd(directory.as_raw_fd()).map_err(|e| e.to_string())?;
+        while let Some(raw_name) = stream.next_entry().map_err(|e| e.to_string())? {
+            if let Ok(name) = std::str::from_utf8(&raw_name) {
+                if JSON_NAME_RE.is_match(name) {
+                    if let Ok(st) = fstatat_nofollow(directory.as_raw_fd(), name) {
+                        files.push((stat_mtime_ns(&st), name.to_string()));
+                    }
                 }
             }
         }
@@ -198,7 +201,7 @@ impl ConsoleLog {
         let target_name = format!("{}.json", self.item_id);
         if files.len() > 127 {
             let drop_count = files.len() - 127;
-            for (_, _, name) in files.into_iter().take(drop_count) {
+            for (_, name) in files.into_iter().take(drop_count) {
                 if name != target_name {
                     if let Ok(c_name) = CString::new(name.as_bytes()) {
                         unsafe { libc::unlinkat(directory.as_raw_fd(), c_name.as_ptr(), 0) };
@@ -259,35 +262,4 @@ impl ConsoleLog {
     pub fn console_dir(base_dir: &Path) -> PathBuf {
         base_dir.join("software-console")
     }
-}
-
-fn list_dir_fd(fd: RawFd) -> Result<Vec<String>, String> {
-    let dup_fd = unsafe { libc::dup(fd) };
-    if dup_fd < 0 {
-        return Err(std::io::Error::last_os_error().to_string());
-    }
-    let dir = unsafe { libc::fdopendir(dup_fd) };
-    if dir.is_null() {
-        let err = std::io::Error::last_os_error();
-        unsafe { libc::close(dup_fd) };
-        return Err(err.to_string());
-    }
-    let mut names = Vec::new();
-    unsafe {
-        loop {
-            let ent = libc::readdir(dir);
-            if ent.is_null() {
-                break;
-            }
-            let raw = CStr::from_ptr((*ent).d_name.as_ptr()).to_bytes();
-            if raw == b"." || raw == b".." {
-                continue;
-            }
-            if let Ok(s) = std::str::from_utf8(raw) {
-                names.push(s.to_string());
-            }
-        }
-        libc::closedir(dir);
-    }
-    Ok(names)
 }

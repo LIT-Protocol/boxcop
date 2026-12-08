@@ -16,10 +16,12 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ffi::CString;
+use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -389,9 +391,7 @@ pub fn log_failure_in(base_dir: &Path, argv: &[String], error: &UpdateError) -> 
     if !is_reg(finfo.st_mode) || finfo.st_uid != current_uid() || finfo.st_nlink != 1 {
         return Ok(());
     }
-    unsafe {
-        libc::fchmod(file.as_raw_fd(), 0o600);
-    }
+    let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
     let cmd_redacted: Vec<String> = argv.iter().map(|a| redact(a)).collect();
     let entry_val = json!({
         "at": now_iso_utc(),
@@ -403,9 +403,7 @@ pub fn log_failure_in(base_dir: &Path, argv: &[String], error: &UpdateError) -> 
     let mut entry = serde_json::to_vec(&entry_val).map_err(|e| e.to_string())?;
     entry.push(b'\n');
     if (finfo.st_size.max(0) as usize) + entry.len() > 256 * 1024 {
-        unsafe {
-            libc::ftruncate(file.as_raw_fd(), 0);
-        }
+        let _ = file.set_len(0);
     }
     file.write_all(&entry).map_err(|e| e.to_string())?;
     Ok(())
@@ -415,11 +413,13 @@ pub fn run(argv: &[String], timeout_secs: Option<f64>) -> Result<String, UpdateE
     if argv.is_empty() {
         return Err(UpdateError::new("Empty command"));
     }
-    if let Ok(mut guard) = ACTIVE_CONSOLE.lock() {
-        if let Some(console) = guard.as_mut() {
-            console.append(&format!("\n$ {}\n", shlex_join(argv)));
-            console.publish(true);
-        }
+    if let Some(console) = ACTIVE_CONSOLE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()
+    {
+        console.append(&format!("\n$ {}\n", shlex_join(argv)));
+        console.publish(true);
     }
 
     let mut cmd = Command::new(&argv[0]);
@@ -452,8 +452,14 @@ pub fn run(argv: &[String], timeout_secs: Option<f64>) -> Result<String, UpdateE
         err
     })?;
     let pid = child.id() as libc::pid_t;
-    let stdout_pipe = child.stdout.take().unwrap();
-    let stderr_pipe = child.stderr.take().unwrap();
+    let mut stdout_pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| UpdateError::new("Could not capture package manager output."))?;
+    let mut stderr_pipe = child
+        .stderr
+        .take()
+        .ok_or_else(|| UpdateError::new("Could not capture package manager output."))?;
     let mut out_open = true;
     let mut err_open = true;
     let out_fd = stdout_pipe.as_raw_fd();
@@ -499,26 +505,38 @@ pub fn run(argv: &[String], timeout_secs: Option<f64>) -> Result<String, UpdateE
                 if rc > 0 {
                     for (idx, pfd) in pfds.iter().enumerate() {
                         if pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
-                            let n = unsafe {
-                                libc::read(
-                                    pfd.fd,
-                                    read_buf.as_mut_ptr() as *mut libc::c_void,
-                                    read_buf.len(),
-                                )
+                            let read_res = if tags[idx] == "stdout" {
+                                stdout_pipe.read(&mut read_buf)
+                            } else {
+                                stderr_pipe.read(&mut read_buf)
                             };
-                            if n <= 0 {
-                                if tags[idx] == "stdout" {
-                                    out_open = false;
-                                } else {
-                                    err_open = false;
+                            let n = match read_res {
+                                Ok(0) => {
+                                    if tags[idx] == "stdout" {
+                                        out_open = false;
+                                    } else {
+                                        err_open = false;
+                                    }
+                                    continue;
                                 }
-                                continue;
-                            }
-                            let chunk = &read_buf[..n as usize];
-                            if let Ok(mut guard) = ACTIVE_CONSOLE.lock() {
-                                if let Some(console) = guard.as_mut() {
-                                    console.feed(tags[idx], chunk);
+                                Ok(n) => n,
+                                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                                Err(_) => {
+                                    if tags[idx] == "stdout" {
+                                        out_open = false;
+                                    } else {
+                                        err_open = false;
+                                    }
+                                    continue;
                                 }
+                            };
+                            let chunk = &read_buf[..n];
+                            if let Some(console) = ACTIVE_CONSOLE
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .as_mut()
+                            {
+                                console.feed(tags[idx], chunk);
                             }
                             let target_buf = if tags[idx] == "stdout" {
                                 &mut out_buf
@@ -542,10 +560,12 @@ pub fn run(argv: &[String], timeout_secs: Option<f64>) -> Result<String, UpdateE
                 std::thread::sleep(Duration::from_millis(20));
             }
 
-            if let Ok(mut guard) = ACTIVE_CONSOLE.lock() {
-                if let Some(console) = guard.as_mut() {
-                    console.publish(false);
-                }
+            if let Some(console) = ACTIVE_CONSOLE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_mut()
+            {
+                console.publish(false);
             }
             if exit_status.is_none() {
                 if let Ok(Some(st)) = child.try_wait() {
@@ -555,11 +575,13 @@ pub fn run(argv: &[String], timeout_secs: Option<f64>) -> Result<String, UpdateE
         }
 
         let code = exit_status.and_then(|s| s.code()).unwrap_or(-1);
-        if let Ok(mut guard) = ACTIVE_CONSOLE.lock() {
-            if let Some(console) = guard.as_mut() {
-                console.append(&format!("\n[Command exited with code {code}]\n"));
-                console.publish(true);
-            }
+        if let Some(console) = ACTIVE_CONSOLE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+        {
+            console.append(&format!("\n[Command exited with code {code}]\n"));
+            console.publish(true);
         }
         let stdout_str = String::from_utf8_lossy(&out_buf).into_owned();
         let stderr_str = String::from_utf8_lossy(&err_buf).into_owned();
@@ -837,22 +859,24 @@ pub fn prepare_with(ops: &dyn RemediationOps, item: &Value, report: &Value) -> V
                     .and_then(|v| v.as_array())
                     .cloned()
                     .unwrap_or_default();
-                let active = formula
-                    .get("linked_keg")
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.is_empty());
-                let active_fixed = active.map(|act| {
-                    installed.iter().any(|r| {
-                        let ver = r.get("version").and_then(|v| v.as_str()).unwrap_or("");
-                        ver == act && fixed(item_name, ver.split('_').next().unwrap_or(ver))
-                    })
-                });
-                if active.is_none() || active_fixed != Some(true) {
+                let Some(active_str) =
+                    formula
+                        .get("linked_keg")
+                        .and_then(|v| v.as_str())
+                        .filter(|act| {
+                            !act.is_empty()
+                                && installed.iter().any(|r| {
+                                    let ver =
+                                        r.get("version").and_then(|v| v.as_str()).unwrap_or("");
+                                    ver == *act
+                                        && fixed(item_name, ver.split('_').next().unwrap_or(ver))
+                                })
+                        })
+                else {
                     return Err(UpdateError::new(
                         "A fixed active Homebrew version must be verified before cleanup.",
                     ));
-                }
-                let active_str = active.unwrap();
+                };
                 let preview = ops
                     .run_cmd(
                         &[
@@ -889,13 +913,16 @@ pub fn prepare_with(ops: &dyn RemediationOps, item: &Value, report: &Value) -> V
                 .and_then(|v| v.get("stable"))
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
-            let target_num = numeric3(target);
-            if target_num.is_none() || !fixed(item_name, target) {
+            let Some((target_major, _, _)) = numeric3(target) else {
+                return Err(UpdateError::new(
+                    "Homebrew does not currently offer a verified fixed release in its local catalog. Refresh Homebrew and try again.",
+                ));
+            };
+            if !fixed(item_name, target) {
                 return Err(UpdateError::new(
                     "Homebrew does not currently offer a verified fixed release in its local catalog. Refresh Homebrew and try again.",
                 ));
             }
-            let target_major = target_num.unwrap().0;
             if matches!(item_name, "node" | "ruby") {
                 let major_change = records.iter().any(|r| {
                     let cur = r.get("version").and_then(|v| v.as_str()).unwrap_or("");
@@ -1077,7 +1104,7 @@ pub fn prepare_with(ops: &dyn RemediationOps, item: &Value, report: &Value) -> V
                     "Could not verify the update plan. Recheck the package manager and retry.",
                 )
             })?;
-            if conflicts.as_array().map(|a| !a.is_empty()).unwrap_or(true) {
+            if conflicts.as_array().is_none_or(|a| !a.is_empty()) {
                 return Err(UpdateError::new(
                     "Installed packages constrain Pillow to an incompatible version. Migrate this environment first.",
                 )
@@ -1088,10 +1115,11 @@ pub fn prepare_with(ops: &dyn RemediationOps, item: &Value, report: &Value) -> V
                 environment.display()
             );
             if !baseline_sorted.is_empty() {
-                impact.push_str(&format!(
+                let _ = write!(
+                    impact,
                     " This environment already has {} dependency issue(s); unrelated existing issues do not block this update.",
                     baseline_sorted.len()
-                ));
+                );
                 let diag = redact(&format!(
                     "Existing dependency issues (before updating):\n{}",
                     baseline_sorted.join("\n")
@@ -1468,7 +1496,6 @@ pub fn save_result_in(base_dir: &Path, result: &Value) -> Result<Value, String> 
     }
     let tmp_name = format!(".remediation-{}", Uuid::new_v4().simple());
     let c_tmp = CString::new(tmp_name.as_bytes()).map_err(|e| e.to_string())?;
-    let c_dst = CString::new("software-remediation-results.json").unwrap();
     let write_res = (|| -> Result<(), String> {
         let out_fd = openat_raw(
             dir.as_raw_fd(),
@@ -1487,7 +1514,7 @@ pub fn save_result_in(base_dir: &Path, result: &Value) -> Result<Value, String> 
                 dir.as_raw_fd(),
                 c_tmp.as_ptr(),
                 dir.as_raw_fd(),
-                c_dst.as_ptr(),
+                c"software-remediation-results.json".as_ptr(),
             )
         };
         if rc < 0 {
@@ -1644,9 +1671,13 @@ pub fn main(argv: &[String]) -> i32 {
             save_result(&Value::Object(in_prog))?;
 
             let console = ConsoleLog::new(id, redact)?;
-            *ACTIVE_CONSOLE.lock().unwrap() = Some(console);
+            *ACTIVE_CONSOLE.lock().unwrap_or_else(|e| e.into_inner()) = Some(console);
             let outcome = apply(id, fp, || Scan::new().run(None));
-            if let Some(mut c) = ACTIVE_CONSOLE.lock().unwrap().take() {
+            if let Some(mut c) = ACTIVE_CONSOLE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+            {
                 let st = outcome
                     .get("status")
                     .and_then(|v| v.as_str())
@@ -1684,7 +1715,7 @@ pub fn main(argv: &[String]) -> i32 {
                 "results": [],
                 "error": "Update request unavailable or another update is in progress. Recheck and retry.",
             });
-            println!("{}", serde_json::to_string(&err_val).unwrap());
+            println!("{err_val}");
             1
         }
     }

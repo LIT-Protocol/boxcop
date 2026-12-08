@@ -5,8 +5,7 @@
 //! without exact bindings are deliberately ineligible.
 
 use crate::fs_util::{
-    create_private_new, current_uid, fstat_fd, is_dir, is_reg, is_symlink, lstat_path,
-    open_readonly_nofollow, parse_timestamp, stat_ctime_ns, stat_mtime_ns,
+    create_private_new, current_uid, fstat_fd, lstat_path, open_readonly_nofollow, parse_timestamp,
 };
 use chrono::{DateTime, Utc};
 use serde_json::{json, Map, Value};
@@ -14,7 +13,6 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
-use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
@@ -70,8 +68,8 @@ pub fn file_identity(path: &Path) -> Result<Value, String> {
     let invoked = lstat_path(&abs).map_err(|e| e.to_string())?;
     let resolved = fs::canonicalize(&abs).map_err(|e| e.to_string())?;
     let mut file = open_readonly_nofollow(&resolved).map_err(|e| e.to_string())?;
-    let before = fstat_fd(file.as_raw_fd()).map_err(|e| e.to_string())?;
-    if !is_reg(before.st_mode) || before.st_size < 0 || before.st_size > 512 * 1024 * 1024 {
+    let before = fstat_fd(&file).map_err(|e| e.to_string())?;
+    if !before.is_reg() || before.size < 0 || before.size > 512 * 1024 * 1024 {
         return Err("Not a bounded regular file".into());
     }
     let mut hasher = Sha256::new();
@@ -83,13 +81,10 @@ pub fn file_identity(path: &Path) -> Result<Value, String> {
         }
         hasher.update(&buf[..n]);
     }
-    let after = fstat_fd(file.as_raw_fd()).map_err(|e| e.to_string())?;
+    let after = fstat_fd(&file).map_err(|e| e.to_string())?;
     let after_resolved = fs::canonicalize(&abs).map_err(|e| e.to_string())?;
-    if (
-        before.st_size,
-        stat_mtime_ns(&before),
-        stat_ctime_ns(&before),
-    ) != (after.st_size, stat_mtime_ns(&after), stat_ctime_ns(&after))
+    if (before.size, before.mtime_ns, before.ctime_ns)
+        != (after.size, after.mtime_ns, after.ctime_ns)
         || after_resolved != resolved
     {
         return Err("File changed during inspection".into());
@@ -98,12 +93,12 @@ pub fn file_identity(path: &Path) -> Result<Value, String> {
         "path": abs.to_string_lossy(),
         "resolved_path": resolved.to_string_lossy(),
         "sha256": hex::encode(hasher.finalize()),
-        "device": after.st_dev,
-        "inode": after.st_ino,
-        "modified_ns": stat_mtime_ns(&after),
-        "changed_ns": stat_ctime_ns(&after),
-        "invoked_inode": invoked.st_ino,
-        "invoked_changed_ns": stat_ctime_ns(&invoked),
+        "device": after.dev,
+        "inode": after.ino,
+        "modified_ns": after.mtime_ns,
+        "changed_ns": after.ctime_ns,
+        "invoked_inode": invoked.ino,
+        "invoked_changed_ns": invoked.ctime_ns,
     }))
 }
 
@@ -118,9 +113,9 @@ fn walk_cursor_runtime(root: &Path, dir: &Path, manifest: &mut Vec<Value>) -> Re
         }
         let path = entry.path();
         let meta = lstat_path(&path).map_err(|e| e.to_string())?;
-        if is_dir(meta.st_mode) {
+        if meta.is_dir() {
             dirs.push(path);
-        } else if is_symlink(meta.st_mode) {
+        } else if meta.is_symlink() {
             if fs::metadata(&path).is_ok_and(|m| m.is_dir()) {
                 return Err("Unsupported runtime directory link".into());
             }
@@ -271,12 +266,8 @@ pub fn evidence_path(directory: &Path, harness: &str, tool: &str) -> PathBuf {
 
 pub fn read_evidence(path: &Path) -> Result<Value, std::io::Error> {
     let file = open_readonly_nofollow(path)?;
-    let info = fstat_fd(file.as_raw_fd())?;
-    if !is_reg(info.st_mode)
-        || info.st_uid != current_uid()
-        || info.st_size < 0
-        || info.st_size > 65536
-    {
+    let info = fstat_fd(&file)?;
+    if !info.is_reg() || info.uid != current_uid() || info.size < 0 || info.size > 65536 {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "Unsafe evidence",
@@ -338,7 +329,7 @@ pub fn record(directory: &Path, report: &Value) -> Result<(), String> {
     });
 
     let info = lstat_path(directory).map_err(|e| e.to_string())?;
-    if !is_dir(info.st_mode) || info.st_uid != current_uid() || (info.st_mode & 0o022) != 0 {
+    if !info.is_dir() || info.uid != current_uid() || (info.mode & 0o022) != 0 {
         return Err("Unsafe evidence directory".into());
     }
     let tmp_path = directory.join(format!(".verification-{}", Uuid::new_v4().simple()));

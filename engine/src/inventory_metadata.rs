@@ -5,7 +5,7 @@ use regex::Regex;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::io::{Cursor, Read};
-use std::os::fd::RawFd;
+use std::os::fd::BorrowedFd;
 use std::path::Path;
 use std::sync::LazyLock;
 use zip::ZipArchive;
@@ -122,7 +122,7 @@ fn parse_properties(data: &[u8]) -> Result<HashMap<String, String>, String> {
     Ok(result)
 }
 
-fn inspect_jar(scan: &mut Scan, fd: RawFd, path: &Path, name: &str) -> Result<(), String> {
+fn inspect_jar(scan: &mut Scan, fd: BorrowedFd<'_>, path: &Path, name: &str) -> Result<(), String> {
     let (data, info) = scan.read(fd, name, MAX_JAR)?;
     check_zip_directory(&data)?;
     let mut archive =
@@ -204,7 +204,12 @@ static AVADA_URI_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^https?://(?:avada\.com|avada\.theme-fusion\.com|theme-fusion\.com)/?$").unwrap()
 });
 
-pub fn inspect(scan: &mut Scan, fd: RawFd, path: &Path, name: &str) -> Result<bool, String> {
+pub fn inspect(
+    scan: &mut Scan,
+    fd: BorrowedFd<'_>,
+    path: &Path,
+    name: &str,
+) -> Result<bool, String> {
     let item = path.join(name);
     if JAR_NAME_RE.is_match(name) {
         inspect_jar(scan, fd, path, name)?;

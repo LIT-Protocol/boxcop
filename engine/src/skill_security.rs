@@ -1,7 +1,7 @@
 //! Offline skill heuristics; never executes, imports, or fetches content.
 
 use crate::commands::{credential_file_egress, download_then_execute, remote_execution};
-use crate::fs_util::{is_dir, lstat_path, open_readonly_nofollow};
+use crate::fs_util::{lstat_path, open_readonly_nofollow};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -159,7 +159,7 @@ pub fn scan(root: &Path) -> SkillScanReport {
                 continue;
             }
         };
-        if is_dir(info.st_mode) {
+        if info.is_dir() {
             match fs::read_dir(&path) {
                 Ok(entries) => {
                     for entry in entries {

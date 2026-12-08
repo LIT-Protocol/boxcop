@@ -21,7 +21,6 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{BufReader, Read};
 use std::net::{TcpListener, TcpStream};
-use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -244,9 +243,9 @@ impl Publisher {
             .append(true)
             .open(&lock_path)
             .map_err(|e| e.to_string())?;
-        flock_exclusive(file.as_raw_fd(), false).map_err(|e| e.to_string())?;
+        flock_exclusive(&file, false).map_err(|e| e.to_string())?;
         let result = f();
-        flock_unlock(file.as_raw_fd());
+        flock_unlock(&file);
         result
     }
 

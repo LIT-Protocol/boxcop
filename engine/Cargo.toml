@@ -16,7 +16,7 @@ ed25519-dalek.workspace = true
 flate2.workspace = true
 hex.workspace = true
 hmac.workspace = true
-libc.workspace = true
+nix.workspace = true
 node-semver.workspace = true
 pep440_rs.workspace = true
 percent-encoding.workspace = true
@@ -25,12 +25,17 @@ rand.workspace = true
 regex.workspace = true
 roxmltree.workspace = true
 rusqlite.workspace = true
+rustix.workspace = true
 saphyr-parser.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+signal-hook.workspace = true
 tempfile.workspace = true
 ureq.workspace = true
 url.workspace = true
 uuid.workspace = true
 zip.workspace = true
+
+[lints]
+workspace = true

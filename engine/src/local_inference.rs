@@ -2,19 +2,18 @@
 //! evidence stays on authenticated loopback.
 
 use crate::fs_util::{
-    create_private_new, current_uid, flock_exclusive, fstat_fd, is_reg, is_symlink, lstat_path,
-    open_lock_file, private_directory, random_urlsafe, stat_ctime_ns, stat_mtime_ns,
+    clear_cloexec, create_private_new, current_uid, disk_free_bytes, flock_exclusive, fstat_fd,
+    lstat_path, open_lock_file, private_directory, random_urlsafe,
 };
 use crate::model_files::{model_directory, try_lock, INSTALL_LOCK, RUNTIME_LOCK, SERVER_LOCK};
+use rustix::process::{kill_process, Pid, Signal};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::ffi::CString;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::net::TcpListener;
-use std::os::fd::{AsRawFd, OwnedFd};
-use std::os::unix::ffi::OsStrExt;
+use std::os::fd::OwnedFd;
 use std::os::unix::fs::{FileExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -67,14 +66,7 @@ pub struct InferenceStatus {
 pub type DiskUsageFn = Arc<dyn Fn(&Path) -> Result<u64, std::io::Error> + Send + Sync>;
 
 fn default_disk_free(path: &Path) -> Result<u64, std::io::Error> {
-    let c_path = CString::new(path.as_os_str().as_bytes())
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in path"))?;
-    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
-    let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) };
-    if rc < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok((stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64))
+    disk_free_bytes(path)
 }
 
 fn gigabytes(count: u64) -> String {
@@ -93,11 +85,11 @@ struct FileIdentity {
 fn file_identity(path: &Path) -> Result<FileIdentity, std::io::Error> {
     let info = lstat_path(path)?;
     Ok(FileIdentity {
-        dev: info.st_dev as u64,
-        ino: info.st_ino as u64,
-        size: info.st_size as i64,
-        mtime_ns: stat_mtime_ns(&info),
-        ctime_ns: stat_ctime_ns(&info),
+        dev: info.dev,
+        ino: info.ino,
+        size: info.size,
+        mtime_ns: info.mtime_ns,
+        ctime_ns: info.ctime_ns,
     })
 }
 
@@ -267,8 +259,8 @@ impl LocalInference {
             .and_then(|s| s.to_str())
             .unwrap_or("");
         if uid == current_uid() && !exe_name.is_empty() && comm_name == exe_name {
-            unsafe {
-                libc::kill(pid, libc::SIGKILL);
+            if let Some(target_pid) = Pid::from_raw(pid) {
+                let _ = kill_process(target_pid, Signal::KILL);
             }
         }
     }
@@ -314,8 +306,7 @@ impl LocalInference {
         let Ok(st) = lstat_path(path) else {
             return Ok(false);
         };
-        if is_symlink(st.st_mode) || !is_reg(st.st_mode) || (st.st_size as u64) != self.model_bytes
-        {
+        if st.is_symlink() || !st.is_reg() || (st.size as u64) != self.model_bytes {
             return Ok(false);
         }
         self.set_status("verifying", 0, None);
@@ -340,7 +331,7 @@ impl LocalInference {
         let mut cur = Some(self.directory.as_path());
         while let Some(p) = cur {
             if let Ok(st) = lstat_path(p) {
-                if is_symlink(st.st_mode) {
+                if st.is_symlink() {
                     return Err(InferenceError::Runtime("Invalid model directory".into()));
                 }
             }
@@ -365,7 +356,7 @@ impl LocalInference {
         let lock_file =
             open_lock_file(&install_lock_path).map_err(|e| InferenceError::Io(e.to_string()))?;
         loop {
-            match flock_exclusive(lock_file.as_raw_fd(), true) {
+            match flock_exclusive(&lock_file, true) {
                 Ok(()) => break,
                 Err(_) => {
                     self.set_status("waiting_for_download", 0, None);
@@ -562,13 +553,7 @@ impl LocalInference {
         self.lock_inner().port = Some(port);
 
         // Clear CLOEXEC on `inherited` so llama-server keeps the server.lock flock open.
-        let inherited_raw = inherited.as_raw_fd();
-        unsafe {
-            let flags = libc::fcntl(inherited_raw, libc::F_GETFD);
-            if flags >= 0 {
-                libc::fcntl(inherited_raw, libc::F_SETFD, flags & !libc::FD_CLOEXEC);
-            }
-        }
+        let _ = clear_cloexec(&inherited);
 
         let mut cmd = Command::new(&self.executable);
         cmd.args([
@@ -737,8 +722,6 @@ impl LocalInference {
     }
 
     pub fn verify_lock_fd_regular(fd: &OwnedFd) -> bool {
-        fstat_fd(fd.as_raw_fd())
-            .map(|st| is_reg(st.st_mode))
-            .unwrap_or(false)
+        fstat_fd(fd).map(|st| st.is_reg()).unwrap_or(false)
     }
 }

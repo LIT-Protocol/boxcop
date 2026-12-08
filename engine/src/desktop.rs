@@ -2,7 +2,9 @@
 
 use crate::containment;
 use crate::engine::Engine;
-use crate::fs_util::{current_uid, fstat_fd, fstatat_nofollow, is_dir, is_reg, openat_raw};
+use crate::fs_util::{
+    current_uid, fstat_fd, fstatat_nofollow, mkdirat, openat, FileStat, Mode, OFlags,
+};
 use crate::host_agents;
 use crate::json_util::{as_exact_i64, compact_ascii, parse_strict_json};
 use crate::local_package_policy::state_directory as package_state_directory;
@@ -19,9 +21,8 @@ use crate::workflow_context::validate_context;
 use regex::Regex;
 use serde_json::{json, Map, Value};
 use std::collections::HashSet;
-use std::ffi::CString;
 use std::io::{self, BufRead, BufReader, Write};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::AsFd;
 use std::path::{Component, Path};
 use std::sync::{Arc, LazyLock};
 
@@ -367,26 +368,26 @@ fn encode_frame(response: &Value) -> Vec<u8> {
     }
 }
 
-fn check_directory(info: &libc::stat, final_dir: bool) -> Result<(), String> {
-    let mode = info.st_mode & 0o7777;
-    if !is_dir(info.st_mode) {
+fn check_directory(info: &FileStat, final_dir: bool) -> Result<(), String> {
+    let mode = info.permissions();
+    if !info.is_dir() {
         return Err("Not a directory".into());
     }
     let uid = current_uid();
     if final_dir {
-        if info.st_uid != uid || mode != 0o700 {
+        if info.uid != uid || mode != 0o700 {
             return Err("Data directory is not private and owned".into());
         }
-    } else if (info.st_uid != 0 && info.st_uid != uid)
-        || ((mode & 0o022) != 0
-            && !(info.st_uid == 0 && (mode & (libc::S_ISVTX as libc::mode_t)) != 0))
+    } else if (info.uid != 0 && info.uid != uid)
+        || ((mode & 0o022) != 0 && !(info.uid == 0 && info.is_sticky()))
     {
         return Err("Untrusted parent directory".into());
     }
     Ok(())
 }
 
-fn check_database_files(directory_fd: RawFd) -> Result<(), String> {
+fn check_database_files(directory_fd: impl AsFd) -> Result<(), String> {
+    let directory_fd = directory_fd.as_fd();
     let uid = current_uid();
     for suffix in ["", "-wal", "-shm", "-journal"] {
         let name = format!("events.sqlite3{suffix}");
@@ -400,14 +401,14 @@ fn check_database_files(directory_fd: RawFd) -> Result<(), String> {
                 }
                 Err(e) => return Err(e.to_string()),
             };
-            if !is_reg(info.st_mode) || info.st_uid != uid || (info.st_mode & 0o7777) != 0o600 {
+            if !info.is_reg() || info.uid != uid || info.permissions() != 0o600 {
                 return Err("Unsafe database file".into());
             }
-            if info.st_nlink == 1 {
+            if info.nlink == 1 {
                 stable = true;
                 break;
             }
-            if suffix.is_empty() || info.st_nlink != 0 {
+            if suffix.is_empty() || info.nlink != 0 {
                 return Err("Unsafe database file".into());
             }
         }
@@ -440,47 +441,38 @@ pub fn private_store(raw_path: &str, timeout_secs: u64) -> Result<Store, String>
         return Err("An absolute private data directory is required".into());
     }
 
-    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
-    let root_raw = unsafe { libc::open(c"/".as_ptr(), flags) };
-    if root_raw < 0 {
-        return Err(io::Error::last_os_error().to_string());
-    }
-    let mut dir_fd = unsafe { OwnedFd::from_raw_fd(root_raw) };
-    check_directory(
-        &fstat_fd(dir_fd.as_raw_fd()).map_err(|e| e.to_string())?,
-        false,
-    )?;
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut dir_fd =
+        rustix::fs::open(c"/", flags, Mode::empty()).map_err(|e| io::Error::from(e).to_string())?;
+    check_directory(&fstat_fd(&dir_fd).map_err(|e| e.to_string())?, false)?;
 
     let total = parts.len();
     for (idx, part) in parts.iter().enumerate() {
-        let c_part = CString::new(part.as_bytes()).map_err(|e| e.to_string())?;
-        let mk_rc = unsafe { libc::mkdirat(dir_fd.as_raw_fd(), c_part.as_ptr(), 0o700) };
-        if mk_rc < 0 {
-            let err = io::Error::last_os_error();
-            if err.kind() != io::ErrorKind::AlreadyExists {
-                return Err(err.to_string());
-            }
+        match mkdirat(&dir_fd, part, Mode::RWXU) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e.to_string()),
         }
-        let next_fd = openat_raw(dir_fd.as_raw_fd(), part, flags, 0).map_err(|e| e.to_string())?;
+        let next_fd = openat(&dir_fd, part, flags, Mode::empty()).map_err(|e| e.to_string())?;
         dir_fd = next_fd;
-        let info = fstat_fd(dir_fd.as_raw_fd()).map_err(|e| e.to_string())?;
+        let info = fstat_fd(&dir_fd).map_err(|e| e.to_string())?;
         check_directory(&info, idx + 1 == total)?;
     }
 
-    check_database_files(dir_fd.as_raw_fd())?;
-    match openat_raw(
-        dir_fd.as_raw_fd(),
+    check_database_files(&dir_fd)?;
+    match openat(
+        &dir_fd,
         "events.sqlite3",
-        libc::O_CREAT | libc::O_EXCL | libc::O_RDWR | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        0o600,
+        OFlags::CREATE | OFlags::EXCL | OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::RUSR | Mode::WUSR,
     ) {
         Ok(_created) => {}
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
         Err(e) => return Err(e.to_string()),
     }
-    check_database_files(dir_fd.as_raw_fd())?;
+    check_database_files(&dir_fd)?;
     let store = Store::open(path.join("events.sqlite3"), timeout_secs as f64)?;
-    check_database_files(dir_fd.as_raw_fd())?;
+    check_database_files(&dir_fd)?;
     Ok(store)
 }
 
@@ -536,19 +528,17 @@ pub fn serve<R: BufRead, W: Write>(
     }
 }
 
-struct UmaskGuard(libc::mode_t);
+struct UmaskGuard(Mode);
 
 impl UmaskGuard {
-    fn set(mask: libc::mode_t) -> Self {
-        Self(unsafe { libc::umask(mask) })
+    fn set(mask: Mode) -> Self {
+        Self(rustix::process::umask(mask))
     }
 }
 
 impl Drop for UmaskGuard {
     fn drop(&mut self) {
-        unsafe {
-            libc::umask(self.0);
-        }
+        rustix::process::umask(self.0);
     }
 }
 
@@ -566,7 +556,7 @@ pub fn main_with_args(arguments: &[String]) -> i32 {
         _ => {}
     }
 
-    let _umask_guard = UmaskGuard::set(0o077);
+    let _umask_guard = UmaskGuard::set(Mode::RWXG | Mode::RWXO);
     if arguments.len() != 2 || arguments[0] != "--data-dir" {
         let _ = io::stderr().write_all(b"BoxCop engine could not start.\n");
         return 2;

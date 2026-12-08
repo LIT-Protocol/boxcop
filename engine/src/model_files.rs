@@ -1,10 +1,8 @@
 //! Storage shared by legacy model cleanup and the local inference runtime.
 
-use crate::fs_util::{
-    flock_exclusive, flock_unlock, home_dir, is_dir, is_symlink, lstat_path, open_lock_file,
-};
+use crate::fs_util::{flock_exclusive, flock_unlock, home_dir, lstat_path, open_lock_file};
 use std::fs;
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -20,15 +18,9 @@ pub fn model_directory() -> PathBuf {
 /// `Ok(None)` if held elsewhere, or `Err` on symlink/IO failure.
 pub fn try_lock(path: &Path) -> Result<Option<OwnedFd>, std::io::Error> {
     let fd = OwnedFd::from(open_lock_file(path)?);
-    match flock_exclusive(fd.as_raw_fd(), true) {
+    match flock_exclusive(&fd, true) {
         Ok(()) => Ok(Some(fd)),
-        Err(e)
-            if e.kind() == std::io::ErrorKind::WouldBlock
-                || e.raw_os_error() == Some(libc::EWOULDBLOCK)
-                || e.raw_os_error() == Some(libc::EAGAIN) =>
-        {
-            Ok(None)
-        }
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
         Err(e) => Err(e),
     }
 }
@@ -41,7 +33,7 @@ struct HeldLocks(Vec<OwnedFd>);
 impl Drop for HeldLocks {
     fn drop(&mut self) {
         for fd in &self.0 {
-            flock_unlock(fd.as_raw_fd());
+            flock_unlock(fd);
         }
     }
 }
@@ -58,7 +50,7 @@ pub fn remove_model(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Some(0)),
         Err(e) => return Err(e),
     };
-    if is_symlink(info.st_mode) || !is_dir(info.st_mode) {
+    if info.is_symlink() || !info.is_dir() {
         return Ok(Some(0));
     }
 
@@ -89,8 +81,8 @@ pub fn remove_model(
         let ext = path.extension().and_then(|e| e.to_str());
         if matches!(ext, Some("gguf" | "part")) {
             let st = lstat_path(&path)?;
-            if !is_dir(st.st_mode) {
-                let size = st.st_size.max(0) as u64;
+            if !st.is_dir() {
+                let size = st.size.max(0) as u64;
                 fs::remove_file(&path)?;
                 freed += size;
             }

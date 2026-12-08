@@ -10,7 +10,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::io::Read;
-use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -189,8 +188,7 @@ impl Exceptions {
         let lock_path = parent.join(format!("{FILE}.lock"));
         let lock_file =
             open_lock_file(&lock_path).map_err(|e| ExceptionError::Io(e.to_string()))?;
-        flock_exclusive(lock_file.as_raw_fd(), false)
-            .map_err(|e| ExceptionError::Io(e.to_string()))?;
+        flock_exclusive(&lock_file, false).map_err(|e| ExceptionError::Io(e.to_string()))?;
 
         let mut rows = self.read();
         let present = rows

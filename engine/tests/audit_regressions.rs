@@ -496,13 +496,20 @@ fn unfollowed_redirects_are_upstream_errors_not_content() {
 }
 
 fn raise_descriptor_limit(wanted: u64) {
-    unsafe {
-        let mut limit: libc::rlimit = std::mem::zeroed();
-        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) == 0 && (limit.rlim_cur as u64) < wanted
-        {
-            limit.rlim_cur = wanted.min(limit.rlim_max as u64) as libc::rlim_t;
-            libc::setrlimit(libc::RLIMIT_NOFILE, &limit);
-        }
+    use rustix::process::{getrlimit, setrlimit, Resource, Rlimit};
+    let limit = getrlimit(Resource::Nofile);
+    if limit.current.is_some_and(|cur| cur < wanted) {
+        let next = match limit.maximum {
+            Some(max) => wanted.min(max),
+            None => wanted,
+        };
+        let _ = setrlimit(
+            Resource::Nofile,
+            Rlimit {
+                current: Some(next),
+                maximum: limit.maximum,
+            },
+        );
     }
 }
 

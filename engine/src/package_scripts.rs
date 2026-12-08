@@ -2,7 +2,8 @@
 
 use crate::event_log::EventLog;
 use crate::fs_util::{
-    atomic_write, create_private_new, format_iso_utc_secs, home_dir, private_directory, random_hex,
+    atomic_write, create_private_new, format_iso_utc_secs, home_dir, is_executable,
+    private_directory, random_hex,
 };
 use crate::http_util::{
     accept_backoff, bind_loopback, read_http_request, wake_loopback, write_http_response,
@@ -13,13 +14,13 @@ use crate::package_routing::read_config;
 use base64::Engine as _;
 use chrono::Utc;
 use regex::Regex;
+use rustix::event::{poll, PollFd, PollFlags, Timespec};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeSet, VecDeque};
 use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
-use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -344,7 +345,7 @@ pub fn sandbox_available() -> bool {
     if !cfg!(target_os = "macos") {
         return false;
     }
-    if unsafe { libc::access(c"/usr/bin/sandbox-exec".as_ptr(), libc::X_OK) } != 0 {
+    if !is_executable(Path::new(SANDBOX)) {
         return false;
     }
     Command::new(SANDBOX)
@@ -1105,32 +1106,30 @@ fn read_client_hello(client: &mut TcpStream, buffered: Vec<u8>) -> (Vec<u8>, Cli
 }
 
 fn relay_bidirectional(left: &mut TcpStream, right: &mut TcpStream) {
-    let left_fd = left.as_raw_fd();
-    let right_fd = right.as_raw_fd();
     let mut buf = [0u8; 65536];
+    let timeout = Timespec {
+        tv_sec: 120,
+        tv_nsec: 0,
+    };
     loop {
-        let mut fds = [
-            libc::pollfd {
-                fd: left_fd,
-                events: libc::POLLIN,
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: right_fd,
-                events: libc::POLLIN,
-                revents: 0,
-            },
-        ];
-        let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, 120_000) };
-        if rc <= 0 {
-            return;
-        }
-        if (fds[0].revents & (libc::POLLERR | libc::POLLNVAL)) != 0
-            || (fds[1].revents & (libc::POLLERR | libc::POLLNVAL)) != 0
+        let (left_revents, right_revents) = {
+            let mut fds = [
+                PollFd::new(left, PollFlags::IN),
+                PollFd::new(right, PollFlags::IN),
+            ];
+            match poll(&mut fds, Some(&timeout)) {
+                Ok(0) => return,
+                Ok(_) => (fds[0].revents(), fds[1].revents()),
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(_) => return,
+            }
+        };
+        if left_revents.intersects(PollFlags::ERR | PollFlags::NVAL)
+            || right_revents.intersects(PollFlags::ERR | PollFlags::NVAL)
         {
             return;
         }
-        if (fds[0].revents & (libc::POLLIN | libc::POLLHUP)) != 0 {
+        if left_revents.intersects(PollFlags::IN | PollFlags::HUP) {
             match left.read(&mut buf) {
                 Ok(0) | Err(_) => return,
                 Ok(n) => {
@@ -1140,7 +1139,7 @@ fn relay_bidirectional(left: &mut TcpStream, right: &mut TcpStream) {
                 }
             }
         }
-        if (fds[1].revents & (libc::POLLIN | libc::POLLHUP)) != 0 {
+        if right_revents.intersects(PollFlags::IN | PollFlags::HUP) {
             match right.read(&mut buf) {
                 Ok(0) | Err(_) => return,
                 Ok(n) => {
@@ -1436,19 +1435,7 @@ impl Drop for ControlServer {
 
 #[cfg(target_os = "macos")]
 fn peer_pid(stream: &UnixStream) -> Option<i32> {
-    let mut pid: libc::pid_t = 0;
-    let mut len: libc::socklen_t = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
-    // SOL_LOCAL = 0, LOCAL_PEERPID = 2 on macOS
-    let rc = unsafe {
-        libc::getsockopt(
-            stream.as_raw_fd(),
-            0,
-            2,
-            (&mut pid as *mut libc::pid_t).cast::<libc::c_void>(),
-            &mut len,
-        )
-    };
-    (rc == 0).then_some(pid)
+    nix::sys::socket::getsockopt(stream, nix::sys::socket::sockopt::LocalPeerPid).ok()
 }
 
 #[cfg(not(target_os = "macos"))]

@@ -7,8 +7,8 @@ use crate::deployment_metadata;
 use crate::exposure_advisories::{self, REVIEWED_AT};
 use crate::feed_advisories::{self, REVIEWED_AT as FEED_REVIEWED_AT};
 use crate::fs_util::{
-    current_uid, fstat_fd, fstatat_nofollow, home_dir, is_dir, is_reg, is_symlink, now_iso_utc,
-    open_root as fs_open_root, openat_raw, stat_ctime_ns, stat_mtime_ns, DirStream,
+    current_uid, fstat_fd, fstatat_nofollow, home_dir, now_iso_utc, open_root as fs_open_root,
+    openat, renameat, unlinkat, DirStream, FileStat, Mode, OFlags,
 };
 use crate::inventory_metadata;
 use crate::november_advisories::REVIEWED_AT as NOVEMBER_REVIEWED_AT;
@@ -19,10 +19,10 @@ use regex::Regex;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
-use std::ffi::{CString, OsStr};
+use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{Cursor, Read, Write};
-use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
@@ -288,17 +288,18 @@ impl Scan {
 
     pub fn read(
         &mut self,
-        fd: RawFd,
+        fd: BorrowedFd<'_>,
         name: &str,
         max_size: usize,
-    ) -> Result<(Vec<u8>, libc::stat), String> {
-        let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
-        let mut file = File::from(openat_raw(fd, name, flags, 0).map_err(|e| e.to_string())?);
-        let before = fstat_fd(file.as_raw_fd()).map_err(|e| e.to_string())?;
-        if !is_reg(before.st_mode) || before.st_size < 0 || (before.st_size as usize) > max_size {
+    ) -> Result<(Vec<u8>, FileStat), String> {
+        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        let mut file =
+            File::from(openat(fd, name, flags, Mode::empty()).map_err(|e| e.to_string())?);
+        let before = fstat_fd(&file).map_err(|e| e.to_string())?;
+        if !before.is_reg() || before.size < 0 || (before.size as usize) > max_size {
             return Err("not bounded regular metadata".into());
         }
-        let mut data = Vec::with_capacity((before.st_size as usize).min(65536));
+        let mut data = Vec::with_capacity((before.size as usize).min(65536));
         let mut buf = [0u8; 65536];
         while data.len() <= max_size {
             if !self.available() {
@@ -315,20 +316,20 @@ impl Scan {
                 Err(e) => return Err(e.to_string()),
             }
         }
-        let after = fstat_fd(file.as_raw_fd()).map_err(|e| e.to_string())?;
+        let after = fstat_fd(&file).map_err(|e| e.to_string())?;
         if data.len() > max_size
             || (
-                before.st_dev,
-                before.st_ino,
-                before.st_size,
-                stat_mtime_ns(&before),
-                stat_ctime_ns(&before),
+                before.dev,
+                before.ino,
+                before.size,
+                before.mtime_ns,
+                before.ctime_ns,
             ) != (
-                after.st_dev,
-                after.st_ino,
-                after.st_size,
-                stat_mtime_ns(&after),
-                stat_ctime_ns(&after),
+                after.dev,
+                after.ino,
+                after.size,
+                after.mtime_ns,
+                after.ctime_ns,
             )
         {
             return Err("metadata changed".into());
@@ -344,7 +345,7 @@ impl Scan {
         path: &Path,
         kind: &str,
         data: &[u8],
-        info: Option<&libc::stat>,
+        info: Option<&FileStat>,
         channel: &str,
     ) {
         if name.is_empty() || name.chars().count() > 128 || version.chars().count() > 128 {
@@ -413,11 +414,11 @@ impl Scan {
         });
         let identity_val = match info {
             Some(st) => json!({
-                "device": st.st_dev,
-                "inode": st.st_ino,
-                "size": st.st_size,
-                "mtime_ns": stat_mtime_ns(st),
-                "owner_uid": st.st_uid,
+                "device": st.dev,
+                "inode": st.ino,
+                "size": st.size,
+                "mtime_ns": st.mtime_ns,
+                "owner_uid": st.uid,
             }),
             None => Value::Null,
         };
@@ -455,7 +456,7 @@ impl Scan {
         ecosystem: &str,
         path: &Path,
         data: &[u8],
-        info: Option<&libc::stat>,
+        info: Option<&FileStat>,
     ) {
         let lower = package.to_ascii_lowercase();
         let normalized = if ecosystem == "python" {
@@ -504,7 +505,7 @@ impl Scan {
         }
     }
 
-    fn composer(&mut self, data: &[u8], info: &libc::stat, path: &Path) -> Result<(), String> {
+    fn composer(&mut self, data: &[u8], info: &FileStat, path: &Path) -> Result<(), String> {
         let row: Value = serde_json::from_slice(data).map_err(|e| e.to_string())?;
         let packages = match &row {
             Value::Object(map) => map
@@ -548,15 +549,15 @@ impl Scan {
         Ok(())
     }
 
-    fn app(&mut self, fd: RawFd, path: &Path) -> Result<(), std::io::Error> {
-        let flags = libc::O_RDONLY
-            | libc::O_DIRECTORY
-            | libc::O_NOFOLLOW
-            | libc::O_NONBLOCK
-            | libc::O_CLOEXEC;
-        let contents = openat_raw(fd, "Contents", flags, 0)?;
+    fn app(&mut self, fd: BorrowedFd<'_>, path: &Path) -> Result<(), std::io::Error> {
+        let flags = OFlags::RDONLY
+            | OFlags::DIRECTORY
+            | OFlags::NOFOLLOW
+            | OFlags::NONBLOCK
+            | OFlags::CLOEXEC;
+        let contents = openat(fd, "Contents", flags, Mode::empty())?;
         let (data, info) = self
-            .read(contents.as_raw_fd(), "Info.plist", 262_144)
+            .read(contents.as_fd(), "Info.plist", 262_144)
             .map_err(|e| {
                 if e.contains("No such file") || e.contains("os error 2") {
                     std::io::Error::from(std::io::ErrorKind::NotFound)
@@ -650,7 +651,7 @@ impl Scan {
         }
     }
 
-    fn walk(&mut self, fd: RawFd, path: &Path, depth: usize, mode: Option<&str>) {
+    fn walk(&mut self, fd: BorrowedFd<'_>, path: &Path, depth: usize, mode: Option<&str>) {
         let max_depth = if mode.is_some() { 64 } else { 10 };
         if depth > max_depth {
             self.issue("depth_limit", Some(path));
@@ -663,11 +664,11 @@ impl Scan {
                 return;
             }
         };
-        let dir_flags = libc::O_RDONLY
-            | libc::O_DIRECTORY
-            | libc::O_NOFOLLOW
-            | libc::O_NONBLOCK
-            | libc::O_CLOEXEC;
+        let dir_flags = OFlags::RDONLY
+            | OFlags::DIRECTORY
+            | OFlags::NOFOLLOW
+            | OFlags::NONBLOCK
+            | OFlags::CLOEXEC;
 
         loop {
             let raw_name = match stream.next_entry() {
@@ -695,7 +696,7 @@ impl Scan {
                 }
             };
 
-            if is_symlink(entry_stat.st_mode) {
+            if entry_stat.is_symlink() {
                 if mode.is_some() {
                     self.limitation(
                         "Symbolic links are excluded; linked installations are not checked.",
@@ -706,7 +707,7 @@ impl Scan {
                 continue;
             }
 
-            if is_dir(entry_stat.st_mode) {
+            if entry_stat.is_dir() {
                 let next_mode = match mode {
                     Some(m) => {
                         let Some(nm) = Self::child_mode(m, name) else {
@@ -716,7 +717,7 @@ impl Scan {
                     }
                     None => None,
                 };
-                let child = match openat_raw(fd, name, dir_flags, 0) {
+                let child = match openat(fd, name, dir_flags, Mode::empty()) {
                     Ok(c) => c,
                     Err(_) => {
                         self.issue("unreadable_or_invalid_metadata", Some(&item));
@@ -745,7 +746,7 @@ impl Scan {
                     );
                 }
                 if name.ends_with(".app") {
-                    match self.app(child.as_raw_fd(), &item) {
+                    match self.app(child.as_fd(), &item) {
                         Ok(()) => {}
                         Err(e) if e.kind() == std::io::ErrorKind::NotFound && mode.is_some() => {
                             self.limitation(
@@ -757,7 +758,7 @@ impl Scan {
                         }
                     }
                 } else {
-                    self.walk(child.as_raw_fd(), &item, depth + 1, next_mode);
+                    self.walk(child.as_fd(), &item, depth + 1, next_mode);
                 }
                 continue;
             }
@@ -771,7 +772,7 @@ impl Scan {
                     .unwrap_or("");
 
                 if name == "PT.updd" && dir_name == "PrivilegedHelperTools" {
-                    if is_reg(entry_stat.st_mode) {
+                    if entry_stat.is_reg() {
                         self.record(
                             "time4popcorn-helper",
                             "",
@@ -833,7 +834,7 @@ impl Scan {
                     }
                 }
                 if name == "wasmtime" {
-                    if is_reg(entry_stat.st_mode) {
+                    if entry_stat.is_reg() {
                         self.record(
                             "wasmtime",
                             "",
@@ -989,12 +990,7 @@ impl Scan {
             }
             match open_root(&root) {
                 Ok(fd) => {
-                    self.walk(
-                        fd.as_raw_fd(),
-                        &root,
-                        0,
-                        if automatic { *mode } else { None },
-                    );
+                    self.walk(fd.as_fd(), &root, 0, if automatic { *mode } else { None });
                     if self.issue_count > issue_start {
                         self.roots[root_idx]["state"] = json!("partial");
                     }
@@ -1039,8 +1035,8 @@ impl Scan {
 /// Atomic private cache in an existing owned app directory; never follows links.
 pub fn save_report(report: &Value, directory: &Path) -> Result<(), String> {
     let fd = open_root(directory).map_err(|e| e.to_string())?;
-    let info = fstat_fd(fd.as_raw_fd()).map_err(|e| e.to_string())?;
-    if info.st_uid != current_uid() || (info.st_mode & 0o7777) != 0o700 {
+    let info = fstat_fd(&fd).map_err(|e| e.to_string())?;
+    if info.uid != current_uid() || info.permissions() != 0o700 {
         return Err("Cache directory must be private and owned".into());
     }
     let data = serde_json::to_vec(report).map_err(|e| e.to_string())?;
@@ -1048,13 +1044,12 @@ pub fn save_report(report: &Value, directory: &Path) -> Result<(), String> {
         return Err("Report too large".into());
     }
     let tmp_name = format!(".inventory-{}", Uuid::new_v4().simple());
-    let c_tmp = CString::new(tmp_name.as_bytes()).map_err(|e| e.to_string())?;
     let res = (|| -> Result<(), String> {
-        let out_fd = openat_raw(
-            fd.as_raw_fd(),
+        let out_fd = openat(
+            &fd,
             &tmp_name,
-            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            0o600,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
         )
         .map_err(|e| e.to_string())?;
         let mut file = File::from(out_fd);
@@ -1062,22 +1057,10 @@ pub fn save_report(report: &Value, directory: &Path) -> Result<(), String> {
         file.flush().map_err(|e| e.to_string())?;
         file.sync_all().map_err(|e| e.to_string())?;
         drop(file);
-        let rc = unsafe {
-            libc::renameat(
-                fd.as_raw_fd(),
-                c_tmp.as_ptr(),
-                fd.as_raw_fd(),
-                c"software-inventory.json".as_ptr(),
-            )
-        };
-        if rc < 0 {
-            return Err(std::io::Error::last_os_error().to_string());
-        }
+        renameat(&fd, &tmp_name, &fd, "software-inventory.json").map_err(|e| e.to_string())?;
         Ok(())
     })();
-    unsafe {
-        libc::unlinkat(fd.as_raw_fd(), c_tmp.as_ptr(), 0);
-    }
+    let _ = unlinkat(&fd, &tmp_name);
     res
 }
 

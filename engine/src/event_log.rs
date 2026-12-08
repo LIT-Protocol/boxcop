@@ -8,7 +8,6 @@ use crate::json_util::canonical;
 use serde_json::{Map, Value};
 use std::fs::File;
 use std::io::Read;
-use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 
 pub const LIMIT: usize = 200;
@@ -85,7 +84,7 @@ impl EventLog {
             .unwrap_or("log");
         let lock_path = parent.join(format!("{fname}.lock"));
         let lock_file = open_lock_file(&lock_path).map_err(|e| e.to_string())?;
-        flock_exclusive(lock_file.as_raw_fd(), false).map_err(|e| e.to_string())?;
+        flock_exclusive(&lock_file, false).map_err(|e| e.to_string())?;
 
         let mut rows = self.read();
         let start = rows.len().saturating_sub(20);

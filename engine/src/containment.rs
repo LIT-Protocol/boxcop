@@ -7,7 +7,11 @@ use crate::package_scripts::{
     state_directory, with_resolved, ProxyGuard, ProxyServer, CONTAINMENT_LOG, ESCAPE_DENIALS,
     SANDBOX,
 };
+use rustix::process::{kill_process, Pid, Signal};
 use serde_json::{Map, Value};
+use signal_hook::consts::signal::{SIGHUP, SIGINT, SIGTERM};
+use signal_hook::flag::register_conditional_default;
+use signal_hook::iterator::{Handle as SignalHandle, Signals};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
@@ -15,8 +19,9 @@ use std::net::SocketAddr;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicI32, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::thread::JoinHandle;
 use tempfile::Builder;
 
 pub const UNAVAILABLE: i32 = 126;
@@ -222,13 +227,69 @@ impl ProxyGuard for RunGuard {
     }
 }
 
-static ACTIVE_CHILD_PID: AtomicI32 = AtomicI32::new(0);
+const FORWARDED_SIGNALS: [i32; 3] = [SIGINT, SIGTERM, SIGHUP];
 
-extern "C" fn forward_signal(sig: libc::c_int) {
-    let pid = ACTIVE_CHILD_PID.load(Ordering::SeqCst);
-    if pid > 0 {
-        unsafe {
-            libc::kill(pid, sig);
+struct ForwarderState {
+    active_runs: usize,
+    use_default: Arc<AtomicBool>,
+}
+
+static SIGNAL_STATE: LazyLock<Mutex<ForwarderState>> = LazyLock::new(|| {
+    let use_default = Arc::new(AtomicBool::new(true));
+    for sig in FORWARDED_SIGNALS {
+        let _ = register_conditional_default(sig, Arc::clone(&use_default));
+    }
+    Mutex::new(ForwarderState {
+        active_runs: 0,
+        use_default,
+    })
+});
+
+struct SignalForwarder {
+    handle: SignalHandle,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl SignalForwarder {
+    fn start(child_pid: Pid) -> Option<Self> {
+        {
+            let mut state = SIGNAL_STATE.lock().unwrap_or_else(|e| e.into_inner());
+            state.active_runs += 1;
+            state.use_default.store(false, Ordering::SeqCst);
+        }
+        let Ok(mut signals) = Signals::new(FORWARDED_SIGNALS) else {
+            let mut state = SIGNAL_STATE.lock().unwrap_or_else(|e| e.into_inner());
+            state.active_runs = state.active_runs.saturating_sub(1);
+            if state.active_runs == 0 {
+                state.use_default.store(true, Ordering::SeqCst);
+            }
+            return None;
+        };
+        let handle = signals.handle();
+        let thread = std::thread::spawn(move || {
+            for sig in &mut signals {
+                if let Some(signal) = Signal::from_named_raw(sig) {
+                    let _ = kill_process(child_pid, signal);
+                }
+            }
+        });
+        Some(Self {
+            handle,
+            thread: Some(thread),
+        })
+    }
+}
+
+impl Drop for SignalForwarder {
+    fn drop(&mut self) {
+        self.handle.close();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        let mut state = SIGNAL_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        state.active_runs = state.active_runs.saturating_sub(1);
+        if state.active_runs == 0 {
+            state.use_default.store(true, Ordering::SeqCst);
         }
     }
 }
@@ -322,34 +383,9 @@ pub fn run(
         }
     };
 
-    ACTIVE_CHILD_PID.store(child.id() as i32, Ordering::SeqCst);
-    let prev_int = unsafe {
-        libc::signal(
-            libc::SIGINT,
-            forward_signal as *const () as libc::sighandler_t,
-        )
-    };
-    let prev_term = unsafe {
-        libc::signal(
-            libc::SIGTERM,
-            forward_signal as *const () as libc::sighandler_t,
-        )
-    };
-    let prev_hup = unsafe {
-        libc::signal(
-            libc::SIGHUP,
-            forward_signal as *const () as libc::sighandler_t,
-        )
-    };
-
+    let _forwarder = SignalForwarder::start(Pid::from_child(&child));
     let status = child.wait();
-
-    ACTIVE_CHILD_PID.store(0, Ordering::SeqCst);
-    unsafe {
-        libc::signal(libc::SIGINT, prev_int);
-        libc::signal(libc::SIGTERM, prev_term);
-        libc::signal(libc::SIGHUP, prev_hup);
-    }
+    drop(_forwarder);
     proxy.shutdown();
 
     let exit_code = match status {

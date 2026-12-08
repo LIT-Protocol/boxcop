@@ -1,5 +1,7 @@
 //! Scan an explicit local skill bundle without installing or running it.
 
+#![forbid(unsafe_code)]
+
 use std::path::Path;
 
 fn main() {

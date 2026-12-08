@@ -9,9 +9,9 @@ use crate::commands::{is_credential_path, IDENTITY_FLAGS};
 use crate::desktop::private_store;
 use crate::engine::Engine;
 use crate::fs_util::{
-    create_private_new, current_uid, expand_user, flock_exclusive, fstat_fd, is_dir, is_reg,
-    lstat_path, now_iso_utc, open_lock_file, open_readonly_nofollow, parse_timestamp, shlex_join,
-    shlex_quote, shlex_split_posix,
+    create_private_new, current_uid, expand_user, flock_exclusive, fstat_fd, lstat_path,
+    now_iso_utc, open_lock_file, open_readonly_nofollow, parse_timestamp, shlex_join, shlex_quote,
+    shlex_split_posix,
 };
 use crate::host_agent_verification::{verification, VerificationCache};
 use crate::json_util::{parse_strict_json, pretty_ascii};
@@ -23,7 +23,6 @@ use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, Read, Write};
-use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Instant, UNIX_EPOCH};
@@ -74,8 +73,8 @@ pub fn coverage_text(harness: &str) -> &'static str {
 
 pub fn read_object(path: &Path) -> Result<(Value, Vec<u8>), std::io::Error> {
     let file = open_readonly_nofollow(path)?;
-    let info = fstat_fd(file.as_raw_fd())?;
-    if !is_reg(info.st_mode) || info.st_uid != current_uid() || info.st_nlink != 1 {
+    let info = fstat_fd(&file)?;
+    if !info.is_reg() || info.uid != current_uid() || info.nlink != 1 {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "unsafe file",
@@ -125,7 +124,7 @@ pub fn private_directory(path: &Path) -> Result<(), String> {
         fs::set_permissions(path, fs::Permissions::from_mode(0o700)).map_err(|e| e.to_string())?;
     }
     let st = lstat_path(path).map_err(|e| e.to_string())?;
-    if !is_dir(st.st_mode) || st.st_uid != current_uid() || (st.st_mode & 0o077) != 0 {
+    if !st.is_dir() || st.uid != current_uid() || (st.mode & 0o077) != 0 {
         return Err("unsafe private directory".into());
     }
     Ok(())
@@ -960,7 +959,7 @@ pub fn integrations(
     let state_path = directory.join("agent-integrations.json");
     let lock_path = directory.join("agent-integrations.lock");
     let lock_file = open_lock_file(&lock_path).map_err(|e| e.to_string())?;
-    flock_exclusive(lock_file.as_raw_fd(), false).map_err(|e| e.to_string())?;
+    flock_exclusive(&lock_file, false).map_err(|e| e.to_string())?;
 
     let previous = if state_path.exists() {
         read_object(&state_path).map_err(|e| e.to_string())?.0
@@ -1018,9 +1017,9 @@ pub fn integrations(
         };
 
         let harness_res: Result<Value, String> = (|| {
-            if !is_dir(parent_stat.st_mode)
-                || parent_stat.st_uid != current_uid()
-                || (parent_stat.st_mode & 0o022) != 0
+            if !parent_stat.is_dir()
+                || parent_stat.uid != current_uid()
+                || (parent_stat.mode & 0o022) != 0
             {
                 return Err("unsafe config directory".into());
             }

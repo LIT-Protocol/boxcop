@@ -1,0 +1,5 @@
+# Feed signing keys that the key in package-feed-public-key.txt replaces, one
+# base64 Ed25519 public key per line. A Mac whose install gate is pinned to one
+# of these moves to the current key by itself after updating.
+# See docs/package-registry-firewall.md, "Rotating the feed signing key".
+hlaVp1ISRqO9I8oYIeY6vbw7BnnZOveFOwidMh67iOE=

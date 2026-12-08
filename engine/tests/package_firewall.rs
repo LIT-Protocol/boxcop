@@ -6,7 +6,9 @@ use base64::Engine as _;
 use boxcop_engine::event_log::EventLog;
 use boxcop_engine::fs_util::now_iso_utc;
 use boxcop_engine::json_util::canonical;
-use boxcop_engine::package_channel::{bootstrap_with_fetcher, validate_channel};
+use boxcop_engine::package_channel::{
+    bootstrap_with_fetcher, rotate_store_with_fetcher, validate_channel,
+};
 use boxcop_engine::package_exceptions::Exceptions;
 use boxcop_engine::package_intelligence::{
     build_payload, datadog_records, github_records, osv_records, report, reviewed_github_records,
@@ -425,6 +427,112 @@ impl UpstreamClient for FakeUpstream {
             has_content_encoding: false,
             reader: Box::new(Cursor::new(bytes)),
         })
+    }
+}
+
+#[test]
+fn feed_key_rotation_moves_only_from_keys_the_build_retires() {
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let key = |seed: u8| SigningKey::from_bytes(&[seed; 32]);
+    let (old, new, stranger) = (key(1), key(2), key(3));
+    let public = |k: &SigningKey| k.verifying_key().to_bytes();
+    let rows = || datadog_records(&json!({"evil": null}), "npm").unwrap();
+    // The old feed is far ahead; the new feed restarts its sequence.
+    let old_feed = sign(&payload(rows(), 284), &old).unwrap();
+    let new_feed = sign(&payload(rows(), 1), &new).unwrap();
+    let channel = |retired: &[&SigningKey]| {
+        json!({
+            "schema": "boxcop.package-channel.v1",
+            "url": "https://feed.example/v2/policy.json",
+            "public_key": b64.encode(public(&new)),
+            "minimum_sequence": 1,
+            "retired_public_keys": retired.iter().map(|k| b64.encode(public(k))).collect::<Vec<_>>(),
+        })
+    };
+    let dir = TempDir::new().unwrap();
+    let state = dir.path().join("state");
+    provision(&state, &old_feed, public(&old)).unwrap();
+    let pin = state.join("public.key");
+    let stored = state.join("policy.json");
+
+    // A build that does not retire the pinned key refuses, on both paths, and changes nothing.
+    for unrelated in [channel(&[]), channel(&[&stranger])] {
+        assert!(
+            rotate_store_with_fetcher(&unrelated, &state, |_| Ok(new_feed.clone()))
+                .unwrap_err()
+                .contains("explicit key rotation")
+        );
+        assert!(bootstrap_with_fetcher(&unrelated, &state, |_| Ok(new_feed.clone())).is_err());
+    }
+    let retiring = channel(&[&stranger, &old]);
+    // Plain bootstrap never rotates, even when the build retires the pinned key.
+    assert!(bootstrap_with_fetcher(&retiring, &state, |_| Ok(new_feed.clone())).is_err());
+
+    // Nothing on disk changes until a feed signed with the new key has been verified.
+    type Fetch<'a> = Box<dyn Fn(&str) -> Result<Vec<u8>, String> + 'a>;
+    let failures: Vec<Fetch> = vec![
+        Box::new(|_| Err("offline".to_string())),
+        Box::new(|_| Ok(old_feed.clone())),
+        Box::new(|_| Ok(sign(&payload(rows(), 1), &stranger).unwrap())),
+        Box::new(|_| Ok(b"not a feed".to_vec())),
+    ];
+    for fetch in failures {
+        assert!(rotate_store_with_fetcher(&retiring, &state, fetch).is_err());
+        assert_eq!(fs::read(&pin).unwrap(), public(&old));
+        assert_eq!(fs::read(&stored).unwrap(), old_feed);
+    }
+    let mut floor = retiring.clone();
+    floor["minimum_sequence"] = json!(2);
+    assert!(
+        rotate_store_with_fetcher(&floor, &state, |_| Ok(new_feed.clone()))
+            .unwrap_err()
+            .contains("floor")
+    );
+    assert_eq!(fs::read(&pin).unwrap(), public(&old));
+
+    // The move: new pin, new list, and the lower sequence is accepted this once.
+    let store = rotate_store_with_fetcher(&retiring, &state, |url| {
+        assert_eq!(url, "https://feed.example/v2/policy.json");
+        Ok(new_feed.clone())
+    })
+    .unwrap();
+    assert_eq!(store.policy.as_ref().unwrap().sequence(), 1);
+    assert_eq!(fs::read(&pin).unwrap(), public(&new));
+    assert_eq!(fs::read(&stored).unwrap(), new_feed);
+    let reopened = PolicyStore::open(&stored, public(&new).to_vec()).unwrap();
+    assert_eq!(
+        reopened.policy.unwrap().assess("npm", "evil", "1.0.0")["decision"],
+        "block"
+    );
+
+    // An interrupted move (list replaced, pin not yet written) is repeated on the next start.
+    fs::write(&pin, public(&old)).unwrap();
+    rotate_store_with_fetcher(&retiring, &state, |_| Ok(new_feed.clone())).unwrap();
+    assert_eq!(fs::read(&pin).unwrap(), public(&new));
+
+    // An older build, pinned to the old key, refuses a Mac that has already moved on.
+    let older_build = json!({
+        "schema": "boxcop.package-channel.v1",
+        "url": "https://feed.example/v1/policy.json",
+        "public_key": b64.encode(public(&old)),
+        "minimum_sequence": 1,
+    });
+    assert!(bootstrap_with_fetcher(&older_build, &state, |_| Ok(old_feed.clone())).is_err());
+    assert!(rotate_store_with_fetcher(&older_build, &state, |_| Ok(old_feed.clone())).is_err());
+    assert_eq!(fs::read(&pin).unwrap(), public(&new));
+
+    // Malformed retired lists are rejected when the channel is read.
+    for bad in [
+        json!("hlaVp1IS"),
+        json!([42]),
+        json!(["not base64"]),
+        json!([b64.encode([7u8; 31])]),
+        json!([b64.encode(public(&new))]),
+        json!(vec![b64.encode(public(&old)); 9]),
+    ] {
+        let mut value = retiring.clone();
+        value["retired_public_keys"] = bad;
+        assert!(validate_channel(&value).is_err());
     }
 }
 

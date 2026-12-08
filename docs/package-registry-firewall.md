@@ -99,6 +99,36 @@ export BOXCOP_PACKAGE_FEED_PUBLIC_KEY_BASE64=YOUR_BASE64_ED25519_PUBLIC_KEY
 export BOXCOP_PACKAGE_FEED_MINIMUM_SEQUENCE=1
 ```
 
+## Rotating the feed signing key
+
+Each Mac remembers the feed key it first verified and refuses any other. A build
+can replace that key only by naming the old one: its channel lists
+`retired_public_keys`. When the install gate starts and finds a remembered key
+on that list, it downloads the feed, verifies it with the build's key, and only
+then replaces the stored list and the remembered key. Until that succeeds
+nothing on disk changes, and the gate stays off rather than run on a list it
+cannot verify. A remembered key that the build does not name is still refused,
+and so is an older build that meets a newer key.
+
+The new feed may restart its sequence; `minimum_sequence` still applies to it.
+Rotation rests on the build itself, which is signed and notarized, so it also
+works when the old key is lost. It does not need the old key to sign anything.
+
+To rotate the official feed:
+
+1. Generate a keypair with `boxcop-package-feed keygen` and store the private
+   key as `BOXCOP_FEED_SIGNING_KEY_BASE64` in the `feed-signing` environment.
+2. Move the old public key from `desktop/macos/Resources/package-feed-public-key.txt`
+   to a new line in `package-feed-retired-keys.txt`, and put the new one in its place.
+3. Point the workflow and `DEFAULT_PACKAGE_FEED_URL` at a new feed branch. The
+   publisher verifies its own previous state with the pinned key, so it cannot
+   continue on a branch signed with the old one.
+4. Merge, run the feed workflow, approve the initial baseline, and release.
+
+Builds made before the rotation keep their last verified list and report it as
+stale until they update. For a custom feed, list the keys being replaced in
+`BOXCOP_PACKAGE_FEED_RETIRED_PUBLIC_KEYS_BASE64`, separated by spaces.
+
 Distribute the custom verification key through a trusted build channel.
 
 The payload schema is `boxcop.package-policy.v1` and compressed signatures use

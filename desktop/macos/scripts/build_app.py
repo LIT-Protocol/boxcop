@@ -100,6 +100,9 @@ CHANNEL_SCHEMA = "boxcop.package-channel.v1"
 DEFAULT_PACKAGE_FEED_URL = "https://raw.githubusercontent.com/LIT-Protocol/boxcop/package-feed-v2/policy.json"
 
 
+MAX_RETIRED_KEYS = 8
+
+
 def validate_channel(value):
     """Validate a boxcop.package-channel.v1 pin without importing the engine."""
     if not isinstance(value, dict) or value.get("schema") != CHANNEL_SCHEMA:
@@ -124,21 +127,37 @@ def validate_channel(value):
     minimum_sequence = value.get("minimum_sequence")
     if type(minimum_sequence) is not int or minimum_sequence < 1:
         raise ValueError("Invalid package channel minimum_sequence")
-    return {
+    channel = {
         "schema": CHANNEL_SCHEMA,
         "url": url,
         "public_key": public,
         "minimum_sequence": minimum_sequence,
     }
+    retired = value.get("retired_public_keys") or []
+    if not isinstance(retired, list) or len(retired) > MAX_RETIRED_KEYS:
+        raise ValueError("Invalid package channel retired keys")
+    for key in retired:
+        try:
+            valid = isinstance(key, str) and len(base64.b64decode(key, validate=True)) == 32
+        except ValueError:
+            valid = False
+        if not valid or key == public:
+            raise ValueError("Invalid package channel retired keys")
+    if retired:
+        channel["retired_public_keys"] = retired
+    return channel
 
 
 def prepare_package_channel(work):
     """Embed the official trust pin or an explicitly configured custom channel."""
     url = os.environ.get("BOXCOP_PACKAGE_FEED_URL") or None
     public = os.environ.get("BOXCOP_PACKAGE_FEED_PUBLIC_KEY_BASE64") or None
+    retired = (os.environ.get("BOXCOP_PACKAGE_FEED_RETIRED_PUBLIC_KEYS_BASE64") or "").split()
     if not url and not public:
         url = DEFAULT_PACKAGE_FEED_URL
         public = (MAC / "Resources/package-feed-public-key.txt").read_text().strip()
+        retired = [line.strip() for line in (MAC / "Resources/package-feed-retired-keys.txt").read_text().splitlines()
+                   if line.strip() and not line.startswith("#")]
     if not url or not public:
         raise BuildError("Package feed URL and public key must be configured together")
     try:
@@ -147,6 +166,7 @@ def prepare_package_channel(work):
             "url": url,
             "public_key": public,
             "minimum_sequence": int(os.environ.get("BOXCOP_PACKAGE_FEED_MINIMUM_SEQUENCE") or "1"),
+            "retired_public_keys": retired,
         })
     except (ValueError, KeyError) as exc:
         raise BuildError("Invalid package feed configuration: " + str(exc)) from exc

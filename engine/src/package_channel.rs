@@ -13,6 +13,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use url::Url;
 
+pub const MAX_RETIRED_KEYS: usize = 8;
+pub const KEY_MISMATCH: &str = "Package signing key changed; explicit key rotation is required";
+
 pub fn validate_channel(value: &Value) -> Result<Value, String> {
     let obj = value
         .as_object()
@@ -49,7 +52,37 @@ pub fn validate_channel(value: &Value) -> Result<Value, String> {
     if public.len() != 32 || min_seq < 1 {
         return Err("Invalid feed trust pin".into());
     }
+    if let Some(retired) = obj.get("retired_public_keys") {
+        let list = retired
+            .as_array()
+            .filter(|list| list.len() <= MAX_RETIRED_KEYS)
+            .ok_or_else(|| "Invalid retired feed keys".to_string())?;
+        for entry in list {
+            let key = entry
+                .as_str()
+                .and_then(|text| base64::engine::general_purpose::STANDARD.decode(text).ok())
+                .ok_or_else(|| "Invalid retired feed keys".to_string())?;
+            if key.len() != 32 || key == public {
+                return Err("Invalid retired feed keys".into());
+            }
+        }
+    }
     Ok(value.clone())
+}
+
+/// Keys this build's feed key replaces. A machine pinned to one of them moves to
+/// the build's key; a machine pinned to any other key is refused.
+pub fn retired_public_keys(channel: &Value) -> Vec<Vec<u8>> {
+    channel
+        .get("retired_public_keys")
+        .and_then(|v| v.as_array())
+        .map(|list| {
+            list.iter()
+                .filter_map(|entry| entry.as_str())
+                .filter_map(|text| base64::engine::general_purpose::STANDARD.decode(text).ok())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 pub fn bundled_channel_from(base_dir: &Path) -> Result<Option<Value>, String> {
@@ -128,6 +161,53 @@ where
         atomic_write(&pinned, &public).map_err(|e| e.to_string())?;
     }
     Ok(store)
+}
+
+/// Move a machine pinned to a retired key onto the build's key.
+///
+/// The build names the keys it replaces, so only a newer build can start this, and
+/// an older build meeting a newer pin still refuses. The new feed is downloaded and
+/// verified with the new key before anything on disk changes. The old list is then
+/// dropped, because the new feed restarts its sequence, and the pin is written last:
+/// an interruption leaves the old pin in place and the next start repeats the move.
+pub fn rotate_store_with_fetcher<F>(
+    channel: &Value,
+    directory: &Path,
+    fetch: F,
+) -> Result<PolicyStore, String>
+where
+    F: FnOnce(&str) -> Result<Vec<u8>, String>,
+{
+    let validated = validate_channel(channel)?;
+    let public = base64::engine::general_purpose::STANDARD
+        .decode(validated["public_key"].as_str().unwrap())
+        .map_err(|_| "Invalid feed trust pin".to_string())?;
+    let pinned = directory.join("public.key");
+    let existing = fs::read(&pinned).map_err(|e| e.to_string())?;
+    if !retired_public_keys(&validated).contains(&existing) {
+        return Err(KEY_MISMATCH.into());
+    }
+    let data = fetch(validated["url"].as_str().unwrap())
+        .map_err(|e| format!("Could not download the malware list for the new signing key: {e}"))?;
+    let policy = verify(&data, &public)?;
+    let min_seq = validated["minimum_sequence"].as_i64().unwrap_or(1);
+    if policy.sequence() < min_seq || policy.status()["stale"].as_bool().unwrap_or(true) {
+        return Err("Bootstrap snapshot is stale or below release sequence floor".into());
+    }
+    let path = directory.join("policy.json");
+    match fs::remove_file(&path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.to_string()),
+    }
+    let mut store = PolicyStore::open(&path, public.clone())?;
+    store.install_verified_bytes(&data, policy)?;
+    atomic_write(&pinned, &public).map_err(|e| e.to_string())?;
+    Ok(store)
+}
+
+pub fn rotate_store(channel: &Value, directory: &Path) -> Result<PolicyStore, String> {
+    rotate_store_with_fetcher(channel, directory, download_default)
 }
 
 pub fn bootstrap_with_fetcher<F>(

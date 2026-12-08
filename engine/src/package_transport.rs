@@ -110,19 +110,13 @@ fn download_once(
         }
     }
     let mut data = Vec::new();
-    let mut reader = response.into_reader();
-    let mut buf = [0u8; 65536];
-    loop {
-        let n = reader
-            .read(&mut buf)
-            .map_err(|e| (true, format!("Read error: {e}")))?;
-        if n == 0 {
-            break;
-        }
-        data.extend_from_slice(&buf[..n]);
-        if data.len() > limit {
-            return Err((false, "Feed download exceeds limit".to_string()));
-        }
+    response
+        .into_reader()
+        .take((limit as u64).saturating_add(1))
+        .read_to_end(&mut data)
+        .map_err(|e| (true, format!("Read error: {e}")))?;
+    if data.len() > limit {
+        return Err((false, "Feed download exceeds limit".to_string()));
     }
     Ok(DownloadResponse {
         body: data,

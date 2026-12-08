@@ -1,6 +1,8 @@
 //! Publisher-side metadata ingestion and signing. Never downloads package code.
 
-use boxcop_engine::fs_util::{atomic_write, format_iso_utc_secs, now_iso_utc, parse_timestamp};
+use boxcop_engine::fs_util::{
+    atomic_write, create_private_new, format_iso_utc_secs, now_iso_utc, parse_timestamp,
+};
 use boxcop_engine::json_util::canonical;
 use boxcop_engine::package_intelligence::{
     build_payload, datadog_records_excluding, github_records, osv_records, reviewed_github_records,
@@ -14,11 +16,8 @@ use regex::Regex;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::ffi::CString;
-use std::fs::{self, File};
+use std::fs;
 use std::io::{Cursor, Read, Write};
-use std::os::fd::FromRawFd;
-use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
@@ -65,10 +64,7 @@ pub fn modification_key(value: &str) -> Result<i128, String> {
     if fraction.len() > 9 {
         return Err("Unsupported timestamp precision".into());
     }
-    let mut padded = fraction.to_string();
-    while padded.len() < 9 {
-        padded.push('0');
-    }
+    let padded = format!("{fraction:0<9}");
     let nanos: i128 = padded
         .parse()
         .map_err(|_| "Invalid timestamp fraction".to_string())?;
@@ -428,6 +424,13 @@ pub fn openssf_sync(
                 inner: &'a dyn FeedFetcher,
                 cp_path: Option<PathBuf>,
             }
+            impl<'a> CachingFetcher<'a> {
+                fn cached_body(&self) -> Option<Vec<u8>> {
+                    let path = self.cp_path.as_ref()?;
+                    let elapsed = fs::metadata(path).ok()?.modified().ok()?.elapsed().ok()?;
+                    (elapsed.as_secs_f64() < 23.0 * 3600.0).then(|| fs::read(path).ok())?
+                }
+            }
             impl<'a> FeedFetcher for CachingFetcher<'a> {
                 fn fetch(
                     &self,
@@ -436,21 +439,11 @@ pub fn openssf_sync(
                     limit: usize,
                     params: &[(&str, &str)],
                 ) -> Result<DownloadResponse, String> {
-                    if let Some(ref p) = self.cp_path {
-                        if let Ok(meta) = fs::metadata(p) {
-                            if let Ok(mtime) = meta.modified() {
-                                if let Ok(elapsed) = mtime.elapsed() {
-                                    if elapsed.as_secs_f64() < 23.0 * 3600.0 {
-                                        if let Ok(body) = fs::read(p) {
-                                            return Ok(DownloadResponse {
-                                                body,
-                                                headers: HashMap::new(),
-                                            });
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                    if let Some(body) = self.cached_body() {
+                        return Ok(DownloadResponse {
+                            body,
+                            headers: HashMap::new(),
+                        });
                     }
                     let resp = self.inner.fetch(url, token, limit, params)?;
                     if let Some(ref p) = self.cp_path {
@@ -502,12 +495,16 @@ pub fn openssf_sync(
             std::thread::scope(|s| {
                 for _ in 0..workers {
                     s.spawn(|| loop {
-                        if first_err.lock().unwrap().is_some() {
+                        if first_err
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .is_some()
+                        {
                             return;
                         }
-                        let id = match queue.lock().unwrap().pop_front() {
-                            Some(id) => id,
-                            None => return,
+                        let Some(id) = queue.lock().unwrap_or_else(|e| e.into_inner()).pop_front()
+                        else {
+                            return;
                         };
                         let res: Result<(String, Value), String> = (|| {
                             let url = format!("https://api.osv.dev/v1/vulns/{id}");
@@ -527,9 +524,11 @@ pub fn openssf_sync(
                             Ok((id, normalize_ref(&doc)?))
                         })();
                         match res {
-                            Ok(pair) => updates.lock().unwrap().push(pair),
+                            Ok(pair) => {
+                                updates.lock().unwrap_or_else(|e| e.into_inner()).push(pair)
+                            }
                             Err(e) => {
-                                let mut guard = first_err.lock().unwrap();
+                                let mut guard = first_err.lock().unwrap_or_else(|e| e.into_inner());
                                 if guard.is_none() {
                                     *guard = Some(e);
                                 }
@@ -540,10 +539,10 @@ pub fn openssf_sync(
                 }
             });
 
-            if let Some(err) = first_err.into_inner().unwrap() {
+            if let Some(err) = first_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
                 return Err(err);
             }
-            for (id, val) in updates.into_inner().unwrap() {
+            for (id, val) in updates.into_inner().unwrap_or_else(|e| e.into_inner()) {
                 cached.insert(id, val);
             }
         }
@@ -738,7 +737,6 @@ pub fn collect(opts: CollectOptions<'_>) -> Result<(Vec<Value>, Value, Value), S
         }),
     );
 
-    let _ = base64::engine::general_purpose::STANDARD;
     Ok((records, Value::Object(metadata), github))
 }
 
@@ -794,25 +792,13 @@ pub fn cli_main(args: &[String]) -> i32 {
                         let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
                     }
                 }
-                let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
-                    eprintln!("Invalid key path");
-                    return 1;
+                let mut f = match create_private_new(path, 0o600) {
+                    Ok(file) => file,
+                    Err(e) => {
+                        eprintln!("Failed to create key file: {e}");
+                        return 1;
+                    }
                 };
-                let fd = unsafe {
-                    libc::open(
-                        c_path.as_ptr(),
-                        libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC,
-                        0o600 as libc::c_uint,
-                    )
-                };
-                if fd < 0 {
-                    eprintln!(
-                        "Failed to create key file: {}",
-                        std::io::Error::last_os_error()
-                    );
-                    return 1;
-                }
-                let mut f = unsafe { File::from_raw_fd(fd) };
                 if let Err(e) = f.write_all(&bytes) {
                     eprintln!("Failed writing key: {e}");
                     return 1;

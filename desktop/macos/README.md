@@ -7,9 +7,10 @@ The Swift package for the BoxCop app. The product is described in the
 
 | Target | Kind | Contents |
 | --- | --- | --- |
-| `BoxCopCore` | Library | Engine client and pipe protocol, layer status rules, event feed, network activity models and journals, journal encryption, hook supervisor. No UI. |
+| `BoxCopCore` | Library | Engine client and pipe protocol, layer status rules, event feed, network activity models and journals, journal encryption, credential policy and tracker, hook supervisor. No UI. |
+| `BoxCopEndpointSecurity` | Library | Endpoint Security (`AUTH_OPEN`) client and file-identity index for credential protection. |
 | `BoxCop` | Executable | The menu bar app and its windows, the command-line modes, Sparkle updates. |
-| `BoxCopNetworkFilter` | Executable | The network system extension: records new connections and blocks hosts on the threat list. |
+| `BoxCopNetworkFilter` | Executable | The combined network + Endpoint Security system extension: records new connections, blocks threat hosts, and enforces credential read protection. |
 | `BoxCopProbe` | Executable | A small command-line client for the engine, used by tests. |
 
 The Rust engine is not part of this package. The app runs it as a child

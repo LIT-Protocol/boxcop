@@ -5,21 +5,22 @@
 
 use crate::exposure_advisories::{findings, numeric3};
 use crate::fs_util::{
-    current_uid, flock_exclusive, fstat_fd, home_dir, is_reg, now_iso_utc, open_root, openat_raw,
-    shlex_join,
+    current_uid, flock_exclusive, fstat_fd, home_dir, is_executable, now_iso_utc, open_root,
+    openat, renameat, shlex_join, unlinkat, Mode, OFlags,
 };
 use crate::json_util::canonical;
 use crate::remediation_console::ConsoleLog;
 use crate::software_inventory::Scan;
 use regex::Regex;
+use rustix::event::{poll, PollFd, PollFlags, Timespec};
+use rustix::process::{kill_process_group, Pid, Signal};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::ffi::CString;
+use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd};
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -366,33 +367,30 @@ pub fn log_failure(argv: &[String], error: &UpdateError) {
 
 pub fn log_failure_in(base_dir: &Path, argv: &[String], error: &UpdateError) -> Result<(), String> {
     let dir = open_root(base_dir).map_err(|e| e.to_string())?;
-    let info = fstat_fd(dir.as_raw_fd()).map_err(|e| e.to_string())?;
-    if info.st_uid != current_uid() || (info.st_mode & 0o7777) != 0o700 {
+    let info = fstat_fd(&dir).map_err(|e| e.to_string())?;
+    if info.uid != current_uid() || info.permissions() != 0o700 {
         return Ok(());
     }
-    let fd = openat_raw(
-        dir.as_raw_fd(),
+    let fd = openat(
+        &dir,
         "software-remediation.jsonl",
-        libc::O_WRONLY
-            | libc::O_APPEND
-            | libc::O_CREAT
-            | libc::O_NOFOLLOW
-            | libc::O_NONBLOCK
-            | libc::O_CLOEXEC,
-        0o600,
+        OFlags::WRONLY
+            | OFlags::APPEND
+            | OFlags::CREATE
+            | OFlags::NOFOLLOW
+            | OFlags::NONBLOCK
+            | OFlags::CLOEXEC,
+        Mode::RUSR | Mode::WUSR,
     )
     .map_err(|e| e.to_string())?;
     drop(dir);
 
-    let mut file = unsafe { File::from_raw_fd(fd.as_raw_fd()) };
-    std::mem::forget(fd);
-    let finfo = fstat_fd(file.as_raw_fd()).map_err(|e| e.to_string())?;
-    if !is_reg(finfo.st_mode) || finfo.st_uid != current_uid() || finfo.st_nlink != 1 {
+    let mut file = File::from(fd);
+    let finfo = fstat_fd(&file).map_err(|e| e.to_string())?;
+    if !finfo.is_reg() || finfo.uid != current_uid() || finfo.nlink != 1 {
         return Ok(());
     }
-    unsafe {
-        libc::fchmod(file.as_raw_fd(), 0o600);
-    }
+    let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
     let cmd_redacted: Vec<String> = argv.iter().map(|a| redact(a)).collect();
     let entry_val = json!({
         "at": now_iso_utc(),
@@ -403,10 +401,8 @@ pub fn log_failure_in(base_dir: &Path, argv: &[String], error: &UpdateError) -> 
     });
     let mut entry = serde_json::to_vec(&entry_val).map_err(|e| e.to_string())?;
     entry.push(b'\n');
-    if (finfo.st_size.max(0) as usize) + entry.len() > 256 * 1024 {
-        unsafe {
-            libc::ftruncate(file.as_raw_fd(), 0);
-        }
+    if (finfo.size.max(0) as usize) + entry.len() > 256 * 1024 {
+        let _ = file.set_len(0);
     }
     file.write_all(&entry).map_err(|e| e.to_string())?;
     Ok(())
@@ -416,11 +412,13 @@ pub fn run(argv: &[String], timeout_secs: Option<f64>) -> Result<String, UpdateE
     if argv.is_empty() {
         return Err(UpdateError::new("Empty command"));
     }
-    if let Ok(mut guard) = ACTIVE_CONSOLE.lock() {
-        if let Some(console) = guard.as_mut() {
-            console.append(&format!("\n$ {}\n", shlex_join(argv)));
-            console.publish(true);
-        }
+    if let Some(console) = ACTIVE_CONSOLE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()
+    {
+        console.append(&format!("\n$ {}\n", shlex_join(argv)));
+        console.publish(true);
     }
 
     let mut cmd = Command::new(&argv[0]);
@@ -437,28 +435,25 @@ pub fn run(argv: &[String], timeout_secs: Option<f64>) -> Result<String, UpdateE
         .env("HOMEBREW_NO_INSTALL_CLEANUP", "1")
         .env("HOMEBREW_NO_ANALYTICS", "1")
         .env("HOMEBREW_NO_ENV_HINTS", "1")
-        .env("PIP_DISABLE_PIP_VERSION_CHECK", "1");
-    unsafe {
-        cmd.pre_exec(|| {
-            if libc::setsid() < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
+        .env("PIP_DISABLE_PIP_VERSION_CHECK", "1")
+        .process_group(0);
 
     let mut child = cmd.spawn().map_err(|e| {
         let err = UpdateError::new(format!("Could not start package manager: {e}"));
         log_failure(argv, &err);
         err
     })?;
-    let pid = child.id() as libc::pid_t;
-    let stdout_pipe = child.stdout.take().unwrap();
-    let stderr_pipe = child.stderr.take().unwrap();
+    let child_pid = Pid::from_child(&child);
+    let mut stdout_pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| UpdateError::new("Could not capture package manager output."))?;
+    let mut stderr_pipe = child
+        .stderr
+        .take()
+        .ok_or_else(|| UpdateError::new("Could not capture package manager output."))?;
     let mut out_open = true;
     let mut err_open = true;
-    let out_fd = stdout_pipe.as_raw_fd();
-    let err_fd = stderr_pipe.as_raw_fd();
 
     let deadline = timeout_secs.map(|s| Instant::now() + Duration::from_secs_f64(s.max(0.0)));
     let limit: usize = 2 * 1024 * 1024;
@@ -466,6 +461,10 @@ pub fn run(argv: &[String], timeout_secs: Option<f64>) -> Result<String, UpdateE
     let mut err_buf: Vec<u8> = Vec::new();
     let mut read_buf = [0u8; 65536];
     let mut exit_status: Option<std::process::ExitStatus> = None;
+    let poll_timeout = Timespec {
+        tv_sec: 0,
+        tv_nsec: 100_000_000,
+    };
 
     let run_result: Result<String, UpdateError> = (|| {
         while out_open || err_open || exit_status.is_none() {
@@ -476,77 +475,97 @@ pub fn run(argv: &[String], timeout_secs: Option<f64>) -> Result<String, UpdateE
                     ));
                 }
             }
-            let mut pfds: Vec<libc::pollfd> = Vec::with_capacity(2);
-            let mut tags: Vec<&str> = Vec::with_capacity(2);
-            if out_open {
-                pfds.push(libc::pollfd {
-                    fd: out_fd,
-                    events: libc::POLLIN,
-                    revents: 0,
-                });
-                tags.push("stdout");
-            }
-            if err_open {
-                pfds.push(libc::pollfd {
-                    fd: err_fd,
-                    events: libc::POLLIN,
-                    revents: 0,
-                });
-                tags.push("stderr");
-            }
-
-            if !pfds.is_empty() {
-                let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, 100) };
-                if rc > 0 {
-                    for (idx, pfd) in pfds.iter().enumerate() {
-                        if pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
-                            let n = unsafe {
-                                libc::read(
-                                    pfd.fd,
-                                    read_buf.as_mut_ptr() as *mut libc::c_void,
-                                    read_buf.len(),
-                                )
-                            };
-                            if n <= 0 {
-                                if tags[idx] == "stdout" {
-                                    out_open = false;
+            let (out_ready, err_ready) = if out_open || err_open {
+                let mut pfds = Vec::with_capacity(2);
+                let mut is_stdout = Vec::with_capacity(2);
+                if out_open {
+                    pfds.push(PollFd::new(&stdout_pipe, PollFlags::IN));
+                    is_stdout.push(true);
+                }
+                if err_open {
+                    pfds.push(PollFd::new(&stderr_pipe, PollFlags::IN));
+                    is_stdout.push(false);
+                }
+                let mut o_rdy = false;
+                let mut e_rdy = false;
+                if let Ok(n) = poll(&mut pfds, Some(&poll_timeout)) {
+                    if n > 0 {
+                        let ready = PollFlags::IN | PollFlags::HUP | PollFlags::ERR;
+                        for (pfd, stdout_flag) in pfds.iter().zip(is_stdout.iter()) {
+                            if pfd.revents().intersects(ready) {
+                                if *stdout_flag {
+                                    o_rdy = true;
                                 } else {
-                                    err_open = false;
+                                    e_rdy = true;
                                 }
-                                continue;
-                            }
-                            let chunk = &read_buf[..n as usize];
-                            if let Ok(mut guard) = ACTIVE_CONSOLE.lock() {
-                                if let Some(console) = guard.as_mut() {
-                                    console.feed(tags[idx], chunk);
-                                }
-                            }
-                            let target_buf = if tags[idx] == "stdout" {
-                                &mut out_buf
-                            } else {
-                                &mut err_buf
-                            };
-                            target_buf.extend_from_slice(chunk);
-                            if target_buf.len() > limit {
-                                if timeout_secs.is_some() {
-                                    return Err(UpdateError::new(
-                                        "Updater output exceeded its limit.",
-                                    ));
-                                }
-                                let drop_n = target_buf.len() - limit;
-                                target_buf.drain(..drop_n);
                             }
                         }
                     }
                 }
+                (o_rdy, e_rdy)
             } else {
                 std::thread::sleep(Duration::from_millis(20));
+                (false, false)
+            };
+
+            for (tag, ready) in [("stdout", out_ready), ("stderr", err_ready)] {
+                if !ready {
+                    continue;
+                }
+                let read_res = if tag == "stdout" {
+                    stdout_pipe.read(&mut read_buf)
+                } else {
+                    stderr_pipe.read(&mut read_buf)
+                };
+                let n = match read_res {
+                    Ok(0) => {
+                        if tag == "stdout" {
+                            out_open = false;
+                        } else {
+                            err_open = false;
+                        }
+                        continue;
+                    }
+                    Ok(n) => n,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => {
+                        if tag == "stdout" {
+                            out_open = false;
+                        } else {
+                            err_open = false;
+                        }
+                        continue;
+                    }
+                };
+                let chunk = &read_buf[..n];
+                if let Some(console) = ACTIVE_CONSOLE
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_mut()
+                {
+                    console.feed(tag, chunk);
+                }
+                let target_buf = if tag == "stdout" {
+                    &mut out_buf
+                } else {
+                    &mut err_buf
+                };
+                target_buf.extend_from_slice(chunk);
+                if target_buf.len() > limit {
+                    if timeout_secs.is_some() {
+                        return Err(UpdateError::new("Updater output exceeded its limit."));
+                    }
+                    let drop_n = target_buf.len() - limit;
+                    target_buf.drain(..drop_n);
+                }
             }
 
-            if let Ok(mut guard) = ACTIVE_CONSOLE.lock() {
-                if let Some(console) = guard.as_mut() {
-                    console.publish(false);
-                }
+            if let Some(console) = ACTIVE_CONSOLE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_mut()
+            {
+                console.publish(false);
             }
             if exit_status.is_none() {
                 if let Ok(Some(st)) = child.try_wait() {
@@ -556,11 +575,13 @@ pub fn run(argv: &[String], timeout_secs: Option<f64>) -> Result<String, UpdateE
         }
 
         let code = exit_status.and_then(|s| s.code()).unwrap_or(-1);
-        if let Ok(mut guard) = ACTIVE_CONSOLE.lock() {
-            if let Some(console) = guard.as_mut() {
-                console.append(&format!("\n[Command exited with code {code}]\n"));
-                console.publish(true);
-            }
+        if let Some(console) = ACTIVE_CONSOLE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+        {
+            console.append(&format!("\n[Command exited with code {code}]\n"));
+            console.publish(true);
         }
         let stdout_str = String::from_utf8_lossy(&out_buf).into_owned();
         let stderr_str = String::from_utf8_lossy(&err_buf).into_owned();
@@ -574,9 +595,7 @@ pub fn run(argv: &[String], timeout_secs: Option<f64>) -> Result<String, UpdateE
     })();
 
     if exit_status.is_none() {
-        unsafe {
-            libc::kill(-pid, libc::SIGKILL);
-        }
+        let _ = kill_process_group(child_pid, Signal::KILL);
         let _ = child.wait();
     }
     drop(stdout_pipe);
@@ -600,10 +619,7 @@ pub fn checked_executable(path: &Path, root: &Path) -> Result<String, UpdateErro
         .map_err(|_| UpdateError::new("Expected package manager or interpreter is unavailable."))?;
     let canon_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let under_root = resolved.starts_with(root) || resolved.starts_with(&canon_root);
-    let c_res = CString::new(resolved.as_os_str().as_bytes())
-        .map_err(|_| UpdateError::new("Expected package manager or interpreter is unavailable."))?;
-    let is_exec = unsafe { libc::access(c_res.as_ptr(), libc::X_OK) == 0 };
-    if !under_root || !resolved.is_file() || !is_exec {
+    if !under_root || !resolved.is_file() || !is_executable(&resolved) {
         return Err(UpdateError::new(
             "Expected package manager or interpreter is unavailable.",
         ));
@@ -838,22 +854,24 @@ pub fn prepare_with(ops: &dyn RemediationOps, item: &Value, report: &Value) -> V
                     .and_then(|v| v.as_array())
                     .cloned()
                     .unwrap_or_default();
-                let active = formula
-                    .get("linked_keg")
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.is_empty());
-                let active_fixed = active.map(|act| {
-                    installed.iter().any(|r| {
-                        let ver = r.get("version").and_then(|v| v.as_str()).unwrap_or("");
-                        ver == act && fixed(item_name, ver.split('_').next().unwrap_or(ver))
-                    })
-                });
-                if active.is_none() || active_fixed != Some(true) {
+                let Some(active_str) =
+                    formula
+                        .get("linked_keg")
+                        .and_then(|v| v.as_str())
+                        .filter(|act| {
+                            !act.is_empty()
+                                && installed.iter().any(|r| {
+                                    let ver =
+                                        r.get("version").and_then(|v| v.as_str()).unwrap_or("");
+                                    ver == *act
+                                        && fixed(item_name, ver.split('_').next().unwrap_or(ver))
+                                })
+                        })
+                else {
                     return Err(UpdateError::new(
                         "A fixed active Homebrew version must be verified before cleanup.",
                     ));
-                }
-                let active_str = active.unwrap();
+                };
                 let preview = ops
                     .run_cmd(
                         &[
@@ -890,13 +908,16 @@ pub fn prepare_with(ops: &dyn RemediationOps, item: &Value, report: &Value) -> V
                 .and_then(|v| v.get("stable"))
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
-            let target_num = numeric3(target);
-            if target_num.is_none() || !fixed(item_name, target) {
+            let Some((target_major, _, _)) = numeric3(target) else {
+                return Err(UpdateError::new(
+                    "Homebrew does not currently offer a verified fixed release in its local catalog. Refresh Homebrew and try again.",
+                ));
+            };
+            if !fixed(item_name, target) {
                 return Err(UpdateError::new(
                     "Homebrew does not currently offer a verified fixed release in its local catalog. Refresh Homebrew and try again.",
                 ));
             }
-            let target_major = target_num.unwrap().0;
             if matches!(item_name, "node" | "ruby") {
                 let major_change = records.iter().any(|r| {
                     let cur = r.get("version").and_then(|v| v.as_str()).unwrap_or("");
@@ -1078,7 +1099,7 @@ pub fn prepare_with(ops: &dyn RemediationOps, item: &Value, report: &Value) -> V
                     "Could not verify the update plan. Recheck the package manager and retry.",
                 )
             })?;
-            if conflicts.as_array().map(|a| !a.is_empty()).unwrap_or(true) {
+            if conflicts.as_array().is_none_or(|a| !a.is_empty()) {
                 return Err(UpdateError::new(
                     "Installed packages constrain Pillow to an incompatible version. Migrate this environment first.",
                 )
@@ -1089,10 +1110,11 @@ pub fn prepare_with(ops: &dyn RemediationOps, item: &Value, report: &Value) -> V
                 environment.display()
             );
             if !baseline_sorted.is_empty() {
-                impact.push_str(&format!(
+                let _ = write!(
+                    impact,
                     " This environment already has {} dependency issue(s); unrelated existing issues do not block this update.",
                     baseline_sorted.len()
-                ));
+                );
                 let diag = redact(&format!(
                     "Existing dependency issues (before updating):\n{}",
                     baseline_sorted.join("\n")
@@ -1385,26 +1407,25 @@ pub fn load_results_in(base_dir: &Path) -> Vec<Value> {
     let Ok(dir) = open_root(base_dir) else {
         return Vec::new();
     };
-    let Ok(fd) = openat_raw(
-        dir.as_raw_fd(),
+    let Ok(fd) = openat(
+        &dir,
         "software-remediation-results.json",
-        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
-        0,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
     ) else {
         return Vec::new();
     };
     drop(dir);
 
-    let mut file = unsafe { File::from_raw_fd(fd.as_raw_fd()) };
-    std::mem::forget(fd);
-    let Ok(info) = fstat_fd(file.as_raw_fd()) else {
+    let mut file = File::from(fd);
+    let Ok(info) = fstat_fd(&file) else {
         return Vec::new();
     };
-    if !is_reg(info.st_mode)
-        || info.st_uid != current_uid()
-        || (info.st_mode & 0o077) != 0
-        || info.st_size < 0
-        || info.st_size > 2 * 1024 * 1024
+    if !info.is_reg()
+        || info.uid != current_uid()
+        || (info.mode & 0o077) != 0
+        || info.size < 0
+        || info.size > 2 * 1024 * 1024
     {
         return Vec::new();
     }
@@ -1464,43 +1485,29 @@ pub fn save_result_in(base_dir: &Path, result: &Value) -> Result<Value, String> 
     }
 
     let dir = open_root(base_dir).map_err(|e| e.to_string())?;
-    let info = fstat_fd(dir.as_raw_fd()).map_err(|e| e.to_string())?;
-    if info.st_uid != current_uid() || (info.st_mode & 0o7777) != 0o700 {
+    let info = fstat_fd(&dir).map_err(|e| e.to_string())?;
+    if info.uid != current_uid() || info.permissions() != 0o700 {
         return Err("Private data directory required".into());
     }
     let tmp_name = format!(".remediation-{}", Uuid::new_v4().simple());
-    let c_tmp = CString::new(tmp_name.as_bytes()).map_err(|e| e.to_string())?;
-    let c_dst = CString::new("software-remediation-results.json").unwrap();
     let write_res = (|| -> Result<(), String> {
-        let out_fd = openat_raw(
-            dir.as_raw_fd(),
+        let out_fd = openat(
+            &dir,
             &tmp_name,
-            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            0o600,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
         )
         .map_err(|e| e.to_string())?;
-        let mut file = unsafe { File::from_raw_fd(out_fd.as_raw_fd()) };
-        std::mem::forget(out_fd);
+        let mut file = File::from(out_fd);
         file.write_all(&data).map_err(|e| e.to_string())?;
         file.flush().map_err(|e| e.to_string())?;
         file.sync_all().map_err(|e| e.to_string())?;
         drop(file);
-        let rc = unsafe {
-            libc::renameat(
-                dir.as_raw_fd(),
-                c_tmp.as_ptr(),
-                dir.as_raw_fd(),
-                c_dst.as_ptr(),
-            )
-        };
-        if rc < 0 {
-            return Err(std::io::Error::last_os_error().to_string());
-        }
+        renameat(&dir, &tmp_name, &dir, "software-remediation-results.json")
+            .map_err(|e| e.to_string())?;
         Ok(())
     })();
-    unsafe {
-        libc::unlinkat(dir.as_raw_fd(), c_tmp.as_ptr(), 0);
-    }
+    let _ = unlinkat(&dir, &tmp_name);
     write_res?;
     Ok(row_val)
 }
@@ -1527,27 +1534,24 @@ pub fn main(argv: &[String]) -> i32 {
 
         let directory = home_dir().join("Library/Application Support/BoxCop");
         let dir_fd = open_root(&directory).map_err(|e| e.to_string())?;
-        let dir_info = fstat_fd(dir_fd.as_raw_fd()).map_err(|e| e.to_string())?;
-        if dir_info.st_uid != current_uid() || (dir_info.st_mode & 0o7777) != 0o700 {
+        let dir_info = fstat_fd(&dir_fd).map_err(|e| e.to_string())?;
+        if dir_info.uid != current_uid() || dir_info.permissions() != 0o700 {
             return Err("Application data directory must be private and owned".into());
         }
-        let lock_fd = openat_raw(
-            dir_fd.as_raw_fd(),
+        let lock_fd = openat(
+            &dir_fd,
             "software-remediation.lock",
-            libc::O_CREAT | libc::O_RDWR | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
-            0o600,
+            OFlags::CREATE | OFlags::RDWR | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
         )
         .map_err(|e| e.to_string())?;
         drop(dir_fd);
 
-        let lock_info = fstat_fd(lock_fd.as_raw_fd()).map_err(|e| e.to_string())?;
-        if !is_reg(lock_info.st_mode)
-            || lock_info.st_uid != current_uid()
-            || lock_info.st_nlink != 1
-        {
+        let lock_info = fstat_fd(&lock_fd).map_err(|e| e.to_string())?;
+        if !lock_info.is_reg() || lock_info.uid != current_uid() || lock_info.nlink != 1 {
             return Err("Invalid update lock".into());
         }
-        flock_exclusive(lock_fd.as_raw_fd(), true).map_err(|e| e.to_string())?;
+        flock_exclusive(&lock_fd, true).map_err(|e| e.to_string())?;
 
         let result = if operation == "prepare" {
             let ids = req_obj
@@ -1647,9 +1651,13 @@ pub fn main(argv: &[String]) -> i32 {
             save_result(&Value::Object(in_prog))?;
 
             let console = ConsoleLog::new(id, redact)?;
-            *ACTIVE_CONSOLE.lock().unwrap() = Some(console);
+            *ACTIVE_CONSOLE.lock().unwrap_or_else(|e| e.into_inner()) = Some(console);
             let outcome = apply(id, fp, || Scan::new().run(None));
-            if let Some(mut c) = ACTIVE_CONSOLE.lock().unwrap().take() {
+            if let Some(mut c) = ACTIVE_CONSOLE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+            {
                 let st = outcome
                     .get("status")
                     .and_then(|v| v.as_str())
@@ -1687,7 +1695,7 @@ pub fn main(argv: &[String]) -> i32 {
                 "results": [],
                 "error": "Update request unavailable or another update is in progress. Recheck and retry.",
             });
-            println!("{}", serde_json::to_string(&err_val).unwrap());
+            println!("{err_val}");
             1
         }
     }

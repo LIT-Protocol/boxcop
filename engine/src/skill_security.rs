@@ -1,15 +1,12 @@
 //! Offline skill heuristics; never executes, imports, or fetches content.
 
 use crate::commands::{credential_file_egress, download_then_execute, remote_execution};
-use crate::fs_util::{fstat_fd, is_dir, is_reg, lstat_path};
+use crate::fs_util::{lstat_path, open_readonly_nofollow};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
-use std::ffi::CString;
-use std::fs::{self, File};
+use std::fs;
 use std::io::Read;
-use std::os::fd::{AsRawFd, FromRawFd};
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
@@ -81,47 +78,30 @@ pub fn findings(content: &str) -> Vec<SkillPolicy> {
     skill_policies()
         .into_iter()
         .zip(conditions)
-        .filter_map(|(policy, matched)| if matched { Some(policy) } else { None })
+        .filter_map(|(policy, matched)| matched.then_some(policy))
         .collect()
 }
 
 pub fn instruction_path(path: &str) -> bool {
     let p = Path::new(path);
-    let fname_match = p
-        .file_name()
-        .and_then(|s| s.to_str())
-        .map(|s| {
-            matches!(
-                s.to_ascii_lowercase().as_str(),
-                "skill.md" | "agents.md" | "claude.md"
-            )
-        })
-        .unwrap_or(false);
+    let fname_match = p.file_name().and_then(|s| s.to_str()).is_some_and(|s| {
+        matches!(
+            s.to_ascii_lowercase().as_str(),
+            "skill.md" | "agents.md" | "claude.md"
+        )
+    });
     if fname_match {
         return true;
     }
-    p.components().any(|c| {
-        let s = c.as_os_str().to_str();
-        matches!(s, Some("skills") | Some(".skills"))
-    })
+    p.components()
+        .any(|c| matches!(c.as_os_str().to_str(), Some("skills" | ".skills")))
 }
 
 /// Bounded regular-file read. Refuses links, devices, oversized, binary, and invalid UTF-8 files.
 pub fn read_text(path: &Path) -> Result<String, String> {
-    let c_path =
-        CString::new(path.as_os_str().as_bytes()).map_err(|_| "invalid path".to_string())?;
-    let fd = unsafe {
-        libc::open(
-            c_path.as_ptr(),
-            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
-        )
-    };
-    if fd < 0 {
-        return Err(std::io::Error::last_os_error().to_string());
-    }
-    let mut file = unsafe { File::from_raw_fd(fd) };
-    let info = fstat_fd(file.as_raw_fd()).map_err(|e| e.to_string())?;
-    if !is_reg(info.st_mode) {
+    let mut file = open_readonly_nofollow(path).map_err(|e| e.to_string())?;
+    let meta = file.metadata().map_err(|e| e.to_string())?;
+    if !meta.is_file() {
         return Err("not a regular file".into());
     }
     let mut raw = Vec::new();
@@ -179,7 +159,7 @@ pub fn scan(root: &Path) -> SkillScanReport {
                 continue;
             }
         };
-        if is_dir(info.st_mode) {
+        if info.is_dir() {
             match fs::read_dir(&path) {
                 Ok(entries) => {
                     for entry in entries {

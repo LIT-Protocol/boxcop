@@ -10,6 +10,16 @@ public struct CredentialProtectionPolicy {
         case deny(String)
         case unresolvedPath
     }
+    // Conventional key names only. Custom key locations require explicit rules.
+    private static let sshKeys: Set<String> = [
+        ".ssh/id_rsa",
+        ".ssh/id_dsa",
+        ".ssh/id_ecdsa",
+        ".ssh/id_ed25519",
+        ".ssh/id_ecdsa_sk",
+        ".ssh/id_ed25519_sk"
+    ]
+
     private let homes: [String]
 
     public init(homeDirectories: [String]) {
@@ -38,9 +48,7 @@ public struct CredentialProtectionPolicy {
             case ".npmrc", ".pypirc", ".netrc": return .deny("Registry or service credentials")
             default: break
             }
-            // Conventional key names only. Custom key locations require explicit rules.
-            let sshKeys = ["id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", "id_ecdsa_sk", "id_ed25519_sk"]
-            if sshKeys.contains(where: { relative == ".ssh/" + $0 }) {
+            if Self.sshKeys.contains(relative) {
                 return .deny("SSH private key")
             }
             if relative.hasPrefix(".aws/sso/cache/"), relative.hasSuffix(".json") {

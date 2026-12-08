@@ -32,11 +32,15 @@ struct SettingsView: View {
                 actionRow(model.paused ? "Protection is paused" : "Pause protection",
                           model.paused ? "Package checks, containment, threat blocking and credential protection are off."
                                        : "Turns off package checks, containment, threat blocking and credential protection until you resume.") {
-                    Button(model.paused ? "Resume" : "Pause") { if model.paused { model.resume() } else { model.pause() } }.buttonStyle(model.paused ? AnyButtonStyle(.primary) : AnyButtonStyle(.quiet))
+                    if model.paused {
+                        Button("Resume") { model.resume() }.buttonStyle(.primary)
+                    } else {
+                        Button("Pause") { model.pause() }.buttonStyle(.quiet)
+                    }
                 }
                 RowDivider()
                 actionRow("Remove BoxCop's integrations", model.removalMessage.isEmpty
-                          ? "Removes the agent hooks, package routing, script routing, network filtering and credential protection. Do this before deleting the app." : model.removalMessage) {
+                          ? "Removes package routing, script routing, network filtering, credential protection, and any legacy agent hooks. Do this before deleting the app." : model.removalMessage) {
                     Button("Remove") { confirmRemoval = true }.buttonStyle(QuietButtonStyle(tint: Palette.red))
                 }
             }
@@ -65,9 +69,9 @@ struct SettingsView: View {
             }
         }
         .confirmationDialog("Remove BoxCop's integrations?", isPresented: $confirmRemoval, titleVisibility: .visible) {
-            Button("Remove hooks, routing and system protection", role: .destructive) { model.removeIntegrations() }
+            Button("Remove routing and system protection", role: .destructive) { model.removeIntegrations() }
         } message: {
-            Text("Agents, npm and pip go back to how they were before BoxCop. Your event history and settings stay on this Mac.")
+            Text("npm, pnpm, pip and system extensions go back to how they were before BoxCop. Your event history and settings stay on this Mac.")
         }
     }
 
@@ -123,12 +127,5 @@ private struct UpdateRow: View {
         }
         .padding(.horizontal, 12).padding(.vertical, 8)
     }
-}
-
-/// Lets one call site pick between two button styles.
-struct AnyButtonStyle: ButtonStyle {
-    private let body: (Configuration) -> AnyView
-    init<Style: ButtonStyle>(_ style: Style) { body = { AnyView(style.makeBody(configuration: $0)) } }
-    func makeBody(configuration: Configuration) -> some View { body(configuration) }
 }
 #endif

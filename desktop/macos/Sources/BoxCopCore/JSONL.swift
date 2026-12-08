@@ -43,38 +43,60 @@ public struct JSONLFramer {
 struct StrictJSON {
     private let bytes: [UInt8]
     private var index = 0
+    private let decoder = JSONDecoder()
+
     init(_ data: Data) throws {
-        guard data.count < JSONLFramer.maximumLineBytes, String(data: data, encoding: .utf8) != nil else { throw EngineFailure.protocolViolation }
+        guard data.count < JSONLFramer.maximumLineBytes, String(data: data, encoding: .utf8) != nil else {
+            throw EngineFailure.protocolViolation
+        }
         bytes = Array(data)
     }
+
     mutating func validate() throws {
         try value(depth: 0)
         whitespace()
         guard index == bytes.count else { throw EngineFailure.protocolViolation }
     }
-    private mutating func whitespace() { while index < bytes.count && [9, 10, 13, 32].contains(bytes[index]) { index += 1 } }
+
+    private mutating func whitespace() {
+        while index < bytes.count && [9, 10, 13, 32].contains(bytes[index]) { index += 1 }
+    }
+
     private mutating func consume(_ byte: UInt8) -> Bool {
         whitespace()
         guard index < bytes.count && bytes[index] == byte else { return false }
-        index += 1; return true
+        index += 1
+        return true
     }
+
     private mutating func string() throws -> String {
-        whitespace(); let start = index
+        whitespace()
+        let start = index
         guard consume(34) else { throw EngineFailure.protocolViolation }
         while index < bytes.count {
-            let byte = bytes[index]; index += 1
-            if byte == 34 { return try JSONDecoder().decode(String.self, from: Data(bytes[start..<index])) }
-            if byte == 92 { guard index < bytes.count else { break }; index += 1 }
-            else if byte < 32 { throw EngineFailure.protocolViolation }
+            let byte = bytes[index]
+            index += 1
+            if byte == 34 {
+                return try decoder.decode(String.self, from: Data(bytes[start..<index]))
+            }
+            if byte == 92 {
+                guard index < bytes.count else { break }
+                index += 1
+            } else if byte < 32 {
+                throw EngineFailure.protocolViolation
+            }
         }
         throw EngineFailure.protocolViolation
     }
+
     private mutating func value(depth: Int, integer: Bool = false) throws {
         guard depth < 32 else { throw EngineFailure.protocolViolation }
-        whitespace(); guard index < bytes.count else { throw EngineFailure.protocolViolation }
+        whitespace()
+        guard index < bytes.count else { throw EngineFailure.protocolViolation }
         if bytes[index] == 123 {
             guard !integer else { throw EngineFailure.protocolViolation }
-            index += 1; var keys = Set<String>()
+            index += 1
+            var keys = Set<String>()
             if consume(125) { return }
             repeat {
                 let key = try string()
@@ -87,7 +109,8 @@ struct StrictJSON {
         }
         if bytes[index] == 91 {
             guard !integer else { throw EngineFailure.protocolViolation }
-            index += 1; if consume(93) { return }
+            index += 1
+            if consume(93) { return }
             repeat {
                 try value(depth: depth + 1)
                 if consume(93) { return }
@@ -96,7 +119,8 @@ struct StrictJSON {
         }
         if bytes[index] == 34 {
             guard !integer else { throw EngineFailure.protocolViolation }
-            _ = try string(); return
+            _ = try string()
+            return
         }
         let start = index
         while index < bytes.count && ![9, 10, 13, 32, 44, 93, 125].contains(bytes[index]) { index += 1 }

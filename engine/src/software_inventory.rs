@@ -7,8 +7,8 @@ use crate::deployment_metadata;
 use crate::exposure_advisories::{self, REVIEWED_AT};
 use crate::feed_advisories::{self, REVIEWED_AT as FEED_REVIEWED_AT};
 use crate::fs_util::{
-    current_uid, fstat_fd, fstatat_nofollow, home_dir, is_dir, is_reg, is_symlink, now_iso_utc,
-    open_root as fs_open_root, openat_raw, stat_ctime_ns, stat_mtime_ns,
+    current_uid, fstat_fd, fstatat_nofollow, home_dir, now_iso_utc, open_root as fs_open_root,
+    openat, renameat, unlinkat, DirStream, FileStat, Mode, OFlags,
 };
 use crate::inventory_metadata;
 use crate::november_advisories::REVIEWED_AT as NOVEMBER_REVIEWED_AT;
@@ -16,13 +16,13 @@ use crate::software_findings::{agent_prompt, findings_report};
 use crate::software_remediation::{items as remediation_items, load_results};
 use crate::supply_chain::assess;
 use regex::Regex;
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
-use std::ffi::{CStr, CString, OsStr};
+use std::ffi::OsStr;
 use std::fs::File;
-use std::io::{Cursor, Write};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::io::{Cursor, Read, Write};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
@@ -98,26 +98,30 @@ pub fn parse_plist(data: &[u8]) -> Result<plist::Value, String> {
         .map_err(|e| format!("invalid cleaned plist: {e}"))
 }
 
-pub fn defaults(home: Option<&Path>) -> Vec<PathBuf> {
+fn default_roots(home: Option<&Path>) -> Vec<(PathBuf, &'static str)> {
     let home = home.map(PathBuf::from).unwrap_or_else(home_dir);
     vec![
-        PathBuf::from("/Applications"),
-        home.join("Applications"),
-        PathBuf::from("/opt/homebrew/Cellar"),
-        PathBuf::from("/usr/local/Cellar"),
-        home.join(".pyenv/versions"),
-        home.join(".local/share/uv/python"),
-        home.join(".asdf/installs"),
-        home.join(".local/share/mise/installs"),
-        home.join(".nvm/versions/node"),
-        home.join(".rbenv/versions"),
-        home.join("Library/Python"),
-        home.join(".wasmtime"),
-        PathBuf::from("/Library/PrivilegedHelperTools"),
-        PathBuf::from("/Library/LaunchDaemons"),
-        PathBuf::from("/opt/homebrew/Caskroom"),
-        PathBuf::from("/usr/local/Caskroom"),
+        (PathBuf::from("/Applications"), "apps"),
+        (home.join("Applications"), "apps"),
+        (PathBuf::from("/opt/homebrew/Cellar"), "cellar"),
+        (PathBuf::from("/usr/local/Cellar"), "cellar"),
+        (home.join(".pyenv/versions"), "versions"),
+        (home.join(".local/share/uv/python"), "versions"),
+        (home.join(".asdf/installs"), "managers"),
+        (home.join(".local/share/mise/installs"), "managers"),
+        (home.join(".nvm/versions/node"), "versions"),
+        (home.join(".rbenv/versions"), "versions"),
+        (home.join("Library/Python"), "runtime"),
+        (home.join(".wasmtime"), "wasmtime"),
+        (PathBuf::from("/Library/PrivilegedHelperTools"), "helpers"),
+        (PathBuf::from("/Library/LaunchDaemons"), "helpers"),
+        (PathBuf::from("/opt/homebrew/Caskroom"), "caskroom"),
+        (PathBuf::from("/usr/local/Caskroom"), "caskroom"),
     ]
+}
+
+pub fn defaults(home: Option<&Path>) -> Vec<PathBuf> {
+    default_roots(home).into_iter().map(|(p, _)| p).collect()
 }
 
 pub fn open_root(path: &Path) -> Result<OwnedFd, std::io::Error> {
@@ -181,66 +185,6 @@ fn parse_metadata_headers(data: &[u8]) -> (String, String) {
     (name.unwrap_or_default(), version.unwrap_or_default())
 }
 
-struct DirStream {
-    ptr: *mut libc::DIR,
-}
-
-impl DirStream {
-    fn from_dir_fd(fd: RawFd) -> Result<Self, std::io::Error> {
-        let dup_fd = unsafe { libc::dup(fd) };
-        if dup_fd < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        let dir = unsafe { libc::fdopendir(dup_fd) };
-        if dir.is_null() {
-            let err = std::io::Error::last_os_error();
-            unsafe { libc::close(dup_fd) };
-            return Err(err);
-        }
-        Ok(Self { ptr: dir })
-    }
-
-    fn next_entry(&mut self) -> Result<Option<Vec<u8>>, std::io::Error> {
-        loop {
-            unsafe {
-                // Reset errno before readdir so we can distinguish EOF from error.
-                set_errno(0);
-                let ent = libc::readdir(self.ptr);
-                if ent.is_null() {
-                    let e = std::io::Error::last_os_error();
-                    if e.raw_os_error() == Some(0) {
-                        return Ok(None);
-                    }
-                    return Err(e);
-                }
-                let name = CStr::from_ptr((*ent).d_name.as_ptr()).to_bytes();
-                if name == b"." || name == b".." {
-                    continue;
-                }
-                return Ok(Some(name.to_vec()));
-            }
-        }
-    }
-}
-
-impl Drop for DirStream {
-    fn drop(&mut self) {
-        if !self.ptr.is_null() {
-            unsafe { libc::closedir(self.ptr) };
-        }
-    }
-}
-
-#[cfg(target_os = "macos")]
-unsafe fn set_errno(v: i32) {
-    *libc::__error() = v;
-}
-
-#[cfg(target_os = "linux")]
-unsafe fn set_errno(v: i32) {
-    *libc::__errno_location() = v;
-}
-
 pub struct Scan {
     pub entries: usize,
     pub bytes: usize,
@@ -258,6 +202,8 @@ pub struct Scan {
     root_entry_limit: usize,
     pub incomplete: bool,
     seen: HashSet<String>,
+    npm_feed: HashSet<&'static str>,
+    homebrew_feed: HashSet<&'static str>,
 }
 
 impl Default for Scan {
@@ -291,6 +237,8 @@ impl Scan {
             root_entry_limit: max_entries,
             incomplete: false,
             seen: HashSet::new(),
+            npm_feed: feed_advisories::ecosystem_packages("npm"),
+            homebrew_feed: feed_advisories::ecosystem_packages("homebrew"),
         }
     }
 
@@ -340,58 +288,48 @@ impl Scan {
 
     pub fn read(
         &mut self,
-        fd: RawFd,
+        fd: BorrowedFd<'_>,
         name: &str,
         max_size: usize,
-    ) -> Result<(Vec<u8>, libc::stat), String> {
-        let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
-        let child = openat_raw(fd, name, flags, 0).map_err(|e| e.to_string())?;
-        let before = fstat_fd(child.as_raw_fd()).map_err(|e| e.to_string())?;
-        if !is_reg(before.st_mode) || before.st_size < 0 || (before.st_size as usize) > max_size {
+    ) -> Result<(Vec<u8>, FileStat), String> {
+        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        let mut file =
+            File::from(openat(fd, name, flags, Mode::empty()).map_err(|e| e.to_string())?);
+        let before = fstat_fd(&file).map_err(|e| e.to_string())?;
+        if !before.is_reg() || before.size < 0 || (before.size as usize) > max_size {
             return Err("not bounded regular metadata".into());
         }
-        let mut data = Vec::with_capacity((before.st_size as usize).min(65536));
+        let mut data = Vec::with_capacity((before.size as usize).min(65536));
         let mut buf = [0u8; 65536];
         while data.len() <= max_size {
             if !self.available() {
                 return Err("scan bound".into());
             }
-            let want = 65536.min(max_size + 1 - data.len());
-            let n = unsafe {
-                libc::read(
-                    child.as_raw_fd(),
-                    buf.as_mut_ptr() as *mut libc::c_void,
-                    want,
-                )
-            };
-            if n < 0 {
-                let err = std::io::Error::last_os_error();
-                if err.kind() == std::io::ErrorKind::Interrupted {
-                    continue;
+            let want = buf.len().min(max_size + 1 - data.len());
+            match file.read(&mut buf[..want]) {
+                Ok(0) => break,
+                Ok(n) => {
+                    data.extend_from_slice(&buf[..n]);
+                    self.bytes += n;
                 }
-                return Err(err.to_string());
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e.to_string()),
             }
-            if n == 0 {
-                break;
-            }
-            let n = n as usize;
-            data.extend_from_slice(&buf[..n]);
-            self.bytes += n;
         }
-        let after = fstat_fd(child.as_raw_fd()).map_err(|e| e.to_string())?;
+        let after = fstat_fd(&file).map_err(|e| e.to_string())?;
         if data.len() > max_size
             || (
-                before.st_dev,
-                before.st_ino,
-                before.st_size,
-                stat_mtime_ns(&before),
-                stat_ctime_ns(&before),
+                before.dev,
+                before.ino,
+                before.size,
+                before.mtime_ns,
+                before.ctime_ns,
             ) != (
-                after.st_dev,
-                after.st_ino,
-                after.st_size,
-                stat_mtime_ns(&after),
-                stat_ctime_ns(&after),
+                after.dev,
+                after.ino,
+                after.size,
+                after.mtime_ns,
+                after.ctime_ns,
             )
         {
             return Err("metadata changed".into());
@@ -407,7 +345,7 @@ impl Scan {
         path: &Path,
         kind: &str,
         data: &[u8],
-        info: Option<&libc::stat>,
+        info: Option<&FileStat>,
         channel: &str,
     ) {
         if name.is_empty() || name.chars().count() > 128 || version.chars().count() > 128 {
@@ -476,11 +414,11 @@ impl Scan {
         });
         let identity_val = match info {
             Some(st) => json!({
-                "device": st.st_dev,
-                "inode": st.st_ino,
-                "size": st.st_size,
-                "mtime_ns": stat_mtime_ns(st),
-                "owner_uid": st.st_uid,
+                "device": st.dev,
+                "inode": st.ino,
+                "size": st.size,
+                "mtime_ns": st.mtime_ns,
+                "owner_uid": st.uid,
             }),
             None => Value::Null,
         };
@@ -518,7 +456,7 @@ impl Scan {
         ecosystem: &str,
         path: &Path,
         data: &[u8],
-        info: Option<&libc::stat>,
+        info: Option<&FileStat>,
     ) {
         let lower = package.to_ascii_lowercase();
         let normalized = if ecosystem == "python" {
@@ -567,7 +505,7 @@ impl Scan {
         }
     }
 
-    fn composer(&mut self, data: &[u8], info: &libc::stat, path: &Path) -> Result<(), String> {
+    fn composer(&mut self, data: &[u8], info: &FileStat, path: &Path) -> Result<(), String> {
         let row: Value = serde_json::from_slice(data).map_err(|e| e.to_string())?;
         let packages = match &row {
             Value::Object(map) => map
@@ -581,27 +519,26 @@ impl Scan {
             return Err("invalid Composer package list".into());
         }
         let mut names = HashSet::new();
+        let mut validated: Vec<(&str, Option<&Value>)> = Vec::with_capacity(packages.len());
         for pkg in packages {
-            let Some(name) = pkg
-                .as_object()
-                .and_then(|m| m.get("name"))
-                .and_then(|v| v.as_str())
-            else {
+            let Some(obj) = pkg.as_object() else {
+                return Err("invalid Composer package".into());
+            };
+            let Some(name) = obj.get("name").and_then(|v| v.as_str()) else {
                 return Err("invalid Composer package".into());
             };
             let lower = name.to_ascii_lowercase();
             if !names.insert(lower) {
                 return Err("duplicate Composer package".into());
             }
+            validated.push((name, obj.get("version")));
         }
-        for pkg in packages {
+        for (name, version) in validated {
             if !self.available() {
                 return Ok(());
             }
             self.entries += 1;
-            let obj = pkg.as_object().unwrap();
-            let name = obj["name"].as_str().unwrap();
-            match obj.get("version") {
+            match version {
                 None => self.package(name, "", "composer", path, data, Some(info)),
                 Some(Value::String(ver)) => {
                     self.package(name, ver, "composer", path, data, Some(info))
@@ -612,15 +549,15 @@ impl Scan {
         Ok(())
     }
 
-    fn app(&mut self, fd: RawFd, path: &Path) -> Result<(), std::io::Error> {
-        let flags = libc::O_RDONLY
-            | libc::O_DIRECTORY
-            | libc::O_NOFOLLOW
-            | libc::O_NONBLOCK
-            | libc::O_CLOEXEC;
-        let contents = openat_raw(fd, "Contents", flags, 0)?;
+    fn app(&mut self, fd: BorrowedFd<'_>, path: &Path) -> Result<(), std::io::Error> {
+        let flags = OFlags::RDONLY
+            | OFlags::DIRECTORY
+            | OFlags::NOFOLLOW
+            | OFlags::NONBLOCK
+            | OFlags::CLOEXEC;
+        let contents = openat(fd, "Contents", flags, Mode::empty())?;
         let (data, info) = self
-            .read(contents.as_raw_fd(), "Info.plist", 262_144)
+            .read(contents.as_fd(), "Info.plist", 262_144)
             .map_err(|e| {
                 if e.contains("No such file") || e.contains("os error 2") {
                     std::io::Error::from(std::io::ErrorKind::NotFound)
@@ -657,8 +594,7 @@ impl Scan {
         } else if path
             .file_name()
             .and_then(|s| s.to_str())
-            .map(|s| s.to_ascii_lowercase().contains("popcorn"))
-            .unwrap_or(false)
+            .is_some_and(|s| s.to_ascii_lowercase().contains("popcorn"))
         {
             if let Some(ver) = version {
                 self.record(
@@ -683,8 +619,7 @@ impl Scan {
             "caskroom" => (name == "clickhouse").then_some("cask"),
             "cask" => (name == ".metadata").then_some("metadata"),
             "cellar" => Some("formula"),
-            "formula" => Some("runtime"),
-            "versions" => Some("runtime"),
+            "formula" | "versions" => Some("runtime"),
             "managers" => Some("versions"),
             "wasmtime" => (name == "bin").then_some("metadata"),
             "runtime" => {
@@ -716,7 +651,7 @@ impl Scan {
         }
     }
 
-    fn walk(&mut self, fd: RawFd, path: &Path, depth: usize, mode: Option<&str>) {
+    fn walk(&mut self, fd: BorrowedFd<'_>, path: &Path, depth: usize, mode: Option<&str>) {
         let max_depth = if mode.is_some() { 64 } else { 10 };
         if depth > max_depth {
             self.issue("depth_limit", Some(path));
@@ -729,13 +664,11 @@ impl Scan {
                 return;
             }
         };
-        let npm_feed = feed_advisories::ecosystem_packages("npm");
-        let homebrew_feed = feed_advisories::ecosystem_packages("homebrew");
-        let dir_flags = libc::O_RDONLY
-            | libc::O_DIRECTORY
-            | libc::O_NOFOLLOW
-            | libc::O_NONBLOCK
-            | libc::O_CLOEXEC;
+        let dir_flags = OFlags::RDONLY
+            | OFlags::DIRECTORY
+            | OFlags::NOFOLLOW
+            | OFlags::NONBLOCK
+            | OFlags::CLOEXEC;
 
         loop {
             let raw_name = match stream.next_entry() {
@@ -763,7 +696,7 @@ impl Scan {
                 }
             };
 
-            if is_symlink(entry_stat.st_mode) {
+            if entry_stat.is_symlink() {
                 if mode.is_some() {
                     self.limitation(
                         "Symbolic links are excluded; linked installations are not checked.",
@@ -774,7 +707,7 @@ impl Scan {
                 continue;
             }
 
-            if is_dir(entry_stat.st_mode) {
+            if entry_stat.is_dir() {
                 let next_mode = match mode {
                     Some(m) => {
                         let Some(nm) = Self::child_mode(m, name) else {
@@ -784,7 +717,7 @@ impl Scan {
                     }
                     None => None,
                 };
-                let child = match openat_raw(fd, name, dir_flags, 0) {
+                let child = match openat(fd, name, dir_flags, Mode::empty()) {
                     Ok(c) => c,
                     Err(_) => {
                         self.issue("unreadable_or_invalid_metadata", Some(&item));
@@ -813,7 +746,7 @@ impl Scan {
                     );
                 }
                 if name.ends_with(".app") {
-                    match self.app(child.as_raw_fd(), &item) {
+                    match self.app(child.as_fd(), &item) {
                         Ok(()) => {}
                         Err(e) if e.kind() == std::io::ErrorKind::NotFound && mode.is_some() => {
                             self.limitation(
@@ -825,7 +758,7 @@ impl Scan {
                         }
                     }
                 } else {
-                    self.walk(child.as_raw_fd(), &item, depth + 1, next_mode);
+                    self.walk(child.as_fd(), &item, depth + 1, next_mode);
                 }
                 continue;
             }
@@ -839,7 +772,7 @@ impl Scan {
                     .unwrap_or("");
 
                 if name == "PT.updd" && dir_name == "PrivilegedHelperTools" {
-                    if is_reg(entry_stat.st_mode) {
+                    if entry_stat.is_reg() {
                         self.record(
                             "time4popcorn-helper",
                             "",
@@ -894,13 +827,14 @@ impl Scan {
                     } else {
                         dir_name.to_string()
                     };
-                    if !REVIEWED_NAMES.contains(&hint.as_str()) && !npm_feed.contains(hint.as_str())
+                    if !REVIEWED_NAMES.contains(&hint.as_str())
+                        && !self.npm_feed.contains(hint.as_str())
                     {
                         return Ok(());
                     }
                 }
                 if name == "wasmtime" {
-                    if is_reg(entry_stat.st_mode) {
+                    if entry_stat.is_reg() {
                         self.record(
                             "wasmtime",
                             "",
@@ -989,7 +923,7 @@ impl Scan {
                                 return Ok(());
                             }
                         };
-                        if homebrew_feed.contains(package) {
+                        if self.homebrew_feed.contains(package) {
                             let spec_ok = source_obj
                                 .and_then(|s| s.get("spec"))
                                 .and_then(|v| v.as_str())
@@ -1017,21 +951,19 @@ impl Scan {
 
     pub fn run(&mut self, roots: Option<&[PathBuf]>) -> Value {
         let automatic = roots.is_none();
-        let owned_roots: Vec<PathBuf> = match roots {
-            Some(r) => r.to_vec(),
+        let owned_roots: Vec<(PathBuf, Option<&'static str>)> = match roots {
+            Some(r) => r.iter().cloned().map(|p| (p, None)).collect(),
             None => {
                 self.limitation("Automatic checks cover supported app metadata, Homebrew receipts, runtime versions and installed Python/npm package metadata. Source trees, embedded libraries and nonstandard layouts are excluded.");
-                defaults(None)
+                default_roots(None)
+                    .into_iter()
+                    .map(|(p, m)| (p, Some(m)))
+                    .collect()
             }
         };
-        let modes = [
-            "apps", "apps", "cellar", "cellar", "versions", "versions", "managers", "managers",
-            "versions", "versions", "runtime", "wasmtime", "helpers", "helpers", "caskroom",
-            "caskroom",
-        ];
         let capped_len = owned_roots.len().min(32);
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
-        for (index, raw_root) in owned_roots.iter().take(32).enumerate() {
+        for (index, (raw_root, mode)) in owned_roots.iter().take(32).enumerate() {
             self.root_entries = self.entries;
             let reserve = 1000usize.min(self.max_entries / capped_len.max(1));
             let remaining_roots = capped_len - index - 1;
@@ -1058,12 +990,7 @@ impl Scan {
             }
             match open_root(&root) {
                 Ok(fd) => {
-                    let mode = if automatic {
-                        modes.get(index).copied()
-                    } else {
-                        None
-                    };
-                    self.walk(fd.as_raw_fd(), &root, 0, mode);
+                    self.walk(fd.as_fd(), &root, 0, if automatic { *mode } else { None });
                     if self.issue_count > issue_start {
                         self.roots[root_idx]["state"] = json!("partial");
                     }
@@ -1108,8 +1035,8 @@ impl Scan {
 /// Atomic private cache in an existing owned app directory; never follows links.
 pub fn save_report(report: &Value, directory: &Path) -> Result<(), String> {
     let fd = open_root(directory).map_err(|e| e.to_string())?;
-    let info = fstat_fd(fd.as_raw_fd()).map_err(|e| e.to_string())?;
-    if info.st_uid != current_uid() || (info.st_mode & 0o7777) != 0o700 {
+    let info = fstat_fd(&fd).map_err(|e| e.to_string())?;
+    if info.uid != current_uid() || info.permissions() != 0o700 {
         return Err("Cache directory must be private and owned".into());
     }
     let data = serde_json::to_vec(report).map_err(|e| e.to_string())?;
@@ -1117,38 +1044,23 @@ pub fn save_report(report: &Value, directory: &Path) -> Result<(), String> {
         return Err("Report too large".into());
     }
     let tmp_name = format!(".inventory-{}", Uuid::new_v4().simple());
-    let c_tmp = CString::new(tmp_name.as_bytes()).map_err(|e| e.to_string())?;
-    let c_dst = CString::new("software-inventory.json").unwrap();
     let res = (|| -> Result<(), String> {
-        let out_fd = openat_raw(
-            fd.as_raw_fd(),
+        let out_fd = openat(
+            &fd,
             &tmp_name,
-            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            0o600,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
         )
         .map_err(|e| e.to_string())?;
-        let mut file = unsafe { File::from_raw_fd(out_fd.as_raw_fd()) };
-        std::mem::forget(out_fd);
+        let mut file = File::from(out_fd);
         file.write_all(&data).map_err(|e| e.to_string())?;
         file.flush().map_err(|e| e.to_string())?;
         file.sync_all().map_err(|e| e.to_string())?;
         drop(file);
-        let rc = unsafe {
-            libc::renameat(
-                fd.as_raw_fd(),
-                c_tmp.as_ptr(),
-                fd.as_raw_fd(),
-                c_dst.as_ptr(),
-            )
-        };
-        if rc < 0 {
-            return Err(std::io::Error::last_os_error().to_string());
-        }
+        renameat(&fd, &tmp_name, &fd, "software-inventory.json").map_err(|e| e.to_string())?;
         Ok(())
     })();
-    unsafe {
-        libc::unlinkat(fd.as_raw_fd(), c_tmp.as_ptr(), 0);
-    }
+    let _ = unlinkat(&fd, &tmp_name);
     res
 }
 
@@ -1171,8 +1083,10 @@ pub fn main(argv: &[String]) -> i32 {
                 roots.push(PathBuf::from(&argv[i]));
             }
             s if s.starts_with("--root=") => {
-                has_roots = true;
-                roots.push(PathBuf::from(&s["--root=".len()..]));
+                if let Some(root) = s.strip_prefix("--root=") {
+                    has_roots = true;
+                    roots.push(PathBuf::from(root));
+                }
             }
             "--cache" => cache = true,
             "--format" => {
@@ -1184,7 +1098,9 @@ pub fn main(argv: &[String]) -> i32 {
                 format = argv[i].clone();
             }
             s if s.starts_with("--format=") => {
-                format = s["--format=".len()..].to_string();
+                if let Some(fmt) = s.strip_prefix("--format=") {
+                    format = fmt.to_string();
+                }
             }
             other => {
                 eprintln!("error: unrecognized argument: {other}");
@@ -1234,6 +1150,5 @@ pub fn main(argv: &[String]) -> i32 {
             println!("{out}");
         }
     }
-    let _ = Map::<String, Value>::new();
     0
 }

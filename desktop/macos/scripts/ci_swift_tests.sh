@@ -63,16 +63,29 @@ run_with_deadline() {
 
 swift build --package-path "$PACKAGE" --build-tests || exit 1
 BIN="$(swift build --package-path "$PACKAGE" --show-bin-path)"
-BUNDLE="$BIN/BoxCopPackageTests.xctest"
-if [ ! -d "$BUNDLE" ]; then
-  echo "missing test bundle: $BUNDLE" >&2
+BUNDLES=()
+if [ -d "$BIN/BoxCopPackageTests.xctest" ]; then
+  BUNDLES=("$BIN/BoxCopPackageTests.xctest")
+  CORE_BUNDLE="$BIN/BoxCopPackageTests.xctest"
+else
+  for candidate in "$BIN"/*.xctest; do
+    [ -d "$candidate" ] && BUNDLES+=("$candidate")
+  done
+  CORE_BUNDLE="$BIN/BoxCopCoreTests.xctest"
+fi
+if [ "${#BUNDLES[@]}" -eq 0 ] || [ ! -d "$CORE_BUNDLE" ]; then
+  echo "missing test bundle(s) in: $BIN" >&2
   exit 1
 fi
 
-run_with_deadline bundle-1 'xctest .*BoxCopPackageTests' xcrun xctest "$BUNDLE" || exit $?
-# Repeat the real-process tests: the hang this script was added for appeared in about half of the runs.
-for round in 2 3; do
-  run_with_deadline "bundle-$round" 'xctest .*BoxCopPackageTests' xcrun xctest -XCTest BoxCopCoreTests.ProcessTests "$BUNDLE" || exit $?
+for bundle in "${BUNDLES[@]}"; do
+  bundle_name="$(basename "$bundle" .xctest)"
+  run_with_deadline "bundle-$bundle_name" "xctest .*$bundle_name" xcrun xctest "$bundle" || exit $?
 done
-run_with_deadline package 'swift-test |swiftpm-testing-helper|xctest .*BoxCopPackageTests' \
+# Repeat the real-process tests: the hang this script was added for appeared in about half of the runs.
+core_name="$(basename "$CORE_BUNDLE" .xctest)"
+for round in 2 3; do
+  run_with_deadline "process-$round" "xctest .*$core_name" xcrun xctest -XCTest BoxCopCoreTests.ProcessTests "$CORE_BUNDLE" || exit $?
+done
+run_with_deadline package 'swift-test |swiftpm-testing-helper|xctest .*BoxCop.*Tests' \
   swift test --package-path "$PACKAGE" --skip-build

@@ -16,7 +16,14 @@ use url::Url;
 pub const MAX_RETIRED_KEYS: usize = 8;
 pub const KEY_MISMATCH: &str = "Package signing key changed; explicit key rotation is required";
 
-pub fn validate_channel(value: &Value) -> Result<Value, String> {
+struct ValidatedChannel {
+    url: String,
+    public_key: Vec<u8>,
+    minimum_sequence: i64,
+    retired_public_keys: Vec<Vec<u8>>,
+}
+
+fn parse_channel(value: &Value) -> Result<ValidatedChannel, String> {
     let obj = value
         .as_object()
         .ok_or_else(|| "Invalid package channel schema".to_string())?;
@@ -52,6 +59,7 @@ pub fn validate_channel(value: &Value) -> Result<Value, String> {
     if public.len() != 32 || min_seq < 1 {
         return Err("Invalid feed trust pin".into());
     }
+    let mut retired_keys = Vec::new();
     if let Some(retired) = obj.get("retired_public_keys") {
         let list = retired
             .as_array()
@@ -65,8 +73,19 @@ pub fn validate_channel(value: &Value) -> Result<Value, String> {
             if key.len() != 32 || key == public {
                 return Err("Invalid retired feed keys".into());
             }
+            retired_keys.push(key);
         }
     }
+    Ok(ValidatedChannel {
+        url: url_str.to_string(),
+        public_key: public,
+        minimum_sequence: min_seq,
+        retired_public_keys: retired_keys,
+    })
+}
+
+pub fn validate_channel(value: &Value) -> Result<Value, String> {
+    parse_channel(value)?;
     Ok(value.clone())
 }
 
@@ -137,28 +156,25 @@ pub fn bootstrap_store_with_fetcher<F>(
 where
     F: FnOnce(&str) -> Result<Vec<u8>, String>,
 {
-    let validated = validate_channel(channel)?;
-    let url = validated["url"].as_str().unwrap();
-    let data = fetch(url)?;
-    let public = base64::engine::general_purpose::STANDARD
-        .decode(validated["public_key"].as_str().unwrap())
-        .map_err(|_| "Invalid feed trust pin".to_string())?;
-    let policy = verify(&data, &public)?;
-    let min_seq = validated["minimum_sequence"].as_i64().unwrap_or(1);
-    if policy.sequence() < min_seq || policy.status()["stale"].as_bool().unwrap_or(true) {
+    let validated = parse_channel(channel)?;
+    let data = fetch(&validated.url)?;
+    let policy = verify(&data, &validated.public_key)?;
+    if policy.sequence() < validated.minimum_sequence
+        || policy.status()["stale"].as_bool().unwrap_or(true)
+    {
         return Err("Bootstrap snapshot is stale or below release sequence floor".into());
     }
     let pinned = directory.join("public.key");
     if pinned.exists() {
         let existing = fs::read(&pinned).map_err(|e| e.to_string())?;
-        if existing != public {
+        if existing != validated.public_key {
             return Err("Pinned key differs; explicit key rotation is required".into());
         }
     }
-    let mut store = PolicyStore::open(directory.join("policy.json"), public.clone())?;
+    let mut store = PolicyStore::open(directory.join("policy.json"), validated.public_key.clone())?;
     store.install_verified_bytes(&data, policy)?;
     if !pinned.exists() {
-        atomic_write(&pinned, &public).map_err(|e| e.to_string())?;
+        atomic_write(&pinned, &validated.public_key).map_err(|e| e.to_string())?;
     }
     Ok(store)
 }
@@ -178,20 +194,18 @@ pub fn rotate_store_with_fetcher<F>(
 where
     F: FnOnce(&str) -> Result<Vec<u8>, String>,
 {
-    let validated = validate_channel(channel)?;
-    let public = base64::engine::general_purpose::STANDARD
-        .decode(validated["public_key"].as_str().unwrap())
-        .map_err(|_| "Invalid feed trust pin".to_string())?;
+    let validated = parse_channel(channel)?;
     let pinned = directory.join("public.key");
     let existing = fs::read(&pinned).map_err(|e| e.to_string())?;
-    if !retired_public_keys(&validated).contains(&existing) {
+    if !validated.retired_public_keys.contains(&existing) {
         return Err(KEY_MISMATCH.into());
     }
-    let data = fetch(validated["url"].as_str().unwrap())
+    let data = fetch(&validated.url)
         .map_err(|e| format!("Could not download the malware list for the new signing key: {e}"))?;
-    let policy = verify(&data, &public)?;
-    let min_seq = validated["minimum_sequence"].as_i64().unwrap_or(1);
-    if policy.sequence() < min_seq || policy.status()["stale"].as_bool().unwrap_or(true) {
+    let policy = verify(&data, &validated.public_key)?;
+    if policy.sequence() < validated.minimum_sequence
+        || policy.status()["stale"].as_bool().unwrap_or(true)
+    {
         return Err("Bootstrap snapshot is stale or below release sequence floor".into());
     }
     let path = directory.join("policy.json");
@@ -200,9 +214,9 @@ where
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.to_string()),
     }
-    let mut store = PolicyStore::open(&path, public.clone())?;
+    let mut store = PolicyStore::open(&path, validated.public_key.clone())?;
     store.install_verified_bytes(&data, policy)?;
-    atomic_write(&pinned, &public).map_err(|e| e.to_string())?;
+    atomic_write(&pinned, &validated.public_key).map_err(|e| e.to_string())?;
     Ok(store)
 }
 

@@ -1,5 +1,4 @@
 //! Pipe protocol, strict framing, security events, self-test, and protection-status tests.
-//! Covers test_desktop, test_engine_modes, and test_security_events.
 
 use boxcop_engine::desktop::{handle_line, MAX_LINE_BYTES};
 use boxcop_engine::engine::Engine;

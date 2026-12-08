@@ -1,5 +1,7 @@
 //! BoxCop local security engine library.
 
+#![forbid(unsafe_code)]
+
 pub mod classification;
 pub mod classifier_usage;
 pub mod classify;

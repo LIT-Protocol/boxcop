@@ -58,9 +58,6 @@ fn command_title(policy: &str) -> Option<&'static str> {
 
 fn normalize_time(value: Option<&Value>) -> Option<String> {
     let val = value?;
-    if val.is_boolean() {
-        return None;
-    }
     if let Some(secs) = val.as_f64() {
         if !secs.is_finite() {
             return None;
@@ -75,42 +72,49 @@ fn normalize_time(value: Option<&Value>) -> Option<String> {
     Some(dt.format("%Y-%m-%dT%H:%M:%SZ").to_string())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_event(
-    identifier: &str,
-    when: &str,
-    layer: &str,
-    outcome: &str,
-    title: &str,
-    reason: &str,
-    subject: Option<&str>,
-    agent: Option<&str>,
-    command: Option<&str>,
-    package: Option<&str>,
-    host: Option<&str>,
-    policy_ids: &[String],
-    ecosystem: Option<&str>,
-    version: Option<&str>,
+struct SecurityEvent<'a> {
+    id: &'a str,
+    time: &'a str,
+    layer: &'a str,
+    outcome: &'a str,
+    title: &'a str,
+    reason: &'a str,
+    subject: Option<&'a str>,
+    agent: Option<&'a str>,
+    command: Option<&'a str>,
+    package: Option<&'a str>,
+    host: Option<&'a str>,
+    policy_ids: &'a [String],
+    ecosystem: Option<&'a str>,
+    version: Option<&'a str>,
     allowable: bool,
-) -> Value {
-    let valid_agent = agent.filter(|a| agent_display(a).is_some());
-    json!({
-        "id": identifier,
-        "time": when,
-        "layer": layer,
-        "outcome": outcome,
-        "title": title,
-        "reason": reason,
-        "subject": subject,
-        "agent": valid_agent,
-        "command": command,
-        "package": package,
-        "host": host,
-        "policy_ids": policy_ids,
-        "ecosystem": ecosystem,
-        "version": version,
-        "allowable": allowable,
-    })
+}
+
+impl SecurityEvent<'_> {
+    fn into_map(self) -> Map<String, Value> {
+        let valid_agent = self.agent.filter(|a| agent_display(a).is_some());
+        let mut map = Map::new();
+        map.insert("id".into(), json!(self.id));
+        map.insert("time".into(), json!(self.time));
+        map.insert("layer".into(), json!(self.layer));
+        map.insert("outcome".into(), json!(self.outcome));
+        map.insert("title".into(), json!(self.title));
+        map.insert("reason".into(), json!(self.reason));
+        map.insert("subject".into(), json!(self.subject));
+        map.insert("agent".into(), json!(valid_agent));
+        map.insert("command".into(), json!(self.command));
+        map.insert("package".into(), json!(self.package));
+        map.insert("host".into(), json!(self.host));
+        map.insert("policy_ids".into(), json!(self.policy_ids));
+        map.insert("ecosystem".into(), json!(self.ecosystem));
+        map.insert("version".into(), json!(self.version));
+        map.insert("allowable".into(), json!(self.allowable));
+        map
+    }
+
+    fn into_value(self) -> Value {
+        Value::Object(self.into_map())
+    }
 }
 
 pub fn hook_events(store: &Store, limit: i64) -> Result<Vec<Value>, String> {
@@ -183,31 +187,31 @@ pub fn hook_events(store: &Store, limit: i64) -> Result<Vec<Value>, String> {
                 Some(fallback_subject.as_str())
             }
         });
-        let mut ev = build_event(
-            record["id"].as_str().unwrap_or(""),
-            &when,
-            if install {
+        let mut obj = SecurityEvent {
+            id: record["id"].as_str().unwrap_or(""),
+            time: &when,
+            layer: if install {
                 "install_gate"
             } else {
                 "agent_actions"
             },
-            "blocked",
-            &title,
-            &reasons_joined,
+            outcome: "blocked",
+            title: &title,
+            reason: &reasons_joined,
             subject,
-            Some(app),
-            None,
-            None,
-            None,
-            &policy_ids,
-            None,
-            None,
-            false,
-        );
+            agent: Some(app),
+            command: None,
+            package: None,
+            host: None,
+            policy_ids: &policy_ids,
+            ecosystem: None,
+            version: None,
+            allowable: false,
+        }
+        .into_map();
         if action == "command" {
             let source = event["source"].as_str().unwrap_or("");
             if let Some(review) = record.get("command_review").and_then(|v| v.as_object()) {
-                let obj = ev.as_object_mut().unwrap();
                 for (k, v) in review {
                     obj.insert(k.clone(), v.clone());
                 }
@@ -221,7 +225,7 @@ pub fn hook_events(store: &Store, limit: i64) -> Result<Vec<Value>, String> {
                         .unwrap_or(Value::Null),
                 );
             } else if source.starts_with("reported-") {
-                ev.as_object_mut().unwrap().insert(
+                obj.insert(
                     "retry_note".into(),
                     Value::String(
                         "This hook did not retain the command. Retry in the agent to record a new event."
@@ -230,7 +234,7 @@ pub fn hook_events(store: &Store, limit: i64) -> Result<Vec<Value>, String> {
                 );
             }
         }
-        events.push(ev);
+        events.push(Value::Object(obj));
     }
     Ok(events)
 }
@@ -265,23 +269,27 @@ pub fn firewall_events(directory: &Path, limit: usize) -> Vec<Value> {
                 .chars()
                 .take(600)
                 .collect();
-            events.push(build_event(
-                id,
-                &when,
-                "install_gate",
-                "warned",
-                &format!("Registry request failed for {name}"),
-                &msg,
-                Some(name),
-                None,
-                None,
-                Some(name),
-                None,
-                &[],
-                ecosystem,
-                None,
-                false,
-            ));
+            let title = format!("Registry request failed for {name}");
+            events.push(
+                SecurityEvent {
+                    id,
+                    time: &when,
+                    layer: "install_gate",
+                    outcome: "warned",
+                    title: &title,
+                    reason: &msg,
+                    subject: Some(name),
+                    agent: None,
+                    command: None,
+                    package: Some(name),
+                    host: None,
+                    policy_ids: &[],
+                    ecosystem,
+                    version: None,
+                    allowable: false,
+                }
+                .into_value(),
+            );
             continue;
         }
         let sources: Vec<&str> = row
@@ -330,23 +338,26 @@ pub fn firewall_events(directory: &Path, limit: usize) -> Vec<Value> {
             }
             _ => false,
         };
-        events.push(build_event(
-            id,
-            &when,
-            "install_gate",
-            "blocked",
-            &title,
-            &reason,
-            Some(&subject),
-            None,
-            None,
-            Some(name),
-            None,
-            &["known-malicious-package".to_string()],
-            ecosystem,
-            version,
-            allowable,
-        ));
+        events.push(
+            SecurityEvent {
+                id,
+                time: &when,
+                layer: "install_gate",
+                outcome: "blocked",
+                title: &title,
+                reason: &reason,
+                subject: Some(&subject),
+                agent: None,
+                command: None,
+                package: Some(name),
+                host: None,
+                policy_ids: &["known-malicious-package".to_string()],
+                ecosystem,
+                version,
+                allowable,
+            }
+            .into_value(),
+        );
     }
     events
 }
@@ -384,23 +395,26 @@ pub fn containment_events(rows: &[Map<String, Value>], limit: usize) -> Vec<Valu
         } else {
             "install-script-network"
         };
-        events.push(build_event(
-            id,
-            &when,
-            "containment",
-            "blocked",
-            &title,
-            &reason,
-            host,
-            agent,
-            None,
-            package,
-            host,
-            &[policy.to_string()],
-            None,
-            None,
-            false,
-        ));
+        events.push(
+            SecurityEvent {
+                id,
+                time: &when,
+                layer: "containment",
+                outcome: "blocked",
+                title: &title,
+                reason: &reason,
+                subject: host,
+                agent,
+                command: None,
+                package,
+                host,
+                policy_ids: &[policy.to_string()],
+                ecosystem: None,
+                version: None,
+                allowable: false,
+            }
+            .into_value(),
+        );
     }
     events
 }

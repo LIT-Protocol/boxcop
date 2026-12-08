@@ -3,25 +3,38 @@ import SwiftUI
 import BoxCopCore
 
 @MainActor struct NetworkSummaryView: View {
+    private enum TimeRange: String, CaseIterable {
+        case today = "Today"
+        case lastSevenDays = "Last 7 days"
+    }
+
+    private enum Grouping: String, CaseIterable {
+        case apps = "Apps"
+        case domains = "Domains"
+        case blocked = "Blocked"
+    }
+
     let summary: NetworkActivitySummary?
     let error: String?
-    @State private var range = "Today"
-    @State private var grouping = "Apps"
+    @State private var range: TimeRange = .today
+    @State private var grouping: Grouping = .apps
     @State private var search = ""
 
     private var periodRows: [NetworkSummaryRow] {
         let today = Calendar.current.startOfDay(for: Date())
-        let start = range == "Today" ? today : Calendar.current.date(byAdding: .day, value: -6, to: today)!
+        let start = range == .today
+            ? today
+            : (Calendar.current.date(byAdding: .day, value: -6, to: today) ?? today.addingTimeInterval(-6 * 86_400))
         return (summary?.rows ?? []).filter { $0.day >= start }
     }
     private var filtered: [NetworkSummaryRow] {
         periodRows.filter {
-            (grouping != "Blocked" || $0.blocked > 0) &&
+            (grouping != .blocked || $0.blocked > 0) &&
             (search.isEmpty || [$0.app, $0.process, $0.destination].joined(separator: " ").localizedCaseInsensitiveContains(search))
         }
     }
     private var groups: [Group] {
-        Dictionary(grouping: filtered, by: { grouping == "Domains" ? destinationLabel($0) : $0.app })
+        Dictionary(grouping: filtered, by: { grouping == .domains ? destinationLabel($0) : $0.app })
             .map { Group(key: $0.key, rows: $0.value) }
             .sorted { $0.attempts == $1.attempts ? $0.key < $1.key : $0.attempts > $1.attempts }
     }
@@ -37,12 +50,12 @@ import BoxCopCore
         var lastSeen: Date { rows.map(\.lastSeen).max() ?? .distantPast }
     }
     private func children(of group: Group) -> [Group] {
-        let children = Dictionary(grouping: group.rows, by: { grouping == "Domains" ? $0.app : destinationLabel($0) })
+        let children = Dictionary(grouping: group.rows, by: { grouping == .domains ? $0.app : destinationLabel($0) })
         return children.map { Group(key: $0.key, rows: $0.value) }
             .sorted { $0.attempts == $1.attempts ? $0.key < $1.key : $0.attempts > $1.attempts }
     }
     private func subtitle(_ group: Group) -> String {
-        if grouping == "Domains" { return "\(Set(group.rows.map(\.app)).count) apps" }
+        if grouping == .domains { return "\(Set(group.rows.map(\.app)).count) apps" }
         let domains = Set(group.rows.filter(\.isDomain).map(\.destination)).count
         let ips = Set(group.rows.filter { !$0.isDomain }.map(\.destination)).count
         return "\(domains) domains · \(ips) destinations without hostnames"
@@ -53,7 +66,7 @@ import BoxCopCore
         } label: {
             HStack(alignment: .top) {
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(grouping == "Domains" ? group.key : URL(fileURLWithPath: group.key).lastPathComponent).fontWeight(.medium)
+                    Text(grouping == .domains ? group.key : URL(fileURLWithPath: group.key).lastPathComponent).fontWeight(.medium)
                     Text(subtitle(group)).foregroundStyle(Palette.quiet)
                 }
                 Spacer()
@@ -83,8 +96,9 @@ import BoxCopCore
                 Text("Apps and hosts").font(.system(size: 12.5, weight: .semibold))
                 Spacer()
                 Picker("Time range", selection: $range) {
-                    Text("Today").tag("Today")
-                    Text("Last 7 days").tag("Last 7 days")
+                    ForEach(TimeRange.allCases, id: \.self) { option in
+                        Text(option.rawValue).tag(option)
+                    }
                 }.frame(width: 220)
             }
             if let summary {
@@ -99,11 +113,13 @@ import BoxCopCore
                     Text("Summary capacity reached: \(summary.omitted) attempts omitted since statistics began. Totals are incomplete.").foregroundStyle(Palette.amber)
                 }
                 Picker("Group by", selection: $grouping) {
-                    ForEach(["Apps", "Domains", "Blocked"], id: \.self) { Text($0).tag($0) }
+                    ForEach(Grouping.allCases, id: \.self) { option in
+                        Text(option.rawValue).tag(option)
+                    }
                 }.pickerStyle(.segmented)
                 TextField("Search apps, processes, domains or IP addresses", text: $search)
                 if groups.isEmpty {
-                    Text(search.isEmpty ? (grouping == "Blocked" ? "No blocked attempts in this period." : "No activity recorded in this period yet.") : "No matching activity in this period.")
+                    Text(search.isEmpty ? (grouping == .blocked ? "No blocked attempts in this period." : "No activity recorded in this period yet.") : "No matching activity in this period.")
                         .foregroundStyle(Palette.quiet)
                 }
                 ForEach(groups) { group in

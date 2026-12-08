@@ -30,22 +30,32 @@ public struct NetworkActivitySummary: Codable, Sendable {
     public var omitted = 0
     public static let capacity = 4000
     public init(since: Date = Date()) { self.since = since }
+    private static func windowStart(now: Date, calendar: Calendar) -> Date {
+        let today = calendar.startOfDay(for: now)
+        return calendar.date(byAdding: .day, value: -6, to: today) ?? today.addingTimeInterval(-6 * 86_400)
+    }
+
     public mutating func prune(now: Date = Date(), calendar: Calendar = .current) {
-        let cutoff = calendar.date(byAdding: .day, value: -6, to: calendar.startOfDay(for: now))!
+        let cutoff = Self.windowStart(now: now, calendar: calendar)
         rows.removeAll { $0.lastSeen < cutoff }
     }
+
     public mutating func record(_ event: NetworkActivityEvent, now: Date = Date(), calendar: Calendar = .current) {
         prune(now: now, calendar: calendar)
         let day = calendar.startOfDay(for: event.timestamp)
-        guard day >= calendar.date(byAdding: .day, value: -6, to: calendar.startOfDay(for: now))! else { return }
+        guard day >= Self.windowStart(now: now, calendar: calendar) else { return }
         let process = event.process.executable ?? event.process.name ?? "Unknown process"
         let app = event.responsibleApp.executable ?? event.responsibleApp.name ?? process
-        let host = (event.threat?.hostname ?? event.hostname).map { $0.lowercased().hasSuffix(".") ? String($0.lowercased().dropLast()) : $0.lowercased() }
+        let host = (event.threat?.hostname ?? event.hostname).map { raw -> String in
+            let lowered = raw.lowercased()
+            return lowered.hasSuffix(".") ? String(lowered.dropLast()) : lowered
+        }
         let row = NetworkSummaryRow(day: day, app: app, process: process,
             destination: host ?? event.remoteAddress ?? "Unknown destination", isDomain: host != nil,
             attempts: 1, blocked: event.threat == nil ? 0 : 1, blockedReason: event.threat?.reason, firstSeen: event.timestamp, lastSeen: event.timestamp)
         if let index = rows.firstIndex(where: { $0.day == day && $0.app == app && $0.process == process && $0.destination == row.destination && $0.isDomain == row.isDomain }) {
-            rows[index].attempts += 1; rows[index].blocked += row.blocked
+            rows[index].attempts += 1
+            rows[index].blocked += row.blocked
             if let reason = row.blockedReason { rows[index].blockedReason = reason }
             rows[index].firstSeen = min(rows[index].firstSeen, event.timestamp)
             rows[index].lastSeen = max(rows[index].lastSeen, event.timestamp)
@@ -88,8 +98,13 @@ public final class NetworkSummaryStore {
         let temporary = directory.appendingPathComponent("summary-\(UUID().uuidString).tmp")
         let fd = open(temporary.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard fd >= 0 else { throw CocoaError(.fileWriteNoPermission) }
-        defer { close(fd); unlink(temporary.path) }
+        var renamed = false
+        defer {
+            close(fd)
+            if !renamed { unlink(temporary.path) }
+        }
         try FileHandle(fileDescriptor: fd, closeOnDealloc: false).write(contentsOf: data)
         guard rename(temporary.path, file.path) == 0 else { throw CocoaError(.fileWriteUnknown) }
+        renamed = true
     }
 }

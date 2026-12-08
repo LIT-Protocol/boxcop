@@ -1,6 +1,6 @@
 //! Reversible user `.npmrc` routing. Never changes scoped registries or credentials.
 
-use crate::fs_util::{atomic_write, is_symlink, lstat_path};
+use crate::fs_util::{atomic_write, lstat_path};
 use crate::json_util::canonical;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -31,7 +31,7 @@ pub struct RoutingStatus {
 pub fn read_config(path: &Path) -> Result<String, String> {
     match lstat_path(path) {
         Ok(st) => {
-            if is_symlink(st.st_mode) {
+            if st.is_symlink() {
                 return Err("Symlinked npm configuration requires manual setup".into());
             }
         }

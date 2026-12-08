@@ -351,7 +351,8 @@ struct LayerTestSheet: View {
     private var agentNames: String {
         let found = model.agents.filter { $0.health != .notDetected }.map(\.name)
         let names = found.isEmpty ? ["Claude Code", "Codex", "Cursor"] : found
-        return names.count == 1 ? names[0] : names.dropLast().joined(separator: ", ") + " or " + names[names.count - 1]
+        guard let last = names.last else { return "" }
+        return names.count == 1 ? last : names.dropLast().joined(separator: ", ") + " or " + last
     }
     private func step(_ number: String, _ text: String) -> some View {
         HStack(spacing: 8) {
@@ -370,9 +371,7 @@ struct LayerTestSheet: View {
         .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(Palette.border))
     }
 }
-#endif
 
-#if os(macOS)
 private struct CredentialProtectionDetails: View {
     @ObservedObject var network: NetworkConnectionsModel
     let paused: Bool
@@ -393,8 +392,8 @@ private struct CredentialProtectionDetails: View {
             Text("Protects common SSH, AWS, Google Cloud and package-registry credential files. Restart agents after enabling.")
                 .font(.system(size: 12.5)).fixedSize(horizontal: false, vertical: true)
             DisclosureGroup("Coverage and limitations", isExpanded: $showLimits) {
-            Text("Covers signed Claude, Claude Code, Codex CLI and Cursor processes and tracked descendants. Restart agents after enabling. Unsigned tools and existing detached helpers may be unprotected. Credential APIs, inherited file handles and custom key locations are not covered. Newly replaced files accessed through aliases may be missed until the next index refresh.")
-                .font(.system(size: 11.5)).foregroundStyle(Palette.quiet)
+                Text("Covers signed Claude, Claude Code, Codex CLI and Cursor processes and tracked descendants. Restart agents after enabling. Unsigned tools and existing detached helpers may be unprotected. Credential APIs, inherited file handles and custom key locations are not covered. Newly replaced files accessed through aliases may be missed until the next index refresh.")
+                    .font(.system(size: 11.5)).foregroundStyle(Palette.quiet)
             }
             if network.credentials?.state == "needsPermission" {
                 Button("Open Full Disk Access") { network.openFullDiskAccess() }.buttonStyle(.quiet)
@@ -416,8 +415,8 @@ private struct CredentialProtectionDetails: View {
             if !network.result.isEmpty { Text(network.result).font(.system(size: 12)).foregroundStyle(Palette.quiet) }
         }
         .padding(14).frame(maxWidth: .infinity, alignment: .leading)
-        .background(Palette.canvas).clipShape(RoundedRectangle(cornerRadius: 8))
-        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Palette.border))
+        .background(Palette.canvas).clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Palette.border))
     }
 }
 #endif

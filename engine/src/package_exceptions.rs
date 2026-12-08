@@ -1,19 +1,16 @@
 //! Releases the user chose to allow although the feed reports them as malware.
 
 use crate::fs_util::{
-    atomic_write, current_uid, flock_exclusive, fstat_fd, is_reg, now_iso_utc_z_secs,
-    private_directory, stat_mtime_ns,
+    atomic_write, current_uid, flock_exclusive, now_iso_utc_z_secs, open_lock_file,
+    open_readonly_nofollow, private_directory,
 };
 use crate::json_util::canonical;
 use crate::package_intelligence::{package_name, parse_version};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashSet;
-use std::ffi::CString;
-use std::fs::File;
 use std::io::Read;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -47,6 +44,8 @@ impl std::fmt::Display for ExceptionError {
     }
 }
 
+impl std::error::Error for ExceptionError {}
+
 pub fn normalize_release(
     ecosystem: &str,
     name: &str,
@@ -64,7 +63,7 @@ pub fn normalize_release(
 struct CacheId {
     ino: u64,
     mtime_ns: i128,
-    size: i64,
+    size: u64,
 }
 
 pub struct Exceptions {
@@ -81,38 +80,27 @@ impl Exceptions {
     }
 
     pub fn read(&self) -> Vec<ExceptionEntry> {
-        let Ok(c_path) = CString::new(self.path.as_os_str().as_bytes()) else {
+        let Ok(mut file) = open_readonly_nofollow(&self.path) else {
             return Vec::new();
         };
-        let raw_fd = unsafe {
-            libc::open(
-                c_path.as_ptr(),
-                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
-            )
-        };
-        if raw_fd < 0 {
-            return Vec::new();
-        }
-        let mut file = unsafe { File::from_raw_fd(raw_fd) };
-        let Ok(info) = fstat_fd(file.as_raw_fd()) else {
+        let Ok(meta) = file.metadata() else {
             return Vec::new();
         };
-        if !is_reg(info.st_mode)
-            || info.st_uid != current_uid()
-            || info.st_nlink != 1
-            || (info.st_mode & 0o077) != 0
-            || (info.st_size as usize) > MAX_BYTES
+        if !meta.is_file()
+            || meta.uid() != current_uid()
+            || meta.nlink() != 1
+            || (meta.mode() & 0o077) != 0
+            || meta.size() > MAX_BYTES as u64
         {
             return Vec::new();
         }
-        #[allow(clippy::unnecessary_cast)]
         let id = CacheId {
-            ino: info.st_ino as u64,
-            mtime_ns: stat_mtime_ns(&info),
-            size: info.st_size as i64,
+            ino: meta.ino(),
+            mtime_ns: i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec()),
+            size: meta.size(),
         };
         {
-            let guard = self.cache.lock().unwrap();
+            let guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
             if let Some((ref cid, ref rows)) = *guard {
                 if *cid == id {
                     return rows.clone();
@@ -170,7 +158,7 @@ impl Exceptions {
         if rows.len() > LIMIT {
             rows = rows.split_off(rows.len() - LIMIT);
         }
-        *self.cache.lock().unwrap() = Some((id, rows.clone()));
+        *self.cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((id, rows.clone()));
         rows
     }
 
@@ -198,23 +186,9 @@ impl Exceptions {
             .unwrap_or_else(|| Path::new("."));
         private_directory(parent).map_err(|e| ExceptionError::Io(e.to_string()))?;
         let lock_path = parent.join(format!("{FILE}.lock"));
-        let c_lock = CString::new(lock_path.as_os_str().as_bytes())
-            .map_err(|_| ExceptionError::Invalid("invalid lock path".into()))?;
-        let raw_fd = unsafe {
-            libc::open(
-                c_lock.as_ptr(),
-                libc::O_CREAT | libc::O_RDWR | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                0o600 as libc::c_uint,
-            )
-        };
-        if raw_fd < 0 {
-            return Err(ExceptionError::Io(
-                std::io::Error::last_os_error().to_string(),
-            ));
-        }
-        let lock_fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
-        flock_exclusive(lock_fd.as_raw_fd(), false)
-            .map_err(|e| ExceptionError::Io(e.to_string()))?;
+        let lock_file =
+            open_lock_file(&lock_path).map_err(|e| ExceptionError::Io(e.to_string()))?;
+        flock_exclusive(&lock_file, false).map_err(|e| ExceptionError::Io(e.to_string()))?;
 
         let mut rows = self.read();
         let present = rows

@@ -39,10 +39,14 @@ public final class WorkflowJournal: @unchecked Sendable {
 
     public init(directory: URL, segmentBytes: Int = 8 * 1024 * 1024, maximumSegments: Int = 8, synthetic: Bool = false, maximumPending: Int = 256, batchSize: Int = 1, encryption: JournalEncryption? = nil) throws {
         self.encryption = encryption ?? JournalEncryption(purpose: "workflow")
-        self.maximumPending = max(1, min(maximumPending, 8192)); self.batchSize = max(1, min(batchSize, 64))
-        self.directory = directory; self.segmentBytes = max(1024, segmentBytes)
-        self.maximumSegments = max(1, maximumSegments); self.synthetic = synthetic
-        encoder = JSONEncoder(); encoder.dateEncodingStrategy = .iso8601
+        self.maximumPending = max(1, min(maximumPending, 8192))
+        self.batchSize = max(1, min(batchSize, 64))
+        self.directory = directory
+        self.segmentBytes = max(1024, segmentBytes)
+        self.maximumSegments = max(1, maximumSegments)
+        self.synthetic = synthetic
+        encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         var info = stat()
         guard lstat(directory.path, &info) == 0, info.st_uid == getuid(),
@@ -65,22 +69,42 @@ public final class WorkflowJournal: @unchecked Sendable {
             guard status.written >= 0, status.dropped >= 0, status.evictedSegments >= 0 else { throw CocoaError(.fileReadCorruptFile) }
         } else if errno != ENOENT { throw CocoaError(.fileReadNoPermission) }
     }
+
     deinit { if fd >= 0 { close(fd) } }
-    public func state() -> State { lock.lock(); defer { lock.unlock() }; return status }
-    public func append(_ event: WorkflowEvent) {
-        lock.lock()
-        guard pending < maximumPending else { status.dropped += 1; lock.unlock(); return }
-        pending += 1; buffered.append(event)
-        let schedule = !draining; draining = true
-        lock.unlock()
-        if schedule { queue.async { [self] in drain() } }
+
+    public func state() -> State {
+        lock.withLock { status }
     }
+
+    public func append(_ event: WorkflowEvent) {
+        let schedule = lock.withLock { () -> Bool in
+            guard pending < maximumPending else {
+                status.dropped += 1
+                return false
+            }
+            pending += 1
+            buffered.append(event)
+            let shouldSchedule = !draining
+            draining = true
+            return shouldSchedule
+        }
+        if schedule {
+            queue.async { [self] in drain() }
+        }
+    }
+
     private func drain() {
         while true {
-            lock.lock()
-            guard !buffered.isEmpty else { draining = false; lock.unlock(); return }
-            let batch = Array(buffered.prefix(batchSize)); buffered.removeFirst(batch.count)
-            lock.unlock()
+            let batch: [WorkflowEvent]? = lock.withLock {
+                guard !buffered.isEmpty else {
+                    draining = false
+                    return nil
+                }
+                let next = Array(buffered.prefix(batchSize))
+                buffered.removeFirst(next.count)
+                return next
+            }
+            guard let batch else { return }
             var written = 0
             do {
                 for event in batch {
@@ -89,41 +113,55 @@ public final class WorkflowJournal: @unchecked Sendable {
                     guard bytes.count <= segmentBytes else { throw CocoaError(.fileWriteOutOfSpace) }
                     if fd < 0 || size + bytes.count > segmentBytes { try rotate() }
                     try bytes.withUnsafeBytes { buffer in
+                        guard let base = buffer.baseAddress else { throw CocoaError(.fileWriteUnknown) }
                         var offset = 0
                         while offset < buffer.count {
-                            let count = write(fd, buffer.baseAddress!.advanced(by: offset), buffer.count - offset)
+                            let count = write(fd, base.advanced(by: offset), buffer.count - offset)
                             if count < 0 && errno == EINTR { continue }
                             guard count > 0 else { throw CocoaError(.fileWriteUnknown) }
                             offset += count
                         }
                     }
-                    size += bytes.count; written += 1
+                    size += bytes.count
+                    written += 1
                 }
                 // Batches are acknowledged in health only after reaching durable storage.
                 guard fd >= 0, fsync(fd) == 0 else { throw CocoaError(.fileWriteUnknown) }
-                lock.lock(); status.written += written; lock.unlock()
+                lock.withLock { status.written += written }
             } catch {
-                if fd >= 0 { close(fd); fd = -1 }; size = 0
+                if fd >= 0 {
+                    close(fd)
+                    fd = -1
+                }
+                size = 0
                 // Conservatively count the whole batch as potentially lost after an IO failure.
-                lock.lock(); status.failed = true; status.dropped += batch.count; lock.unlock()
+                lock.withLock {
+                    status.failed = true
+                    status.dropped += batch.count
+                }
             }
-            lock.lock(); pending -= batch.count; lock.unlock()
+            lock.withLock { pending -= batch.count }
             do {
                 let health = directory.appendingPathComponent("health.json")
                 try encoder.encode(state()).write(to: health, options: [.atomic])
                 try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: health.path)
-            } catch { lock.lock(); status.failed = true; lock.unlock() }
+            } catch {
+                lock.withLock { status.failed = true }
+            }
         }
     }
+
     private func rotate() throws {
         if fd >= 0 {
             guard fsync(fd) == 0 else { throw CocoaError(.fileWriteUnknown) }
-            close(fd); fd = -1
+            close(fd)
+            fd = -1
         }
         // Keep segment order monotonic even if the wall clock moves backwards.
         let previous = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
-            .filter { Self.isSegment($0.lastPathComponent) }.sorted { $0.lastPathComponent < $1.lastPathComponent }
-        let previousTime = previous.last.flatMap { Double($0.lastPathComponent.split(separator: "-")[0]) } ?? 0
+            .filter { Self.isSegment($0.lastPathComponent) }
+            .sorted { $0.lastPathComponent < $1.lastPathComponent }
+        let previousTime = previous.last.flatMap { $0.lastPathComponent.split(separator: "-").first.flatMap { Double($0) } } ?? 0
         let timestamp = max(Date().timeIntervalSince1970, previousTime + 0.00001)
         let name = String(format: "%.6f", timestamp) + "-" + UUID().uuidString + ".jsonl"
         let path = directory.appendingPathComponent(name)
@@ -134,7 +172,7 @@ public final class WorkflowJournal: @unchecked Sendable {
         let files = previous + [path]
         for old in files.prefix(max(0, files.count - maximumSegments)) {
             try FileManager.default.removeItem(at: old)
-            lock.lock(); status.evictedSegments += 1; lock.unlock()
+            lock.withLock { status.evictedSegments += 1 }
         }
     }
     static func isSegment(_ name: String) -> Bool {

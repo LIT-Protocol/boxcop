@@ -27,7 +27,15 @@ pub struct ContentClassifier {
 
 impl Default for ContentClassifier {
     fn default() -> Self {
-        Self::new(128, 60.0, None).unwrap()
+        Self {
+            capacity: 128,
+            ttl: 60.0,
+            clock: default_clock(),
+            cache: Mutex::new(CacheState {
+                order: VecDeque::new(),
+                entries: HashMap::new(),
+            }),
+        }
     }
 }
 
@@ -55,7 +63,7 @@ impl ContentClassifier {
         let digest: [u8; 32] = Sha256::digest(text.as_bytes()).into();
         let now = (self.clock)();
         {
-            let mut state = self.cache.lock().unwrap();
+            let mut state = self.cache.lock().unwrap_or_else(|e| e.into_inner());
             if let Some((expires, labels)) = state.entries.get(&digest).cloned() {
                 if expires > now {
                     if let Some(pos) = state.order.iter().position(|k| *k == digest) {
@@ -68,7 +76,7 @@ impl ContentClassifier {
         }
         let labels = classify(text);
         {
-            let mut state = self.cache.lock().unwrap();
+            let mut state = self.cache.lock().unwrap_or_else(|e| e.into_inner());
             if state.entries.contains_key(&digest) {
                 if let Some(pos) = state.order.iter().position(|k| *k == digest) {
                     state.order.remove(pos);
@@ -90,12 +98,16 @@ impl ContentClassifier {
     }
 
     pub fn clear(&self) {
-        let mut state = self.cache.lock().unwrap();
+        let mut state = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         state.order.clear();
         state.entries.clear();
     }
 
     pub fn cache_len(&self) -> usize {
-        self.cache.lock().unwrap().entries.len()
+        self.cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
+            .len()
     }
 }

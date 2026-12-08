@@ -1,9 +1,10 @@
 # Protection layers
 
-The app ships the install gate, containment, outbound control and machine health.
-Agent action checks and smart triage are retained in source for future work. Each section says what the layer does, where
-it is implemented, what it does not do, and which existing tools we use as a
-reference.
+The app ships the install gate, containment, outbound control, credential
+protection (opt-in beta), and machine health. Agent action checks and smart
+triage are retained in source for future work. Each section says what the layer
+does, where it is implemented, what it does not do, and which existing tools we
+use as a reference.
 
 BoxCop does not bundle or depend on any reference tool. Each protection is our own
 implementation. The reference tools show what people want, set the bar we compare
@@ -27,8 +28,7 @@ has to be compatible with that.
   upstream authors and tells users where a rule came from.
 
 Licenses and activity of the reference tools were checked on GitHub in November
-2026. None of the tools were run as part of that check, except Aikido's product,
-whose notes are in [research/aikido](../research/aikido/README.md).
+2026.
 
 ## 1. Install gate
 
@@ -150,38 +150,38 @@ Little Snitch for per-app outbound firewalls: reimplement from documented
 behaviour. The fields we record follow the process and destination metadata LuLu
 documents. Next: per-app rules keyed to signing identity.
 
-## 4. Agent action checks (disabled)
+## 4. Credential protection (opt-in beta)
 
-**What it does.** Checks what a coding agent is about to do, before it does it.
-Denies recognizable credential access, exfiltration and dangerous commands.
+**What it does.** Blocks recognized AI coding agents (Claude Desktop, Claude Code,
+Codex CLI, and Cursor) and their tracked descendants from reading common local
+credential files.
 
-**How.** BoxCop registers pre-action hooks in the user configuration of Claude
-Code, Codex and Cursor. Each hook calls `BoxCop --host-agent-hook <agent>`, which
-evaluates the action against deterministic rules and answers allow or deny within
-the agent's hook deadline. A denial is final for that action; there is no later
-decision to wait for.
+**How.** Built into the same Developer ID signed system extension using Apple's
+Endpoint Security framework (`ES_EVENT_TYPE_AUTH_OPEN`). Agent identity is
+matched against kernel-supplied Team ID and signing identifier (never paths or
+process names), and tracked across `fork`/`exec`/`exit` via full audit tokens.
+A metadata-only file-identity index catches existing symlinks and hard links by
+device and inode without doing I/O inside the authorization callback. Denied
+reads can be temporarily allowed for 5 minutes for that exact process
+incarnation and file.
 
 | | |
 | --- | --- |
-| Hook installation, callbacks, health | `engine/src/host_agents.rs`, `engine/src/host_agent_verification.rs` |
-| Command and path rules | `engine/src/commands.rs`, `engine/src/classify.rs`, `engine/src/engine.rs` |
-| Native hook launcher | `desktop/macos/Sources/BoxCopCore/HostHookSupervisor.swift` |
-| Docs | [host-agent-protection.md](host-agent-protection.md) |
+| ES client and file-identity index | `desktop/macos/Sources/BoxCopEndpointSecurity/` |
+| Policy, tracker, exceptions | `desktop/macos/Sources/BoxCopCore/Credential*.swift` |
+| Extension integration and peer auth | `desktop/macos/Sources/BoxCopNetworkFilter/CredentialProtection.swift` |
+| Docs | [credential-protection.md](credential-protection.md) |
 
-**Limits.** Cooperative: the agent must call the hook, and the rules read command
-text, so an effect hidden inside a script or behind an alias evades them. Codex is
-covered for shell commands only. Desktop agent apps (Claude Cowork, the ChatGPT
-and Codex apps) are not covered. There is no prompt-injection detection.
+**Limits.** Opt-in under Protections; requires the signed release build, Full
+Disk Access, and an agent restart. Hooks `AUTH_OPEN` only (does not intercept
+`clonefile`/`rename`/`link`/`copyfile`, environment variables, Keychain or
+`ssh-agent` APIs, or inherited file descriptors). See
+[credential-protection.md](credential-protection.md) and
+[threat-model.md](threat-model.md).
 
 **Reference tools.**
-[Meta PromptGuard 2](https://github.com/meta-llama/PurpleLlama) for detecting
-prompt injection with a small local model. Not built here. Next: a local injection
-classifier on content agents read.
-[Santa](https://github.com/northpolesec/santa) (permissive) for allowing or
-blocking binaries. Not built here. Apple has approved the Endpoint Security entitlement;
-credential protection is now integrated as an opt-in beta, pending signed VM acceptance.
-See [credential protection](credential-protection.md) for supported agents and limits. See the
-[Endpoint Security plan](../plans/endpoint-security.md) for progress and release prerequisites.
+[Santa](https://github.com/northpolesec/santa) (permissive) for Endpoint
+Security architecture and execution/file controls.
 
 ## 5. Machine health
 
@@ -214,7 +214,17 @@ NVD. [Gitleaks](https://github.com/gitleaks/gitleaks) (permissive) for finding
 secrets in files. Not built here. Next: a "plaintext secrets on this Mac" check
 whose patterns are shared with outbound secret detection.
 
-## 6. Smart triage (disabled)
+## Disabled / experimental layers retained in source
+
+### Agent action checks (disabled)
+
+Cooperative pre-action hooks for Claude Code, Codex, and Cursor (`engine/src/host_agents.rs`,
+`engine/src/commands.rs`, `engine/src/classify.rs`, [host-agent-protection.md](host-agent-protection.md)).
+Disabled in current builds in favor of kernel-enforced Endpoint Security
+credential protection and deterministic install/containment gates; retained in
+source for legacy hook cleanup and potential future prompt/tool context.
+
+### Smart triage (disabled)
 
 **What it does.** Uses a local model to review linked activity and explain events
 in plain language, so a person who cannot read a script still gets a useful

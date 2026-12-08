@@ -159,19 +159,6 @@ enum BoxCopGlyph {
         context.restoreGState()
     }
 }
-struct BoxCopGlyphView: View {
-    var body: some View {
-        GeometryReader { proxy in glyph(proxy.size) }.aspectRatio(1, contentMode: .fit)
-    }
-    private func glyph(_ size: CGSize) -> some View {
-        let fit = BoxCopMarkGeometry.fit(CGRect(origin: .zero, size: size))
-        return ZStack {
-            Path(BoxCopGlyph.outline).applying(fit)
-                .stroke(style: StrokeStyle(lineWidth: max(1.2, size.width / 13), lineCap: .round, lineJoin: .round))
-            Path(BoxCopGlyph.shield).applying(fit).fill()
-        }
-    }
-}
 
 // MARK: Small shared pieces
 

@@ -51,8 +51,11 @@ struct HealthView: View {
                                                    explanation: "Check which projects still use these versions before replacing or removing them.", items: rows)
             case "browser-review": return FixGroup(id: key, title: "Apps with a built-in browser", action: "Check the vendor's fix",
                                                    explanation: "BoxCop cannot tell whether these apps include the browser security fix. Check the vendor's guidance or ask your agent to look.", items: rows)
-            default: return FixGroup(id: key, title: rows[0].name, action: rows[0].name == "lm-studio" ? "Update and check plugins" : "Read the vendor's guidance",
-                                     explanation: rows[0].detail, items: rows)
+            default:
+                let first = rows.first
+                let name = first?.name ?? key
+                return FixGroup(id: key, title: name, action: name == "lm-studio" ? "Update and check plugins" : "Read the vendor's guidance",
+                                explanation: first?.detail ?? "", items: rows)
             }
         }.sorted { (order[$0.id] ?? 5, $0.id) < (order[$1.id] ?? 5, $1.id) }
     }
@@ -235,8 +238,9 @@ struct HealthView: View {
             Text("Updates can change dependencies. BoxCop does not quit apps, restart services or change project version pins. Keep BoxCop open until the updates finish.")
                 .font(.system(size: 11.5)).foregroundStyle(Palette.quiet).fixedSize(horizontal: false, vertical: true)
             HStack {
-                Button("Apply \(model.fixPlans.filter(\.ready).count) update\(model.fixPlans.filter(\.ready).count == 1 ? "" : "s")") { Task { await model.applyFixes() } }
-                    .buttonStyle(.primary).disabled(!model.fixPlans.contains(where: \.ready))
+                let readyCount = model.fixPlans.filter(\.ready).count
+                Button("Apply \(readyCount) update\(readyCount == 1 ? "" : "s")") { Task { await model.applyFixes() } }
+                    .buttonStyle(.primary).disabled(readyCount == 0)
                 Button("Cancel") { model.cancelFixPlan() }.buttonStyle(.quiet)
             }
         }

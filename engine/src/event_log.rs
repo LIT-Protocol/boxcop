@@ -1,15 +1,13 @@
 //! Small, bounded, durable JSON log of blocked actions, updated atomically under flock.
 
 use crate::fs_util::{
-    atomic_write, flock_exclusive, now_iso_utc_z_secs, private_directory, random_hex,
+    atomic_write, flock_exclusive, now_iso_utc_z_secs, open_lock_file, private_directory,
+    random_hex,
 };
 use crate::json_util::canonical;
 use serde_json::{Map, Value};
-use std::ffi::CString;
 use std::fs::File;
 use std::io::Read;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 pub const LIMIT: usize = 200;
@@ -85,20 +83,8 @@ impl EventLog {
             .and_then(|s| s.to_str())
             .unwrap_or("log");
         let lock_path = parent.join(format!("{fname}.lock"));
-        let c_lock = CString::new(lock_path.as_os_str().as_bytes())
-            .map_err(|_| "invalid lock path".to_string())?;
-        let raw = unsafe {
-            libc::open(
-                c_lock.as_ptr(),
-                libc::O_CREAT | libc::O_RDWR | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                0o600 as libc::c_uint,
-            )
-        };
-        if raw < 0 {
-            return Err(std::io::Error::last_os_error().to_string());
-        }
-        let lock_fd = unsafe { OwnedFd::from_raw_fd(raw) };
-        flock_exclusive(lock_fd.as_raw_fd(), false).map_err(|e| e.to_string())?;
+        let lock_file = open_lock_file(&lock_path).map_err(|e| e.to_string())?;
+        flock_exclusive(&lock_file, false).map_err(|e| e.to_string())?;
 
         let mut rows = self.read();
         let start = rows.len().saturating_sub(20);

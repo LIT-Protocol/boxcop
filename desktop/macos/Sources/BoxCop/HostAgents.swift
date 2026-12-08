@@ -23,7 +23,7 @@ enum HostAgents {
             exit(2)
         }
         guard let output = EngineTools.run(engineArguments(arguments), timeout: 10) else { exit(1) }
-        FileHandle.standardOutput.write(output)
+        try? FileHandle.standardOutput.write(contentsOf: output)
         exit(0)
     }
     struct Action: Identifiable {

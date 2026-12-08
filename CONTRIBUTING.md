@@ -13,10 +13,12 @@ or send a pull request that fixes it.
 
 - A false block or a missed threat you ran into. Reproduce it with an inert
   fixture and add it as a test.
-- Any line in the "Current limits" column of the [README](README.md), or under
-  "Open findings" in the [security audit](docs/security-audit.md).
+- Any item under "Things that need improvement and suggested contributions" in
+  the [README](README.md), or under "Open findings" in the
+  [security audit](docs/security-audit.md).
 - Coverage for a package manager or agent BoxCop does not handle yet (pip, uv,
-  pnpm, Yarn, Bun). See the [roadmap](docs/roadmap.md).
+  pnpm, Yarn, Bun). See the [roadmap](docs/roadmap.md) and
+  [threat model](docs/threat-model.md).
 - Performance: anything on the path of an install or a network flow.
 - Documentation that was unclear when you first read it.
 

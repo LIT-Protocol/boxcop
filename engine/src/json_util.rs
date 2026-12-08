@@ -7,8 +7,7 @@ use std::fmt::{self, Write as _};
 const MAX_DEPTH: usize = 128;
 
 /// Serialize a JSON value deterministically: sorted object keys, compact separators,
-/// ASCII-only escaping (matching Python's `json.dumps(..., sort_keys=True,
-/// separators=(',', ':'), ensure_ascii=True, allow_nan=False)`).
+/// ASCII-only escaping, and no NaN/Infinity values.
 pub fn canonical(value: &Value) -> Result<Vec<u8>, String> {
     let mut out = String::new();
     write_canonical(value, &mut out, 0)?;
@@ -41,7 +40,7 @@ fn write_canonical(value: &Value, out: &mut String, depth: usize) -> Result<(), 
                     return Err("Nonfinite JSON number".into());
                 }
             }
-            out.push_str(&n.to_string());
+            let _ = write!(out, "{n}");
         }
         Value::String(s) => write_ascii_string(s, out),
         Value::Array(arr) => {
@@ -56,15 +55,16 @@ fn write_canonical(value: &Value, out: &mut String, depth: usize) -> Result<(), 
         }
         Value::Object(map) => {
             out.push('{');
-            let mut keys: Vec<&String> = map.keys().collect();
-            keys.sort();
-            for (i, k) in keys.iter().enumerate() {
+            let mut entries: Vec<(&str, &Value)> =
+                map.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            entries.sort_unstable_by_key(|(k, _)| *k);
+            for (i, (k, v)) in entries.into_iter().enumerate() {
                 if i > 0 {
                     out.push(',');
                 }
                 write_ascii_string(k, out);
                 out.push(':');
-                write_canonical(&map[*k], out, depth + 1)?;
+                write_canonical(v, out, depth + 1)?;
             }
             out.push('}');
         }
@@ -72,8 +72,7 @@ fn write_canonical(value: &Value, out: &mut String, depth: usize) -> Result<(), 
     Ok(())
 }
 
-/// Pretty-print JSON with 2-space indent and ASCII escaping (matching Python's
-/// `json.dumps(val, indent=2, ensure_ascii=True)`).
+/// Pretty-print JSON with 2-space indentation, sorted keys, and ASCII escaping.
 pub fn pretty_ascii(value: &Value) -> Result<String, String> {
     let mut out = String::new();
     write_pretty(value, &mut out, 0)?;
@@ -94,7 +93,7 @@ fn write_pretty(value: &Value, out: &mut String, indent: usize) -> Result<(), St
                     return Err("Nonfinite JSON number".into());
                 }
             }
-            out.push_str(&n.to_string());
+            let _ = write!(out, "{n}");
         }
         Value::String(s) => write_ascii_string(s, out),
         Value::Array(arr) => {
@@ -126,9 +125,10 @@ fn write_pretty(value: &Value, out: &mut String, indent: usize) -> Result<(), St
             }
             out.push_str("{\n");
             let child = indent + 2;
-            let mut keys: Vec<&String> = map.keys().collect();
-            keys.sort();
-            for (i, k) in keys.iter().enumerate() {
+            let mut entries: Vec<(&str, &Value)> =
+                map.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            entries.sort_unstable_by_key(|(k, _)| *k);
+            for (i, (k, v)) in entries.into_iter().enumerate() {
                 if i > 0 {
                     out.push_str(",\n");
                 }
@@ -137,7 +137,7 @@ fn write_pretty(value: &Value, out: &mut String, indent: usize) -> Result<(), St
                 }
                 write_ascii_string(k, out);
                 out.push_str(": ");
-                write_pretty(&map[*k], out, child)?;
+                write_pretty(v, out, child)?;
             }
             out.push('\n');
             for _ in 0..indent {
@@ -293,18 +293,7 @@ impl<'de> Visitor<'de> for StrictVisitor {
 
 /// Check that a JSON value is an exact integer (not a float or bool).
 pub fn as_exact_i64(val: &Value) -> Option<i64> {
-    match val {
-        Value::Number(n) => {
-            if n.is_i64() {
-                n.as_i64()
-            } else if n.is_u64() {
-                n.as_u64().and_then(|u| i64::try_from(u).ok())
-            } else {
-                None
-            }
-        }
-        _ => None,
-    }
+    val.as_i64()
 }
 
 #[cfg(test)]

@@ -158,9 +158,10 @@ fn literal_assignment(text: &str, m: regex::Match<'_>) -> bool {
     }
     if let Some(caps) = BEARER_REFERENCE.captures(matched) {
         if m.start() > 0 {
-            let quote = caps.get(1).unwrap().as_str();
-            if text[..m.start()].ends_with(quote) {
-                return false;
+            if let Some(quote) = caps.get(1).map(|g| g.as_str()) {
+                if text[..m.start()].ends_with(quote) {
+                    return false;
+                }
             }
         }
     }

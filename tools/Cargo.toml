@@ -33,14 +33,15 @@ csv.workspace = true
 ed25519-dalek.workspace = true
 flate2.workspace = true
 hex.workspace = true
-libc.workspace = true
 rand.workspace = true
 regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
-thiserror.workspace = true
 ureq.workspace = true
 url.workspace = true
 zip.workspace = true
+
+[lints]
+workspace = true

@@ -220,9 +220,7 @@ impl NpmSemVer {
             prerelease,
         })
     }
-}
 
-impl NpmSemVer {
     fn is_zero(&self) -> bool {
         self.prerelease.is_empty()
             && [&self.major, &self.minor, &self.patch]
@@ -660,10 +658,10 @@ pub enum Selectors {
 }
 
 impl Selectors {
-    fn from_vec(mut v: Vec<Selector>) -> Self {
+    fn from_vec(v: Vec<Selector>) -> Self {
         match v.len() {
             0 => Self::Empty,
-            1 => Self::One(v.pop().unwrap()),
+            1 => v.into_iter().next().map_or(Self::Empty, Self::One),
             _ => Self::Many(v.into_boxed_slice()),
         }
     }
@@ -1240,13 +1238,19 @@ impl<'de> Deserialize<'de> for RawSelector {
                 if has_unknown {
                     return Err(val_err("Unsupported selector"));
                 }
-                match kind.as_deref() {
-                    Some("all") if key_count == 1 => Ok(RawSelector::All),
-                    Some("exact") if key_count == 2 && versions.is_some() => {
-                        let arr = versions
-                            .unwrap()
+                match (
+                    kind.as_deref(),
+                    key_count,
+                    versions,
+                    value,
+                    introduced,
+                    end,
+                    inclusive,
+                ) {
+                    (Some("all"), 1, _, _, _, _, _) => Ok(RawSelector::All),
+                    (Some("exact"), 2, Some(versions_val), _, _, _, _) => {
+                        let arr = versions_val
                             .as_array()
-                            .cloned()
                             .ok_or_else(|| val_err("Empty exact selector"))?;
                         if arr.is_empty() {
                             return Err(val_err("Empty exact selector"));
@@ -1258,33 +1262,26 @@ impl<'de> Deserialize<'de> for RawSelector {
                         }
                         Ok(RawSelector::Exact(out))
                     }
-                    Some("range") if key_count == 2 && value.is_some() => {
-                        let s = value
-                            .unwrap()
+                    (Some("range"), 2, _, Some(range_val), _, _, _) => {
+                        let s = range_val
                             .as_str()
                             .ok_or_else(|| val_err("Invalid version range"))?
                             .to_string()
                             .into_boxed_str();
                         Ok(RawSelector::Range(s))
                     }
-                    Some("interval")
-                        if key_count == 4
-                            && introduced.is_some()
-                            && end.is_some()
-                            && inclusive.is_some() =>
-                    {
-                        let intro_s = match introduced.unwrap() {
+                    (Some("interval"), 4, _, _, Some(intro_val), Some(end_val), Some(inc_val)) => {
+                        let intro_s = match intro_val {
                             Value::Null => None,
                             Value::String(s) => Some(s.into_boxed_str()),
                             _ => return Err(val_err("Invalid interval")),
                         };
-                        let end_s = match end.unwrap() {
+                        let end_s = match end_val {
                             Value::Null => None,
                             Value::String(s) => Some(s.into_boxed_str()),
                             _ => return Err(val_err("Invalid interval")),
                         };
-                        let inc = inclusive
-                            .unwrap()
+                        let inc = inc_val
                             .as_bool()
                             .ok_or_else(|| val_err("Invalid interval"))?;
                         Ok(RawSelector::Interval {
@@ -1416,15 +1413,13 @@ impl<'de> Deserialize<'de> for StreamingPolicyRecord {
                     .ok_or_else(|| val_err("Invalid package or source"))?;
                 let eco_kind = EcosystemKind::parse(eco_str)
                     .ok_or_else(|| val_err("Unsupported ecosystem"))?;
-                let name_str = name
-                    .as_deref()
-                    .ok_or_else(|| val_err("Invalid package or source"))?;
+                let name_owned = name.ok_or_else(|| val_err("Invalid package or source"))?;
                 let src_str = source
                     .as_deref()
                     .ok_or_else(|| val_err("Invalid package or source"))?;
                 let src_kind = SourceKind::parse(src_str)
                     .ok_or_else(|| val_err("Invalid package or source"))?;
-                if package_name(eco_str, name_str).map_err(val_err)? != name_str {
+                if package_name(eco_str, &name_owned).map_err(val_err)? != name_owned {
                     return Err(val_err("Invalid package or source"));
                 }
                 let disp_str = disposition
@@ -1432,8 +1427,7 @@ impl<'de> Deserialize<'de> for StreamingPolicyRecord {
                     .ok_or_else(|| val_err("Invalid disposition or identity"))?;
                 let disp_kind = DispositionKind::parse(disp_str)
                     .ok_or_else(|| val_err("Invalid disposition or identity"))?;
-                let id_str = id
-                    .as_deref()
+                let id_owned = id
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| val_err("Invalid disposition or identity"))?;
                 let lic_str = license.as_deref().unwrap_or("");
@@ -1456,13 +1450,13 @@ impl<'de> Deserialize<'de> for StreamingPolicyRecord {
                     return Err(val_err("A blocking report needs a selector"));
                 }
 
-                let url_enc = RecordUrl::encode(src_kind, id_str, url_str);
-                let alias_enc = RecordAliases::encode(id_str, aliases);
+                let url_enc = RecordUrl::encode(src_kind, &id_owned, url_str);
+                let alias_enc = RecordAliases::encode(&id_owned, aliases);
                 Ok(StreamingPolicyRecord(PolicyRecord {
                     source: src_kind,
-                    id: id.unwrap().into_boxed_str(),
+                    id: id_owned.into_boxed_str(),
                     ecosystem: eco_kind,
-                    name: name.unwrap().into_boxed_str(),
+                    name: name_owned.into_boxed_str(),
                     selectors: Selectors::from_vec(valid_sels),
                     disposition: disp_kind,
                     withdrawn,
@@ -2079,16 +2073,17 @@ pub fn osv_records(
                             }
                         }
                         if opened {
-                            let key = ev_obj.keys().next().unwrap().as_str();
-                            if matches!(key, "fixed" | "last_affected" | "limit") {
-                                selectors.push(json!({
-                                    "kind": "interval",
-                                    "introduced": start.take().unwrap_or(Value::Null),
-                                    "end": ev_obj[key],
-                                    "inclusive": key == "last_affected",
-                                }));
-                                opened = false;
-                                continue;
+                            if let Some(key) = ev_obj.keys().next().map(String::as_str) {
+                                if matches!(key, "fixed" | "last_affected" | "limit") {
+                                    selectors.push(json!({
+                                        "kind": "interval",
+                                        "introduced": start.take().unwrap_or(Value::Null),
+                                        "end": ev_obj[key],
+                                        "inclusive": key == "last_affected",
+                                    }));
+                                    opened = false;
+                                    continue;
+                                }
                             }
                         }
                         unsupported = true;
@@ -2296,10 +2291,9 @@ pub fn build_payload(
                 }
             }
             if row["disposition"].as_str() == Some("review") {
-                previous
-                    .as_object_mut()
-                    .unwrap()
-                    .insert("disposition".into(), Value::String("review".into()));
+                if let Some(obj) = previous.as_object_mut() {
+                    obj.insert("disposition".into(), Value::String("review".into()));
+                }
             }
         } else {
             grouped.insert(key, row);

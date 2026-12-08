@@ -7,8 +7,8 @@ build evidence are uploaded as the `BoxCop-limited-development-arm64` artifact.
 
 Only the manual [Release BoxCop workflow](releasing.md) signs. This page describes
 how it handles the credentials. The secrets themselves are listed in
-[releasing.md](releasing.md#required-secrets). They are not configured yet; until
-they are, the workflow stops at its first step and names what is missing.
+[releasing.md](releasing.md#required-secrets); if any required secret is missing,
+the workflow stops at its first step and names what is missing.
 
 ## What `ci_signing.py` does
 

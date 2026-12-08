@@ -302,10 +302,9 @@ pub fn compact(context: &Value) -> (Value, BTreeMap<String, String>) {
                     .unwrap_or(false)
             })
         });
-    result
-        .as_object_mut()
-        .unwrap()
-        .insert("modelInputTruncated".into(), Value::Bool(any_truncated));
+    if let Some(obj) = result.as_object_mut() {
+        obj.insert("modelInputTruncated".into(), Value::Bool(any_truncated));
+    }
     let aliases: BTreeMap<String, String> =
         events.into_iter().map(|e| (e.reference, e.id)).collect();
     (result, aliases)
@@ -490,7 +489,13 @@ impl WorkflowModel for LocalWorkflowModel {
     }
 }
 
-type PendingJob = (u64, String, Value, Value, BTreeMap<String, String>);
+struct PendingJob {
+    generation: u64,
+    key: String,
+    context: Value,
+    packet: Value,
+    aliases: BTreeMap<String, String>,
+}
 
 struct JudgeState {
     model: Arc<dyn WorkflowModel>,
@@ -551,7 +556,7 @@ impl WorkflowJudge {
 
     pub fn clear(&self) {
         let (lock, cv) = &*self.inner;
-        let mut st = lock.lock().unwrap();
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
         Self::clear_locked(&mut st);
         cv.notify_all();
     }
@@ -572,7 +577,7 @@ impl WorkflowJudge {
     pub fn close(&self) {
         let (lock, cv) = &*self.inner;
         let model = {
-            let mut st = lock.lock().unwrap();
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
             Self::clear_locked(&mut st);
             st.closed = true;
             cv.notify_all();
@@ -586,7 +591,7 @@ impl WorkflowJudge {
         let key_value = json!([context["sessionID"], packet, aliases]);
         let key = hex::encode(Sha256::digest(canonical(&key_value).unwrap_or_default()));
         let (lock, cv) = &*self.inner;
-        let mut st = lock.lock().unwrap();
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
         if st.closed {
             return;
         }
@@ -614,8 +619,14 @@ impl WorkflowJudge {
             st.pending = None;
             return;
         }
-        let gen = st.generation;
-        st.pending = Some((gen, key, context.clone(), packet, aliases));
+        let generation = st.generation;
+        st.pending = Some(PendingJob {
+            generation,
+            key,
+            context: context.clone(),
+            packet,
+            aliases,
+        });
         if !st.worker_started {
             st.worker_started = true;
             let inner = self.inner.clone();
@@ -630,20 +641,33 @@ impl WorkflowJudge {
     }
 
     pub fn has_pending(&self) -> bool {
-        self.inner.0.lock().unwrap().pending.is_some()
+        self.inner
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pending
+            .is_some()
     }
 
     pub fn worker_started(&self) -> bool {
-        self.inner.0.lock().unwrap().worker_started
+        self.inner
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .worker_started
     }
 
     pub fn expire_completed_for_test(&self, delta: f64) {
-        self.inner.0.lock().unwrap().completed -= delta;
+        self.inner
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .completed -= delta;
     }
 
     pub fn status(&self) -> Value {
         let usage = self.usage.snapshot();
-        let st = self.inner.0.lock().unwrap();
+        let st = self.inner.0.lock().unwrap_or_else(|e| e.into_inner());
         let mut base = Map::new();
         base.insert("state".into(), Value::String(st.state.clone()));
         base.insert("model".into(), Value::String(MODEL.to_string()));
@@ -652,9 +676,13 @@ impl WorkflowJudge {
             Value::String(PROMPT_VERSION.to_string()),
         );
         base.insert("advisoryOnly".into(), Value::Bool(true));
-        base.insert("modelUsage".into(), serde_json::to_value(usage).unwrap());
+        if let Ok(val) = serde_json::to_value(usage) {
+            base.insert("modelUsage".into(), val);
+        }
         if let Some(setup) = st.model.setup_status() {
-            base.insert("setup".into(), serde_json::to_value(setup).unwrap());
+            if let Ok(val) = serde_json::to_value(setup) {
+                base.insert("setup".into(), val);
+            }
         }
         if let Some(ref result) = st.result {
             if (self.clock)() - st.completed < self.ttl {
@@ -681,28 +709,28 @@ impl WorkflowJudge {
         let (lock, cv) = &*inner;
         loop {
             let (mut job, model) = {
-                let mut st = lock.lock().unwrap();
-                loop {
+                let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                let job = loop {
                     if st.closed {
                         return;
                     }
                     let delay = interval - (clock() - st.last_started);
                     if st.pending.is_some() && delay <= 0.0 {
-                        break;
+                        if let Some(job) = st.pending.take() {
+                            break job;
+                        }
                     }
                     if st.pending.is_some() {
                         let wait_dur = Duration::from_secs_f64(delay.max(0.01));
-                        let (guard, _) = cv.wait_timeout(st, wait_dur).unwrap();
+                        let (guard, _) = cv
+                            .wait_timeout(st, wait_dur)
+                            .unwrap_or_else(|e| e.into_inner());
                         st = guard;
                     } else {
-                        st = cv.wait(st).unwrap();
+                        st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
                     }
-                }
-                if st.closed {
-                    return;
-                }
-                let job = st.pending.take().unwrap();
-                st.active = Some((job.0, job.1.clone()));
+                };
+                st.active = Some((job.generation, job.key.clone()));
                 st.last_started = clock();
                 st.state = "reviewing".to_string();
                 let model = st.model.clone();
@@ -713,37 +741,36 @@ impl WorkflowJudge {
             let outcome: Result<Value, ModelCallError> = (|| {
                 model.prepare()?;
                 {
-                    let mut st = lock.lock().unwrap();
-                    if st.closed || job.0 != st.generation {
+                    let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if st.closed || job.generation != st.generation {
                         st.active = None;
                         return Err(ModelCallError::Other("superseded".into()));
                     }
                     if let Some(newer) = st.pending.take() {
                         job = newer;
-                        st.active = Some((job.0, job.1.clone()));
+                        st.active = Some((job.generation, job.key.clone()));
                     }
                 }
                 let _ = usage.record(QWEN_BACKEND, "attempts");
                 attempted = true;
-                let raw = model.invoke(&job.3)?;
-                let mut validated = validate_result(&raw, &job.4).map_err(ModelCallError::Other)?;
-                let evidence_ids: Vec<String> = job.4.values().cloned().collect();
-                let incomplete = job.3["modelInputTruncated"].as_bool().unwrap_or(false)
-                    || job.3["omittedEvents"].as_i64().unwrap_or(0) > 0
-                    || job.3["timelineDropped"].as_i64().unwrap_or(0) > 0
-                    || !job.3["issues"]
+                let raw = model.invoke(&job.packet)?;
+                let mut validated =
+                    validate_result(&raw, &job.aliases).map_err(ModelCallError::Other)?;
+                let evidence_ids: Vec<String> = job.aliases.values().cloned().collect();
+                let incomplete = job.packet["modelInputTruncated"].as_bool().unwrap_or(false)
+                    || job.packet["omittedEvents"].as_i64().unwrap_or(0) > 0
+                    || job.packet["timelineDropped"].as_i64().unwrap_or(0) > 0
+                    || job.packet["issues"]
                         .as_array()
-                        .map(|a| a.is_empty())
-                        .unwrap_or(true)
-                    || job.3["sources"]
+                        .is_some_and(|a| !a.is_empty())
+                    || job.packet["sources"]
                         .as_array()
-                        .map(|a| a.iter().any(|s| s["state"].as_str() != Some("active")))
-                        .unwrap_or(false);
+                        .is_some_and(|a| a.iter().any(|s| s["state"].as_str() != Some("active")));
                 if let Some(obj) = validated.as_object_mut() {
-                    obj.insert("snapshotID".into(), Value::String(job.1.clone()));
-                    obj.insert("contextID".into(), job.2["contextID"].clone());
-                    obj.insert("revision".into(), job.2["revision"].clone());
-                    obj.insert("observedAt".into(), job.2["generatedAt"].clone());
+                    obj.insert("snapshotID".into(), Value::String(job.key.clone()));
+                    obj.insert("contextID".into(), job.context["contextID"].clone());
+                    obj.insert("revision".into(), job.context["revision"].clone());
+                    obj.insert("observedAt".into(), job.context["generatedAt"].clone());
                     obj.insert("evidenceEventIDs".into(), json!(evidence_ids));
                     obj.insert("incomplete".into(), Value::Bool(incomplete));
                 }
@@ -769,8 +796,8 @@ impl WorkflowJudge {
                     }
                     // If superseded during prepare, just loop without overwriting state.
                     if !attempted {
-                        let st = lock.lock().unwrap();
-                        if st.closed || job.0 != st.generation {
+                        let st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        if st.closed || job.generation != st.generation {
                             continue;
                         }
                     }
@@ -778,9 +805,9 @@ impl WorkflowJudge {
                 }
             };
 
-            let mut st = lock.lock().unwrap();
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
             st.active = None;
-            if job.0 == st.generation && !st.closed {
+            if job.generation == st.generation && !st.closed {
                 st.result = result;
                 st.completed = clock();
                 st.state = next_state;

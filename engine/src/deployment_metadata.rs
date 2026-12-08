@@ -6,7 +6,7 @@ use regex::Regex;
 use saphyr_parser::{Event, Parser, ScalarStyle, Tag};
 use serde_json::{Map, Value};
 use std::collections::{BTreeSet, HashMap};
-use std::os::fd::RawFd;
+use std::os::fd::BorrowedFd;
 use std::path::Path;
 use std::sync::LazyLock;
 
@@ -354,7 +354,12 @@ fn collect_containers(
     Ok(())
 }
 
-fn inspect_manifests(scan: &mut Scan, fd: RawFd, path: &Path, name: &str) -> Result<(), String> {
+fn inspect_manifests(
+    scan: &mut Scan,
+    fd: BorrowedFd<'_>,
+    path: &Path,
+    name: &str,
+) -> Result<(), String> {
     let (data, info) = scan.read(fd, name, 262_144)?;
     let text = std::str::from_utf8(&data).map_err(|_| "invalid utf-8".to_string())?;
     let docs = parse_bounded_yaml(text)?;
@@ -390,7 +395,12 @@ fn inspect_manifests(scan: &mut Scan, fd: RawFd, path: &Path, name: &str) -> Res
     Ok(())
 }
 
-fn inspect_go_mod(scan: &mut Scan, fd: RawFd, path: &Path, name: &str) -> Result<(), String> {
+fn inspect_go_mod(
+    scan: &mut Scan,
+    fd: BorrowedFd<'_>,
+    path: &Path,
+    name: &str,
+) -> Result<(), String> {
     let (data, info) = scan.read(fd, name, 262_144)?;
     let text = std::str::from_utf8(&data).map_err(|_| "invalid utf-8".to_string())?;
     let mut pending: HashMap<String, String> = HashMap::new();
@@ -481,7 +491,12 @@ fn inspect_go_mod(scan: &mut Scan, fd: RawFd, path: &Path, name: &str) -> Result
     Ok(())
 }
 
-pub fn inspect(scan: &mut Scan, fd: RawFd, path: &Path, name: &str) -> Result<bool, String> {
+pub fn inspect(
+    scan: &mut Scan,
+    fd: BorrowedFd<'_>,
+    path: &Path,
+    name: &str,
+) -> Result<bool, String> {
     if name == "go.mod" {
         inspect_go_mod(scan, fd, path, name)?;
         return Ok(true);

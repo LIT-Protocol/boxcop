@@ -2,24 +2,22 @@
 //! evidence stays on authenticated loopback.
 
 use crate::fs_util::{
-    current_uid, flock_exclusive, fstat_fd, is_reg, is_symlink, lstat_path, private_directory,
-    random_urlsafe, stat_ctime_ns, stat_mtime_ns,
+    clear_cloexec, create_private_new, current_uid, disk_free_bytes, flock_exclusive, fstat_fd,
+    lstat_path, open_lock_file, private_directory, random_urlsafe,
 };
 use crate::model_files::{model_directory, try_lock, INSTALL_LOCK, RUNTIME_LOCK, SERVER_LOCK};
+use rustix::process::{kill_process, Pid, Signal};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::ffi::CString;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::net::TcpListener;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
-use std::os::unix::process::CommandExt;
+use std::os::fd::OwnedFd;
+use std::os::unix::fs::{FileExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 pub const MODEL: &str = "Qwen3.5-4B-Q4_K_M";
@@ -68,14 +66,7 @@ pub struct InferenceStatus {
 pub type DiskUsageFn = Arc<dyn Fn(&Path) -> Result<u64, std::io::Error> + Send + Sync>;
 
 fn default_disk_free(path: &Path) -> Result<u64, std::io::Error> {
-    let c_path = CString::new(path.as_os_str().as_bytes())
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in path"))?;
-    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
-    let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) };
-    if rc < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok((stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64))
+    disk_free_bytes(path)
 }
 
 fn gigabytes(count: u64) -> String {
@@ -94,11 +85,11 @@ struct FileIdentity {
 fn file_identity(path: &Path) -> Result<FileIdentity, std::io::Error> {
     let info = lstat_path(path)?;
     Ok(FileIdentity {
-        dev: info.st_dev as u64,
-        ino: info.st_ino as u64,
-        size: info.st_size as i64,
-        mtime_ns: stat_mtime_ns(&info),
-        ctime_ns: stat_ctime_ns(&info),
+        dev: info.dev,
+        ino: info.ino,
+        size: info.size,
+        mtime_ns: info.mtime_ns,
+        ctime_ns: info.ctime_ns,
     })
 }
 
@@ -171,20 +162,24 @@ impl LocalInference {
         }
     }
 
+    fn lock_inner(&self) -> MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     pub fn with_model_spec(mut self, sha256: String, bytes: u64, url: String) -> Self {
         self.model_sha256 = sha256;
         self.model_bytes = bytes;
         self.model_url = url;
-        self.inner.lock().unwrap().status.total_bytes = bytes;
+        self.lock_inner().status.total_bytes = bytes;
         self
     }
 
     pub fn status(&self) -> InferenceStatus {
-        self.inner.lock().unwrap().status.clone()
+        self.lock_inner().status.clone()
     }
 
     fn set_status(&self, state: &str, downloaded: u64, message: Option<String>) {
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = self.lock_inner();
         guard.status = InferenceStatus {
             state: state.to_string(),
             downloaded_bytes: downloaded,
@@ -194,7 +189,7 @@ impl LocalInference {
     }
 
     fn check_open(&self) -> Result<(), InferenceError> {
-        if self.inner.lock().unwrap().closed {
+        if self.lock_inner().closed {
             Err(InferenceError::Runtime("Inference stopped".into()))
         } else {
             Ok(())
@@ -202,16 +197,19 @@ impl LocalInference {
     }
 
     fn wait_or_closed(&self, dur: Duration) -> bool {
-        let guard = self.inner.lock().unwrap();
+        let guard = self.lock_inner();
         if guard.closed {
             return true;
         }
-        let (guard, _) = self.closed_cv.wait_timeout(guard, dur).unwrap();
+        let (guard, _) = self
+            .closed_cv
+            .wait_timeout(guard, dur)
+            .unwrap_or_else(|e| e.into_inner());
         guard.closed
     }
 
     pub fn close(&self) {
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = self.lock_inner();
         guard.closed = true;
         self.closed_cv.notify_all();
         if let Some(mut child) = guard.download.take() {
@@ -226,7 +224,7 @@ impl LocalInference {
     }
 
     fn release_lock(&self) {
-        self.inner.lock().unwrap().runtime_lock = None;
+        self.lock_inner().runtime_lock = None;
     }
 
     fn stop_orphan(&self) {
@@ -261,8 +259,8 @@ impl LocalInference {
             .and_then(|s| s.to_str())
             .unwrap_or("");
         if uid == current_uid() && !exe_name.is_empty() && comm_name == exe_name {
-            unsafe {
-                libc::kill(pid, libc::SIGKILL);
+            if let Some(target_pid) = Pid::from_raw(pid) {
+                let _ = kill_process(target_pid, Signal::KILL);
             }
         }
     }
@@ -270,7 +268,7 @@ impl LocalInference {
     pub fn claim(&self) -> Result<OwnedFd, InferenceError> {
         private_directory(&self.directory).map_err(|e| InferenceError::Io(e.to_string()))?;
         {
-            let mut guard = self.inner.lock().unwrap();
+            let mut guard = self.lock_inner();
             if guard.closed {
                 return Err(InferenceError::Runtime("Inference stopped".into()));
             }
@@ -284,29 +282,31 @@ impl LocalInference {
             }
         }
         let server_lock_path = self.directory.join(SERVER_LOCK);
-        let mut fd = try_lock(&server_lock_path).map_err(|e| InferenceError::Io(e.to_string()))?;
-        if fd.is_none() {
-            self.stop_orphan();
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while fd.is_none() && Instant::now() < deadline {
-                if self.wait_or_closed(Duration::from_millis(100)) {
-                    return Err(InferenceError::Runtime("Inference stopped".into()));
-                }
-                fd = try_lock(&server_lock_path).map_err(|e| InferenceError::Io(e.to_string()))?;
+        if let Some(fd) =
+            try_lock(&server_lock_path).map_err(|e| InferenceError::Io(e.to_string()))?
+        {
+            return Ok(fd);
+        }
+        self.stop_orphan();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if self.wait_or_closed(Duration::from_millis(100)) {
+                return Err(InferenceError::Runtime("Inference stopped".into()));
             }
-            if fd.is_none() {
-                return Err(InferenceError::Setup(BUSY.to_string()));
+            if let Some(fd) =
+                try_lock(&server_lock_path).map_err(|e| InferenceError::Io(e.to_string()))?
+            {
+                return Ok(fd);
             }
         }
-        Ok(fd.unwrap())
+        Err(InferenceError::Setup(BUSY.to_string()))
     }
 
     fn is_valid_model(&self, path: &Path) -> Result<bool, InferenceError> {
         let Ok(st) = lstat_path(path) else {
             return Ok(false);
         };
-        if is_symlink(st.st_mode) || !is_reg(st.st_mode) || (st.st_size as u64) != self.model_bytes
-        {
+        if st.is_symlink() || !st.is_reg() || (st.size as u64) != self.model_bytes {
             return Ok(false);
         }
         self.set_status("verifying", 0, None);
@@ -331,7 +331,7 @@ impl LocalInference {
         let mut cur = Some(self.directory.as_path());
         while let Some(p) = cur {
             if let Ok(st) = lstat_path(p) {
-                if is_symlink(st.st_mode) {
+                if st.is_symlink() {
                     return Err(InferenceError::Runtime("Invalid model directory".into()));
                 }
             }
@@ -342,7 +342,7 @@ impl LocalInference {
 
         let target = self.directory.join(format!("{}.gguf", self.model_sha256));
         {
-            let verified = self.inner.lock().unwrap().verified.clone();
+            let verified = self.lock_inner().verified.clone();
             if let Some(id) = verified {
                 if let Ok(cur_id) = file_identity(&target) {
                     if cur_id == id {
@@ -353,23 +353,10 @@ impl LocalInference {
         }
 
         let install_lock_path = self.directory.join(INSTALL_LOCK);
-        let c_lock = CString::new(install_lock_path.as_os_str().as_bytes())
-            .map_err(|_| InferenceError::Runtime("Invalid lock path".into()))?;
-        let raw_fd = unsafe {
-            libc::open(
-                c_lock.as_ptr(),
-                libc::O_CREAT | libc::O_RDWR | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                0o600 as libc::c_uint,
-            )
-        };
-        if raw_fd < 0 {
-            return Err(InferenceError::Io(
-                std::io::Error::last_os_error().to_string(),
-            ));
-        }
-        let _lock_fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+        let lock_file =
+            open_lock_file(&install_lock_path).map_err(|e| InferenceError::Io(e.to_string()))?;
         loop {
-            match flock_exclusive(_lock_fd.as_raw_fd(), true) {
+            match flock_exclusive(&lock_file, true) {
                 Ok(()) => break,
                 Err(_) => {
                     self.set_status("waiting_for_download", 0, None);
@@ -398,7 +385,7 @@ impl LocalInference {
             self.set_status("downloading", 0, None);
             let download_res = self.download_to_partial(&partial, &target);
             {
-                let mut guard = self.inner.lock().unwrap();
+                let mut guard = self.lock_inner();
                 if let Some(mut child) = guard.download.take() {
                     let _ = child.kill();
                     let _ = child.wait();
@@ -409,13 +396,13 @@ impl LocalInference {
         }
 
         let id = file_identity(&target).map_err(|e| InferenceError::Io(e.to_string()))?;
-        self.inner.lock().unwrap().verified = Some(id);
+        self.lock_inner().verified = Some(id);
         Ok(target)
     }
 
     fn download_to_partial(&self, partial: &Path, target: &Path) -> Result<(), InferenceError> {
         let mut child = {
-            let mut guard = self.inner.lock().unwrap();
+            let mut guard = self.lock_inner();
             if guard.closed {
                 return Err(InferenceError::Runtime("Inference stopped".into()));
             }
@@ -451,23 +438,14 @@ impl LocalInference {
             .stdout
             .take()
             .ok_or_else(|| InferenceError::Setup(DOWNLOAD_FAILED.into()))?;
-        let c_part = CString::new(partial.as_os_str().as_bytes())
-            .map_err(|_| InferenceError::Runtime("Invalid partial path".into()))?;
-        let fd = unsafe {
-            libc::open(
-                c_part.as_ptr(),
-                libc::O_CREAT | libc::O_EXCL | libc::O_WRONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                0o600 as libc::c_uint,
-            )
+        let mut out = match create_private_new(partial, 0o600) {
+            Ok(f) => f,
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(InferenceError::Io(e.to_string()));
+            }
         };
-        if fd < 0 {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(InferenceError::Io(
-                std::io::Error::last_os_error().to_string(),
-            ));
-        }
-        let mut out = unsafe { File::from_raw_fd(fd) };
         let mut hasher = Sha256::new();
         let mut count: u64 = 0;
         let mut buf = vec![0u8; 1024 * 1024];
@@ -515,9 +493,7 @@ impl LocalInference {
         timeout_secs: u64,
     ) -> Result<Value, InferenceError> {
         let port = self
-            .inner
-            .lock()
-            .unwrap()
+            .lock_inner()
             .port
             .ok_or_else(|| InferenceError::Runtime("Inference server not started".into()))?;
         let url = format!("http://127.0.0.1:{port}{path}");
@@ -557,14 +533,14 @@ impl LocalInference {
 
     fn start_server(&self, model: &Path) -> Result<(), InferenceError> {
         {
-            let mut guard = self.inner.lock().unwrap();
+            let mut guard = self.lock_inner();
             if let Some(ref mut child) = guard.server {
                 if child.try_wait().ok().flatten().is_none() {
                     return Ok(());
                 }
             }
         }
-        let inherited = self.claim()?;
+        let inherited = File::from(self.claim()?);
         self.set_status("loading", 0, None);
         let port = {
             let listener =
@@ -574,16 +550,10 @@ impl LocalInference {
                 .map_err(|e| InferenceError::Io(e.to_string()))?
                 .port()
         };
-        self.inner.lock().unwrap().port = Some(port);
+        self.lock_inner().port = Some(port);
 
         // Clear CLOEXEC on `inherited` so llama-server keeps the server.lock flock open.
-        let inherited_raw = inherited.as_raw_fd();
-        unsafe {
-            let flags = libc::fcntl(inherited_raw, libc::F_GETFD);
-            if flags >= 0 {
-                libc::fcntl(inherited_raw, libc::F_SETFD, flags & !libc::FD_CLOEXEC);
-            }
-        }
+        let _ = clear_cloexec(&inherited);
 
         let mut cmd = Command::new(&self.executable);
         cmd.args([
@@ -629,35 +599,24 @@ impl LocalInference {
         }
         cmd.env("LLAMA_API_KEY", &self.key);
 
-        let child = {
-            let mut guard = self.inner.lock().unwrap();
+        {
+            let mut guard = self.lock_inner();
             if guard.closed {
                 return Err(InferenceError::Runtime("Inference stopped".into()));
             }
-            // SAFETY: pre_exec does nothing unsafe; inherited fd has CLOEXEC cleared.
-            let _ = unsafe { cmd.pre_exec(|| Ok(())) };
             let child = cmd.spawn().map_err(|e| InferenceError::Io(e.to_string()))?;
             let pid_bytes = child.id().to_string();
-            unsafe {
-                libc::ftruncate(inherited_raw, 0);
-                libc::pwrite(
-                    inherited_raw,
-                    pid_bytes.as_ptr() as *const libc::c_void,
-                    pid_bytes.len(),
-                    0,
-                );
-            }
+            let _ = inherited.set_len(0);
+            let _ = inherited.write_at(pid_bytes.as_bytes(), 0);
             guard.server = Some(child);
-            guard.server.as_ref().unwrap().id()
-        };
-        let _ = child;
+        }
         drop(inherited);
 
         let deadline = Instant::now() + Duration::from_secs(180);
         while Instant::now() < deadline {
             self.check_open()?;
             {
-                let mut guard = self.inner.lock().unwrap();
+                let mut guard = self.lock_inner();
                 if let Some(ref mut srv) = guard.server {
                     if srv.try_wait().ok().flatten().is_some() {
                         return Err(InferenceError::Runtime("Inference engine exited".into()));
@@ -674,7 +633,7 @@ impl LocalInference {
             }
         }
         {
-            let mut guard = self.inner.lock().unwrap();
+            let mut guard = self.lock_inner();
             if let Some(mut srv) = guard.server.take() {
                 let _ = srv.kill();
                 let _ = srv.wait();
@@ -685,7 +644,7 @@ impl LocalInference {
 
     pub fn prepare(&self) -> Result<(), InferenceError> {
         self.check_open()?;
-        if let Some(retry_at) = self.inner.lock().unwrap().retry_at {
+        if let Some(retry_at) = self.lock_inner().retry_at {
             if Instant::now() < retry_at {
                 return Err(InferenceError::Runtime("Inference retry pending".into()));
             }
@@ -752,7 +711,7 @@ impl LocalInference {
             _ => FAILED.to_string(),
         };
         self.set_status("error", 0, Some(msg));
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = self.lock_inner();
         guard.retry_at = Some(Instant::now() + Duration::from_secs(300));
         if let Some(mut srv) = guard.server.take() {
             let _ = srv.kill();
@@ -763,8 +722,6 @@ impl LocalInference {
     }
 
     pub fn verify_lock_fd_regular(fd: &OwnedFd) -> bool {
-        fstat_fd(fd.as_raw_fd())
-            .map(|st| is_reg(st.st_mode))
-            .unwrap_or(false)
+        fstat_fd(fd).map(|st| st.is_reg()).unwrap_or(false)
     }
 }

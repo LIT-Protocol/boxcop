@@ -6,13 +6,18 @@ public struct PackageRelease: Decodable, Sendable, Hashable {
     public static let ecosystems: Set<String> = ["npm", "PyPI"]
     /// The request envelope already uses `version` for the protocol number, so a request names the release version with this key.
     static let versionKey = "package_version"
-    public let ecosystem: String, package: String, version: String
+    public let ecosystem: String
+    public let package: String
+    public let version: String
     public init(ecosystem: String, package: String, version: String) {
-        self.ecosystem = ecosystem; self.package = package; self.version = version
+        self.ecosystem = ecosystem
+        self.package = package
+        self.version = version
     }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: WireKey.self)
-        ecosystem = try c.field("ecosystem"); package = try c.field("package")
+        ecosystem = try c.field("ecosystem")
+        package = try c.field("package")
         version = try c.decodeIfPresent(String.self, forKey: WireKey("version")) ?? c.field(Self.versionKey)
     }
     /// What a person would type: `name@1.2.3` for npm, `name==1.2.3` for PyPI.
@@ -53,14 +58,17 @@ public struct PackageProtectionStatus: Decodable, Sendable {
     }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        configured = try c.decode(Bool.self, forKey: .configured); routed = try c.decode(Bool.self, forKey: .routed)
-        active = try c.decode(Bool.self, forKey: .active); busy = try c.decode(Bool.self, forKey: .busy)
-        stale = try c.decode(Bool.self, forKey: .stale); summary = try c.decode(String.self, forKey: .summary)
+        configured = try c.decode(Bool.self, forKey: .configured)
+        routed = try c.decode(Bool.self, forKey: .routed)
+        active = try c.decode(Bool.self, forKey: .active)
+        busy = try c.decode(Bool.self, forKey: .busy)
+        stale = try c.decode(Bool.self, forKey: .stale)
+        summary = try c.decode(String.self, forKey: .summary)
         generatedAt = try c.decodeIfPresent(String.self, forKey: .generatedAt)
         updateError = try c.decodeIfPresent(String.self, forKey: .updateError)
-        let rows = (try? c.decodeIfPresent([LossyPackageException].self, forKey: .exceptions)) ?? nil
+        let rows = try? c.decodeIfPresent([LossyPackageException].self, forKey: .exceptions)
         exceptions = Array((rows ?? []).compactMap(\.value).prefix(200))
-        let refusal = ((try? c.decodeIfPresent(String.self, forKey: .exceptionError)) ?? nil)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let refusal = (try? c.decodeIfPresent(String.self, forKey: .exceptionError))?.trimmingCharacters(in: .whitespacesAndNewlines)
         exceptionError = refusal.flatMap { $0.isEmpty ? nil : String($0.prefix(300)) }
     }
 }
@@ -131,19 +139,25 @@ public struct SecurityEvent: Decodable, Identifiable, Equatable, Sendable {
               let layer = try text("layer", limit: 32).flatMap(Layer.init(rawValue:)),
               let outcome = try text("outcome", limit: 32).flatMap(Outcome.init(rawValue:)),
               let title = try text("title", limit: 300) else { throw EngineFailure.protocolViolation }
-        self.id = id; time = date; self.layer = layer; self.outcome = outcome; self.title = title
+        self.id = id
+        time = date
+        self.layer = layer
+        self.outcome = outcome
+        self.title = title
         reason = try text("reason", limit: 1000) ?? ""
         subject = try text("subject", limit: 500) ?? ""
-        agent = try text("agent", limit: 32); command = try text("command", limit: 32768)
+        agent = try text("agent", limit: 32)
+        command = try text("command", limit: 32768)
         workingDirectory = try text("working_directory", limit: 1024)
         retryNote = try text("retry_note", limit: 500)
         canApprove = try c.decodeIfPresent(Bool.self, forKey: WireKey("can_approve")) ?? false
-        package = try text("package", limit: 255); host = try text("host", limit: 255)
+        package = try text("package", limit: 255)
+        host = try text("host", limit: 255)
         policyIDs = Array((try c.decodeIfPresent([String].self, forKey: WireKey("policy_ids")) ?? []).prefix(32))
         // Added with install gate exceptions; an older engine omits all three.
         ecosystem = (try? text("ecosystem", limit: 16)) ?? nil
-        version = ((try? text("version", limit: 255)) ?? nil) ?? ((try? text(PackageRelease.versionKey, limit: 255)) ?? nil)
-        allowable = ((try? c.decodeIfPresent(Bool.self, forKey: WireKey("allowable"))) ?? nil) ?? false
+        version = (try? text("version", limit: 255)) ?? (try? text(PackageRelease.versionKey, limit: 255)) ?? nil
+        allowable = (try? c.decodeIfPresent(Bool.self, forKey: WireKey("allowable"))) ?? false
     }
     /// True for the feed's unconfirmed tier: the release is reported as malware but nobody has confirmed it.
     public var reportedOnly: Bool {
@@ -277,11 +291,15 @@ public struct EngineResponse: Decodable, Sendable {
         id = try c.decodeIfPresent(String.self, forKey: WireKey("id"))
         guard id.map(IdentityValidation.requestID) ?? !ok else { throw EngineFailure.protocolViolation }
         if !ok {
-            let error: SafeError = try c.field("error"); failure = error.code; result = nil
+            let error: SafeError = try c.field("error")
+            failure = error.code
+            result = nil
         } else if flatEvents {
-            failure = nil; result = .securityEvents(try ResultPayload.events(c))
+            failure = nil
+            result = .securityEvents(try ResultPayload.events(c))
         } else {
-            failure = nil; result = try c.field("result", as: ResultPayload.self).result
+            failure = nil
+            result = try c.field("result", as: ResultPayload.self).result
         }
     }
 }
@@ -289,8 +307,14 @@ private struct SafeError: Decodable {
     let code: EngineFailure
     init(from decoder: Decoder) throws {
         let c = try decoder.object(["code", "message"])
-        let raw: String = try c.field("code"); let _: String = try c.field("message")
-        switch raw { case "invalid_request": code = .invalidRequest; case "line_too_large": code = .lineTooLarge; case "internal_error": code = .internalError; default: throw EngineFailure.protocolViolation }
+        let raw: String = try c.field("code")
+        let _: String = try c.field("message")
+        switch raw {
+        case "invalid_request": code = .invalidRequest
+        case "line_too_large": code = .lineTooLarge
+        case "internal_error": code = .internalError
+        default: throw EngineFailure.protocolViolation
+        }
     }
 }
 private struct ResultPayload: Decodable {

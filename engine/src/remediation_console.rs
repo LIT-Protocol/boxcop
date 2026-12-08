@@ -1,14 +1,13 @@
 //! Private, bounded live snapshots; reading a console never takes the updater lock.
 
 use crate::fs_util::{
-    current_uid, fstat_fd, fstatat_nofollow, home_dir, now_iso_utc, open_root, openat_raw,
+    current_uid, fstat_fd, fstatat_nofollow, home_dir, mkdirat, now_iso_utc, open_root, openat,
+    renameat, unlinkat, DirStream, Mode, OFlags,
 };
 use regex::Regex;
 use serde_json::json;
-use std::ffi::{CStr, CString};
 use std::fs::File;
 use std::io::Write;
-use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
@@ -18,7 +17,7 @@ static ITEM_ID_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[a-f0-9]{24}
 static JSON_NAME_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[a-f0-9]{24}\.json$").unwrap());
 
-/// Incremental UTF-8 decoder matching Python's `codecs.getincrementaldecoder('utf-8')(errors='replace')`.
+/// Incremental UTF-8 decoder replacing invalid byte sequences with U+FFFD.
 #[derive(Default)]
 struct Utf8StreamDecoder {
     pending: Vec<u8>,
@@ -40,10 +39,9 @@ impl Utf8StreamDecoder {
                 Err(e) => {
                     let valid_up_to = e.valid_up_to();
                     if valid_up_to > 0 {
-                        // SAFETY: validated prefix is UTF-8.
-                        out.push_str(unsafe {
-                            std::str::from_utf8_unchecked(&self.pending[..valid_up_to])
-                        });
+                        if let Ok(valid) = std::str::from_utf8(&self.pending[..valid_up_to]) {
+                            out.push_str(valid);
+                        }
                     }
                     match e.error_len() {
                         Some(invalid_len) => {
@@ -122,8 +120,8 @@ impl ConsoleLog {
 
     pub fn append(&mut self, text: &str) {
         self.text.push_str(text);
-        if self.text.chars().count() > self.limit {
-            let total_chars = self.text.chars().count();
+        let total_chars = self.text.chars().count();
+        if total_chars > self.limit {
             let skip = total_chars - self.limit;
             let tail: String = self.text.chars().skip(skip).collect();
             // Avoid retaining partial leading lines/credentials when truncating.
@@ -158,39 +156,38 @@ impl ConsoleLog {
 
     fn try_publish(&self) -> Result<(), String> {
         let parent = open_root(&self.base_dir).map_err(|e| e.to_string())?;
-        let pinfo = fstat_fd(parent.as_raw_fd()).map_err(|e| e.to_string())?;
-        if pinfo.st_uid != current_uid() || (pinfo.st_mode & 0o7777) != 0o700 {
+        let pinfo = fstat_fd(&parent).map_err(|e| e.to_string())?;
+        if pinfo.uid != current_uid() || pinfo.permissions() != 0o700 {
             return Ok(());
         }
-        let c_sub = CString::new("software-console").unwrap();
-        let rc = unsafe { libc::mkdirat(parent.as_raw_fd(), c_sub.as_ptr(), 0o700) };
-        if rc < 0 {
-            let err = std::io::Error::last_os_error();
-            if err.kind() != std::io::ErrorKind::AlreadyExists {
-                return Err(err.to_string());
-            }
+        match mkdirat(&parent, "software-console", Mode::RWXU) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e.to_string()),
         }
-        let directory = openat_raw(
-            parent.as_raw_fd(),
+        let directory = openat(
+            &parent,
             "software-console",
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            0,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
         )
         .map_err(|e| e.to_string())?;
         drop(parent);
 
-        let dinfo = fstat_fd(directory.as_raw_fd()).map_err(|e| e.to_string())?;
-        if dinfo.st_uid != current_uid() || (dinfo.st_mode & 0o7777) != 0o700 {
+        let dinfo = fstat_fd(&directory).map_err(|e| e.to_string())?;
+        if dinfo.uid != current_uid() || dinfo.permissions() != 0o700 {
             return Ok(());
         }
 
         // Bound total storage as well as each snapshot. Never follow entries.
-        let mut files: Vec<(i64, i64, String)> = Vec::new();
-        for name in list_dir_fd(directory.as_raw_fd())? {
-            if JSON_NAME_RE.is_match(&name) {
-                if let Ok(st) = fstatat_nofollow(directory.as_raw_fd(), &name) {
-                    #[allow(clippy::unnecessary_cast)]
-                    files.push((st.st_mtime as i64, st.st_mtime_nsec as i64, name));
+        let mut files: Vec<(i128, String)> = Vec::new();
+        let mut stream = DirStream::from_dir_fd(&directory).map_err(|e| e.to_string())?;
+        while let Some(raw_name) = stream.next_entry().map_err(|e| e.to_string())? {
+            if let Ok(name) = std::str::from_utf8(&raw_name) {
+                if JSON_NAME_RE.is_match(name) {
+                    if let Ok(st) = fstatat_nofollow(&directory, name) {
+                        files.push((st.mtime_ns, name.to_string()));
+                    }
                 }
             }
         }
@@ -198,11 +195,9 @@ impl ConsoleLog {
         let target_name = format!("{}.json", self.item_id);
         if files.len() > 127 {
             let drop_count = files.len() - 127;
-            for (_, _, name) in files.into_iter().take(drop_count) {
+            for (_, name) in files.into_iter().take(drop_count) {
                 if name != target_name {
-                    if let Ok(c_name) = CString::new(name.as_bytes()) {
-                        unsafe { libc::unlinkat(directory.as_raw_fd(), c_name.as_ptr(), 0) };
-                    }
+                    let _ = unlinkat(&directory, &name);
                 }
             }
         }
@@ -215,35 +210,23 @@ impl ConsoleLog {
         });
         let data = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
         let temporary = format!(".console-{}", Uuid::new_v4().simple());
-        let c_tmp = CString::new(temporary.as_bytes()).map_err(|e| e.to_string())?;
-        let c_dst = CString::new(target_name.as_bytes()).map_err(|e| e.to_string())?;
 
         let write_res = (|| -> Result<(), String> {
-            let out_fd = openat_raw(
-                directory.as_raw_fd(),
+            let out_fd = openat(
+                &directory,
                 &temporary,
-                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                0o600,
+                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::RUSR | Mode::WUSR,
             )
             .map_err(|e| e.to_string())?;
-            let mut file = unsafe { File::from_raw_fd(out_fd.as_raw_fd()) };
-            std::mem::forget(out_fd);
+            let mut file = File::from(out_fd);
             file.write_all(&data).map_err(|e| e.to_string())?;
             drop(file);
-            let rc = unsafe {
-                libc::renameat(
-                    directory.as_raw_fd(),
-                    c_tmp.as_ptr(),
-                    directory.as_raw_fd(),
-                    c_dst.as_ptr(),
-                )
-            };
-            if rc < 0 {
-                return Err(std::io::Error::last_os_error().to_string());
-            }
+            renameat(&directory, &temporary, &directory, &target_name)
+                .map_err(|e| e.to_string())?;
             Ok(())
         })();
-        unsafe { libc::unlinkat(directory.as_raw_fd(), c_tmp.as_ptr(), 0) };
+        let _ = unlinkat(&directory, &temporary);
         write_res
     }
 
@@ -260,35 +243,4 @@ impl ConsoleLog {
     pub fn console_dir(base_dir: &Path) -> PathBuf {
         base_dir.join("software-console")
     }
-}
-
-fn list_dir_fd(fd: RawFd) -> Result<Vec<String>, String> {
-    let dup_fd = unsafe { libc::dup(fd) };
-    if dup_fd < 0 {
-        return Err(std::io::Error::last_os_error().to_string());
-    }
-    let dir = unsafe { libc::fdopendir(dup_fd) };
-    if dir.is_null() {
-        let err = std::io::Error::last_os_error();
-        unsafe { libc::close(dup_fd) };
-        return Err(err.to_string());
-    }
-    let mut names = Vec::new();
-    unsafe {
-        loop {
-            let ent = libc::readdir(dir);
-            if ent.is_null() {
-                break;
-            }
-            let raw = CStr::from_ptr((*ent).d_name.as_ptr()).to_bytes();
-            if raw == b"." || raw == b".." {
-                continue;
-            }
-            if let Ok(s) = std::str::from_utf8(raw) {
-                names.push(s.to_string());
-            }
-        }
-        libc::closedir(dir);
-    }
-    Ok(names)
 }

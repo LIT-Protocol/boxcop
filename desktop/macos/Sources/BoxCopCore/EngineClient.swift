@@ -10,7 +10,9 @@ public struct EngineConfiguration: Sendable {
     public let arguments: [String]
     public let dataDirectory: URL
     public init(executableURL: URL, arguments: [String] = [], dataDirectory: URL) {
-        self.executableURL = executableURL; self.arguments = arguments; self.dataDirectory = dataDirectory
+        self.executableURL = executableURL
+        self.arguments = arguments
+        self.dataDirectory = dataDirectory
     }
     /// Interpreter, dynamic-loader and development-override variables never reach the helper.
     public static func cleanEnvironment(_ environment: [String: String]) -> [String: String] {
@@ -141,21 +143,25 @@ public final class EngineClient: @unchecked Sendable {
     }
     private func launch(_ config: EngineConfiguration) throws -> Session {
         guard config.executableURL.isFileURL, config.dataDirectory.isFileURL else { throw EngineFailure.invalidConfiguration }
-        let process = Process(); let input = Pipe(); let output = Pipe()
+        let process = Process()
+        let input = Pipe()
+        let output = Pipe()
         process.executableURL = config.executableURL
         process.arguments = config.arguments + ["--data-dir", config.dataDirectory.path]
         process.environment = EngineConfiguration.cleanEnvironment(ProcessInfo.processInfo.environment)
         // The bundled engine never inherits a working directory. A development override with
         // interpreter arguments (for example `-m server.desktop`) runs from the caller's directory.
         if config.arguments.isEmpty { process.currentDirectoryURL = config.executableURL.deletingLastPathComponent() }
-        process.standardInput = input; process.standardOutput = output
+        process.standardInput = input
+        process.standardOutput = output
         process.standardError = FileHandle.nullDevice // no raw traceback/diagnostic persistence or console echo
         let exit = ChildExit()
         // Installed before launch, so even an immediate exit is observed. Foundation reaps the child first.
         process.terminationHandler = { _ in exit.markExited() }
         let writer = try PipeWriter(input.fileHandleForWriting)
         try process.run()
-        try? input.fileHandleForReading.close(); try? output.fileHandleForWriting.close()
+        try? input.fileHandleForReading.close()
+        try? output.fileHandleForWriting.close()
         let session = Session(child: OwnedChild(process: process, exit: exit), writer: writer)
         let id = session.id
         let reader = output.fileHandleForReading
@@ -264,21 +270,29 @@ private final class ChildExit: @unchecked Sendable {
     private let lock = NSLock()
     private var exited = false
     private var waiters: [CheckedContinuation<Void, Never>] = []
-    var hasExited: Bool { lock.lock(); defer { lock.unlock() }; return exited }
+
+    var hasExited: Bool {
+        lock.withLock { exited }
+    }
+
     func markExited() {
-        lock.lock()
-        exited = true
-        let ready = waiters
-        waiters.removeAll()
-        lock.unlock()
+        let ready: [CheckedContinuation<Void, Never>] = lock.withLock {
+            exited = true
+            let pending = waiters
+            waiters.removeAll()
+            return pending
+        }
         for waiter in ready { waiter.resume() }
     }
+
     func wait() async {
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            lock.lock()
-            if exited { lock.unlock(); continuation.resume(); return }
-            waiters.append(continuation)
-            lock.unlock()
+            let alreadyExited = lock.withLock { () -> Bool in
+                if exited { return true }
+                waiters.append(continuation)
+                return false
+            }
+            if alreadyExited { continuation.resume() }
         }
     }
 }
@@ -289,49 +303,77 @@ private final class RequestAdmission: @unchecked Sendable {
     private let lock = NSLock()
     private let limit: Int
     private var pending = 0
+
     init(limit: Int) { self.limit = limit }
+
     func acquire() -> Bool {
-        lock.lock(); defer { lock.unlock() }
-        guard pending < limit else { return false }
-        pending += 1; return true
+        lock.withLock {
+            guard pending < limit else { return false }
+            pending += 1
+            return true
+        }
     }
-    func release() { lock.lock(); pending -= 1; lock.unlock() }
+
+    func release() {
+        lock.withLock { pending -= 1 }
+    }
 }
 
 private final class StartupCancellation: @unchecked Sendable {
     private let lock = NSLock()
     private var value = false
-    var cancelled: Bool { lock.lock(); defer { lock.unlock() }; return value }
-    func cancel() { lock.lock(); value = true; lock.unlock() }
+
+    var cancelled: Bool {
+        lock.withLock { value }
+    }
+
+    func cancel() {
+        lock.withLock { value = true }
+    }
 }
 
 private final class PipeWriter: @unchecked Sendable {
     private let handle: FileHandle
     private let lock = NSLock()
     private var active = true
+
     init(_ handle: FileHandle) throws {
         self.handle = handle
         let flags = fcntl(handle.fileDescriptor, F_GETFL)
-        guard flags >= 0, fcntl(handle.fileDescriptor, F_SETFL, flags | O_NONBLOCK) >= 0 else { throw EngineFailure.launchFailed }
+        guard flags >= 0, fcntl(handle.fileDescriptor, F_SETFL, flags | O_NONBLOCK) >= 0 else {
+            throw EngineFailure.launchFailed
+        }
     }
-    func close() { lock.lock(); defer { lock.unlock() }; if active { active = false; try? handle.close() } }
+
+    func close() {
+        lock.withLock {
+            if active {
+                active = false
+                try? handle.close()
+            }
+        }
+    }
+
     func send(_ data: Data, deadline: TimeInterval) throws {
         var offset = 0
         while offset < data.count {
             guard ProcessInfo.processInfo.systemUptime < deadline else { throw EngineFailure.timedOut }
-            lock.lock()
-            guard active else { lock.unlock(); throw EngineFailure.cancelled }
-            let written = data.withUnsafeBytes { bytes -> Int in
-                guard let address = bytes.baseAddress else { return 0 }
-                return write(handle.fileDescriptor, address.advanced(by: offset), bytes.count - offset)
+            let (written, code): (Int, Int32) = try lock.withLock {
+                guard active else { throw EngineFailure.cancelled }
+                let count = data.withUnsafeBytes { bytes -> Int in
+                    guard let address = bytes.baseAddress else { return 0 }
+                    return write(handle.fileDescriptor, address.advanced(by: offset), bytes.count - offset)
+                }
+                return (count, errno)
             }
-            let code = errno
-            lock.unlock()
-            if written > 0 { offset += written }
-            else if written < 0 && (code == EAGAIN || code == EWOULDBLOCK || code == EINTR) {
+            if written > 0 {
+                offset += written
+            } else if written < 0 && (code == EAGAIN || code == EWOULDBLOCK || code == EINTR) {
                 // Only the dedicated writer waits; state queue deadlines, UI and event tap remain responsive.
                 usleep(10_000)
-            } else { throw EngineFailure.disconnected }
+            } else {
+                throw EngineFailure.disconnected
+            }
         }
     }
 }

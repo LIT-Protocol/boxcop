@@ -1,6 +1,4 @@
 //! Package intelligence, signing, rollback protection, registry firewall, and npm routing tests.
-//! Covers test_package_intelligence, test_package_proxy, test_package_routing,
-//! test_package_runtime, and test_loopback_http.
 
 use base64::Engine as _;
 use boxcop_engine::event_log::EventLog;

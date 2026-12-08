@@ -108,10 +108,13 @@ final class AppModelTests: XCTestCase {
 
     @MainActor func testNetworkClientAcceptsOnlyKnownCommands() {
         for command in ["network-activity", "network-activity-export", "network-threat-blocking-on", "network-threat-blocking-off",
+                        "credential-protection-status", "credential-protection-on", "credential-protection-off",
+                        "credential-allow " + UUID().uuidString,
                         "network-workflow start", "network-workflow " + UUID().uuidString] {
             XCTAssertTrue(NetworkServiceClient.allowed(command), command)
         }
-        for command in ["status", "pause", "network-review", "network-decide x", "network-workflow ../x", "network-activity\nstatus", ""] {
+        for command in ["status", "pause", "network-review", "network-decide x", "credential-allow not-a-uuid",
+                        "network-workflow ../x", "network-activity\nstatus", ""] {
             XCTAssertFalse(NetworkServiceClient.allowed(command), command)
         }
         XCTAssertEqual(NetworkServiceClient.socketPath, "/var/run/local.boxcop.network.sock")
@@ -136,9 +139,12 @@ final class AppModelTests: XCTestCase {
         updater.start()
         XCTAssertFalse(updater.enabled)
     }
-}
+    @MainActor func testUnshippedLayerLookupDoesNotCrash() throws {
+        let model = try Fixtures.model(.protected)
+        XCTAssertEqual(model.layer(.agentChecks).state, .unavailable)
+        XCTAssertEqual(model.layer(.smartTriage).state, .unavailable)
+    }
 
-extension AppModelTests {
     @MainActor func testCredentialFailuresAppearOnOverview() throws {
         let model = try Fixtures.model(.protected)
         var status = CredentialProtectionStatus(state: "needsPermission", detail: "Full Disk Access required")

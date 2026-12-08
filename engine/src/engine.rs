@@ -41,6 +41,13 @@ const AMBIGUOUS_CONTROLS: &[char] = &[
 
 pub type WallClock = Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>;
 
+struct RuleMatch {
+    policy_id: String,
+    action: &'static str,
+    score: i64,
+    reason: String,
+}
+
 pub struct Engine {
     pub store: Store,
     clock: WallClock,
@@ -80,7 +87,7 @@ impl Engine {
         raw_command: Option<&str>,
         scoped: bool,
     ) -> Result<Record, String> {
-        let _guard = self.eval_lock.lock().unwrap();
+        let _guard = self.eval_lock.lock().unwrap_or_else(|e| e.into_inner());
         self.evaluate_locked(event, raw_command, scoped)
     }
 
@@ -103,11 +110,16 @@ impl Engine {
             .map(|p| p.id)
             .collect();
 
-        let mut matches: Vec<(String, &'static str, i64, String)> = Vec::new();
+        let mut matches: Vec<RuleMatch> = Vec::new();
         let mut record_match =
             |policy_id: &str, condition: bool, action: &'static str, score: i64, reason: &str| {
                 if condition && enabled.contains(policy_id) {
-                    matches.push((policy_id.to_string(), action, score, reason.to_string()));
+                    matches.push(RuleMatch {
+                        policy_id: policy_id.to_string(),
+                        action,
+                        score,
+                        reason: reason.to_string(),
+                    });
                 }
             };
 
@@ -189,13 +201,14 @@ impl Engine {
         }
 
         let strength = |act: &str| match act {
-            "allow" => 0,
             "warn" => 1,
             "block" => 2,
             _ => 0,
         };
-        let strongest = matches.iter().max_by_key(|item| (strength(item.1), item.2));
-        let action = strongest.map(|s| s.1).unwrap_or("allow");
+        let strongest = matches
+            .iter()
+            .max_by_key(|item| (strength(item.action), item.score));
+        let action = strongest.map_or("allow", |s| s.action);
 
         let sanitized_full = sanitize_metadata(&event.content, false);
         let content_parts: Vec<&str> = sanitized_full.split_whitespace().collect();
@@ -254,9 +267,9 @@ impl Engine {
         let reasons: Vec<String> = if matches.is_empty() {
             vec!["Only reported actions and recognizable patterns are evaluated.".to_string()]
         } else {
-            matches.iter().map(|m| m.3.clone()).collect()
+            matches.iter().map(|m| m.reason.clone()).collect()
         };
-        let policy_ids: Vec<String> = matches.iter().map(|m| m.0.clone()).collect();
+        let policy_ids: Vec<String> = matches.iter().map(|m| m.policy_id.clone()).collect();
         let latency_ms = ((start.elapsed().as_secs_f64() * 1000.0) * 1000.0).round() / 1000.0;
 
         let mut record = Record {
@@ -265,7 +278,7 @@ impl Engine {
             event: sanitized_event,
             decision: Decision {
                 action: action.to_string(),
-                risk_score: strongest.map(|s| s.2 as f64).unwrap_or(0.0),
+                risk_score: strongest.map_or(0.0, |s| s.score as f64),
                 summary: summary.to_string(),
                 reasons,
                 policy_ids: policy_ids.clone(),
@@ -290,7 +303,7 @@ impl Engine {
                 let only_exec_rules = policy_ids
                     .iter()
                     .all(|p| matches!(p.as_str(), "remote-shell" | "download-then-exec"));
-                let all_printable = display.chars().all(|c| c == '\n' || is_python_printable(c));
+                let all_printable = display.chars().all(|c| c == '\n' || is_printable_char(c));
                 let fingerprint =
                     if scoped && display == raw_cmd && all_printable && only_exec_rules {
                         let identity = json!([event, raw_cmd, sorted_policies]);
@@ -309,20 +322,29 @@ impl Engine {
     }
 
     pub fn close_runtimes(&self) {
-        if let Some(pkg) = self.package_runtime.lock().unwrap().clone() {
+        if let Some(pkg) = self
+            .package_runtime
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
             pkg.close();
         }
-        if let Some(scr) = self.script_runtime.lock().unwrap().clone() {
+        if let Some(scr) = self
+            .script_runtime
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
             scr.close();
         }
     }
 }
 
-/// Approximation of Python's `str.isprintable()` for single characters:
-/// ASCII printable (0x20..=0x7E) plus non-control Unicode graphic characters.
-fn is_python_printable(c: char) -> bool {
+/// ASCII printable (`0x20..=0x7E`) plus non-control, non-bidi Unicode characters.
+fn is_printable_char(c: char) -> bool {
     if c.is_ascii() {
-        (0x20..=0x7e).contains(&(c as u32))
+        c.is_ascii_graphic() || c == ' '
     } else {
         !c.is_control() && !AMBIGUOUS_CONTROLS.contains(&c)
     }

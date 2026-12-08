@@ -56,8 +56,7 @@ pub fn update(
                     .filter(|p| {
                         p.file_name()
                             .and_then(|s| s.to_str())
-                            .map(|n| n.starts_with("cursor-") && n.ends_with(".gz"))
-                            .unwrap_or(false)
+                            .is_some_and(|n| n.starts_with("cursor-") && n.ends_with(".gz"))
                     })
                     .collect();
                 parts.sort();
@@ -178,11 +177,10 @@ pub fn cli_main() -> i32 {
         let raw = base64::engine::general_purpose::STANDARD
             .decode(raw_b64.trim())
             .map_err(|e| e.to_string())?;
-        if raw.len() != 32 {
-            return Err("Invalid 32-byte signing key".into());
-        }
-        let mut key_arr = [0u8; 32];
-        key_arr.copy_from_slice(&raw);
+        let key_arr: [u8; 32] = raw
+            .as_slice()
+            .try_into()
+            .map_err(|_| "Invalid 32-byte signing key".to_string())?;
         let key = SigningKey::from_bytes(&key_arr);
         let pin = fs::read_to_string("desktop/macos/Resources/package-feed-public-key.txt")
             .map_err(|e| e.to_string())?;

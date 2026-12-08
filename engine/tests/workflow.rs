@@ -1,5 +1,4 @@
 //! Workflow context validation, compaction, advisory judgment concurrency, and model runtime tests.
-//! Covers test_workflow_context, test_workflow_judgment, and test_workflow_runtime.
 
 use boxcop_engine::classification::ContentClassifier;
 use boxcop_engine::classifier_usage::{ClassifierUsage, QWEN_BACKEND};

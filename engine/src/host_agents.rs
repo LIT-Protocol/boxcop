@@ -9,8 +9,9 @@ use crate::commands::{is_credential_path, IDENTITY_FLAGS};
 use crate::desktop::private_store;
 use crate::engine::Engine;
 use crate::fs_util::{
-    current_uid, expand_user, flock_exclusive, fstat_fd, is_dir, is_reg, lstat_path, now_iso_utc,
-    parse_timestamp, shlex_join, shlex_quote, shlex_split_posix,
+    create_private_new, current_uid, expand_user, flock_exclusive, fstat_fd, lstat_path,
+    now_iso_utc, open_lock_file, open_readonly_nofollow, parse_timestamp, shlex_join, shlex_quote,
+    shlex_split_posix,
 };
 use crate::host_agent_verification::{verification, VerificationCache};
 use crate::json_util::{parse_strict_json, pretty_ascii};
@@ -20,11 +21,8 @@ use chrono::{DateTime, Utc};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
-use std::ffi::CString;
-use std::fs::{self, File};
+use std::fs;
 use std::io::{self, Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd};
-use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Instant, UNIX_EPOCH};
@@ -74,20 +72,9 @@ pub fn coverage_text(harness: &str) -> &'static str {
 }
 
 pub fn read_object(path: &Path) -> Result<(Value, Vec<u8>), std::io::Error> {
-    let c_path = CString::new(path.as_os_str().as_bytes())
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in path"))?;
-    let raw_fd = unsafe {
-        libc::open(
-            c_path.as_ptr(),
-            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
-        )
-    };
-    if raw_fd < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    let file = unsafe { File::from_raw_fd(raw_fd) };
-    let info = fstat_fd(file.as_raw_fd())?;
-    if !is_reg(info.st_mode) || info.st_uid != current_uid() || info.st_nlink != 1 {
+    let file = open_readonly_nofollow(path)?;
+    let info = fstat_fd(&file)?;
+    if !info.is_reg() || info.uid != current_uid() || info.nlink != 1 {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "unsafe file",
@@ -117,19 +104,8 @@ pub fn atomic_json(path: &Path, value: &Value) -> Result<(), String> {
     encoded.push('\n');
     let parent = path.parent().ok_or("missing parent")?;
     let tmp = parent.join(format!(".boxcop-{}", Uuid::new_v4().simple()));
-    let c_tmp = CString::new(tmp.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
-    let raw_fd = unsafe {
-        libc::open(
-            c_tmp.as_ptr(),
-            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            0o600 as libc::c_uint,
-        )
-    };
-    if raw_fd < 0 {
-        return Err(std::io::Error::last_os_error().to_string());
-    }
+    let mut file = create_private_new(&tmp, 0o600).map_err(|e| e.to_string())?;
     let res = (|| -> Result<(), String> {
-        let mut file = unsafe { File::from_raw_fd(raw_fd) };
         file.write_all(encoded.as_bytes())
             .map_err(|e| e.to_string())?;
         file.flush().map_err(|e| e.to_string())?;
@@ -148,7 +124,7 @@ pub fn private_directory(path: &Path) -> Result<(), String> {
         fs::set_permissions(path, fs::Permissions::from_mode(0o700)).map_err(|e| e.to_string())?;
     }
     let st = lstat_path(path).map_err(|e| e.to_string())?;
-    if !is_dir(st.st_mode) || st.st_uid != current_uid() || (st.st_mode & 0o077) != 0 {
+    if !st.is_dir() || st.uid != current_uid() || (st.mode & 0o077) != 0 {
         return Err("unsafe private directory".into());
     }
     Ok(())
@@ -363,8 +339,7 @@ pub fn normalize(harness: &str, payload: &Value) -> Result<Value, String> {
         };
         if harness == "claude"
             && action == "read"
-            && (instruction_path(&destination)
-                || raw_file_path.map(instruction_path).unwrap_or(false))
+            && (instruction_path(&destination) || raw_file_path.is_some_and(instruction_path))
         {
             command = read_text(Path::new(&destination))?;
         }
@@ -375,7 +350,7 @@ pub fn normalize(harness: &str, payload: &Value) -> Result<Value, String> {
                 .ok_or_else(|| "invalid text".to_string())?
                 .to_string();
             let attachments = match fields.get("attachments") {
-                None => &Vec::new()[..],
+                None => &[],
                 Some(Value::Array(arr)) if arr.len() <= 32 => arr.as_slice(),
                 Some(_) => return Err("invalid attachments".into()),
             };
@@ -983,19 +958,8 @@ pub fn integrations(
     private_directory(directory)?;
     let state_path = directory.join("agent-integrations.json");
     let lock_path = directory.join("agent-integrations.lock");
-    let c_lock = CString::new(lock_path.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
-    let lock_fd = unsafe {
-        libc::open(
-            c_lock.as_ptr(),
-            libc::O_CREAT | libc::O_RDWR | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            0o600 as libc::c_uint,
-        )
-    };
-    if lock_fd < 0 {
-        return Err(std::io::Error::last_os_error().to_string());
-    }
-    let _lock_file = unsafe { File::from_raw_fd(lock_fd) };
-    flock_exclusive(_lock_file.as_raw_fd(), false).map_err(|e| e.to_string())?;
+    let lock_file = open_lock_file(&lock_path).map_err(|e| e.to_string())?;
+    flock_exclusive(&lock_file, false).map_err(|e| e.to_string())?;
 
     let previous = if state_path.exists() {
         read_object(&state_path).map_err(|e| e.to_string())?.0
@@ -1011,7 +975,9 @@ pub fn integrations(
 
     let mut harnesses = Map::new();
     for &harness in HARNESS_ORDER {
-        let relative = config_path_rel(harness).unwrap();
+        let Some(relative) = config_path_rel(harness) else {
+            continue;
+        };
         let path = home.join(relative);
         let (event_name, entry) = registration(harness, executable);
         let mut entries: Vec<(&str, Value)> = vec![(event_name, entry.clone())];
@@ -1021,7 +987,9 @@ pub fn integrations(
             }
         }
 
-        let parent_path = path.parent().unwrap();
+        let Some(parent_path) = path.parent() else {
+            continue;
+        };
         let parent_stat = match lstat_path(parent_path) {
             Ok(st) => st,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -1029,7 +997,11 @@ pub fn integrations(
                 continue;
             }
             Err(_) => {
-                let mut conflict = json!({"state": "configuration_conflict"});
+                let mut conflict = Map::new();
+                conflict.insert(
+                    "state".to_string(),
+                    Value::String("configuration_conflict".to_string()),
+                );
                 if mode == "remove" {
                     let prev_cmd = previous
                         .get("harnesses")
@@ -1037,20 +1009,17 @@ pub fn integrations(
                         .and_then(|r| r.get("command"))
                         .cloned()
                         .unwrap_or(Value::Null);
-                    conflict
-                        .as_object_mut()
-                        .unwrap()
-                        .insert("command".to_string(), prev_cmd);
+                    conflict.insert("command".to_string(), prev_cmd);
                 }
-                harnesses.insert(harness.to_string(), conflict);
+                harnesses.insert(harness.to_string(), Value::Object(conflict));
                 continue;
             }
         };
 
         let harness_res: Result<Value, String> = (|| {
-            if !is_dir(parent_stat.st_mode)
-                || parent_stat.st_uid != current_uid()
-                || (parent_stat.st_mode & 0o022) != 0
+            if !parent_stat.is_dir()
+                || parent_stat.uid != current_uid()
+                || (parent_stat.mode & 0o022) != 0
             {
                 return Err("unsafe config directory".into());
             }
@@ -1112,7 +1081,7 @@ pub fn integrations(
                         .ok_or_else(|| "unsupported hook group".to_string())?;
                     if harness == "cursor" {
                         let cmd = g_obj.get("command").and_then(|v| v.as_str());
-                        if !cmd.map(|c| owned_commands.contains(c)).unwrap_or(false) {
+                        if !cmd.is_some_and(|c| owned_commands.contains(c)) {
                             filtered.push(group.clone());
                         }
                     } else {
@@ -1127,8 +1096,7 @@ pub fn integrations(
                                 !h.as_object()
                                     .and_then(|o| o.get("command"))
                                     .and_then(|v| v.as_str())
-                                    .map(|c| owned_commands.contains(c))
-                                    .unwrap_or(false)
+                                    .is_some_and(|c| owned_commands.contains(c))
                             })
                             .cloned()
                             .collect();
@@ -1174,24 +1142,9 @@ pub fn integrations(
                         let backup =
                             directory.join(format!("{harness}-{}.config-backup.json", &bhex[..16]));
                         if !backup.exists() {
-                            let c_bak = CString::new(backup.as_os_str().as_bytes())
-                                .map_err(|e| e.to_string())?;
-                            let fd = unsafe {
-                                libc::open(
-                                    c_bak.as_ptr(),
-                                    libc::O_CREAT
-                                        | libc::O_EXCL
-                                        | libc::O_WRONLY
-                                        | libc::O_NOFOLLOW
-                                        | libc::O_CLOEXEC,
-                                    0o600 as libc::c_uint,
-                                )
-                            };
                             // Never rewrite a user's config without a recoverable copy.
-                            if fd < 0 {
-                                return Err("config backup failed".into());
-                            }
-                            let mut f = unsafe { File::from_raw_fd(fd) };
+                            let mut f = create_private_new(&backup, 0o600)
+                                .map_err(|_| "config backup failed".to_string())?;
                             f.write_all(orig_bytes).map_err(|e| e.to_string())?;
                             f.flush().map_err(|e| e.to_string())?;
                             f.sync_all().map_err(|e| e.to_string())?;
@@ -1253,14 +1206,14 @@ pub fn integrations(
                 0.0
             };
             let actions = action_details(harness, directory, &row, mtime);
-            row.as_object_mut()
-                .unwrap()
-                .insert("actions".to_string(), Value::Object(actions));
-            if disable_uncertain && mode != "remove" {
-                row.as_object_mut().unwrap().insert(
-                    "state".to_string(),
-                    Value::String("disable_setting_unverified".to_string()),
-                );
+            if let Some(obj) = row.as_object_mut() {
+                obj.insert("actions".to_string(), Value::Object(actions));
+                if disable_uncertain && mode != "remove" {
+                    obj.insert(
+                        "state".to_string(),
+                        Value::String("disable_setting_unverified".to_string()),
+                    );
+                }
             }
             Ok(row)
         })();
@@ -1270,7 +1223,11 @@ pub fn integrations(
                 harnesses.insert(harness.to_string(), row);
             }
             Err(_) => {
-                let mut conflict = json!({"state": "configuration_conflict"});
+                let mut conflict = Map::new();
+                conflict.insert(
+                    "state".to_string(),
+                    Value::String("configuration_conflict".to_string()),
+                );
                 if mode == "remove" {
                     let prev_cmd = previous
                         .get("harnesses")
@@ -1278,12 +1235,9 @@ pub fn integrations(
                         .and_then(|r| r.get("command"))
                         .cloned()
                         .unwrap_or(Value::Null);
-                    conflict
-                        .as_object_mut()
-                        .unwrap()
-                        .insert("command".to_string(), prev_cmd);
+                    conflict.insert("command".to_string(), prev_cmd);
                 }
-                harnesses.insert(harness.to_string(), conflict);
+                harnesses.insert(harness.to_string(), Value::Object(conflict));
             }
         }
     }
@@ -1370,10 +1324,7 @@ pub fn main(args: &[String]) -> i32 {
         && config_path_rel(&args[1]).is_some()
         && args[2] == "--data-dir"
     {
-        println!(
-            "{}",
-            serde_json::to_string(&response(&args[1], true, None)).unwrap()
-        );
+        println!("{}", response(&args[1], true, None));
         return 0;
     }
     if args.len() == 8
@@ -1397,18 +1348,17 @@ pub fn main(args: &[String]) -> i32 {
             Path::new(&args[7]),
         ) {
             Ok(result) => {
-                println!("{}", serde_json::to_string(&result).unwrap());
+                println!("{result}");
                 let has_conflict = result
                     .get("harnesses")
                     .and_then(|v| v.as_object())
-                    .map(|m| {
+                    .is_some_and(|m| {
                         m.values().any(|row| {
                             row.get("state").and_then(|v| v.as_str())
                                 == Some("configuration_conflict")
                         })
-                    })
-                    .unwrap_or(false);
-                return if has_conflict { 1 } else { 0 };
+                    });
+                return i32::from(has_conflict);
             }
             Err(_) => {
                 println!(

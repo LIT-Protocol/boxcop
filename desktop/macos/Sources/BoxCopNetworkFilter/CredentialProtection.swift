@@ -38,29 +38,47 @@ final class CredentialProtection {
         do {
             try JSONEncoder().encode(enabled).write(to: preference, options: .atomic)
             try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: preference.path)
-        } catch { return "Could not save credential protection preference." }
+        } catch {
+            return "Could not save credential protection preference."
+        }
         wanted = enabled
-        if enabled { if client == nil { start() } }
-        else { client?.stop(); client = nil; state = .init(state: "off", detail: "Credential protection is off.") }
+        if enabled {
+            if client == nil { start() }
+        } else {
+            client?.stop()
+            client = nil
+            state = .init(state: "off", detail: "Credential protection is off.")
+        }
         return state.detail
     }
+
     func allowTemporarily(_ id: UUID) -> String {
-        client?.allowTemporarily(id) == true ? "Allowed this process to read this file for five minutes. Retry the action." : "This block has expired. Retry the action to create a new event."
+        client?.allowTemporarily(id) == true
+            ? "Allowed this process to read this file for five minutes. Retry the action."
+            : "This block has expired. Retry the action to create a new event."
     }
+
     private func start() {
         var homes: Set<String> = []
         setpwent()
+        defer { endpwent() }
         while let entry = getpwent() {
             let home = String(cString: entry.pointee.pw_dir)
             guard home.hasPrefix("/"), home != "/", home != "/var/empty" else { continue }
             homes.insert(home)
-            if let resolved = realpath(home, nil) { homes.insert(String(cString: resolved)); free(resolved) }
+            if let resolved = realpath(home, nil) {
+                homes.insert(String(cString: resolved))
+                free(resolved)
+            }
         }
-        endpwent()
-        guard !homes.isEmpty else { state = .init(state: "unavailable", detail: "Could not discover account home directories."); return }
+        guard !homes.isEmpty else {
+            state = .init(state: "unavailable", detail: "Could not discover account home directories.")
+            return
+        }
         do {
-            client = try CredentialSecurityClient(homeDirectories: Array(homes))
-            state = client!.status()
+            let created = try CredentialSecurityClient(homeDirectories: Array(homes))
+            client = created
+            state = created.status()
         } catch CredentialSecurityClient.StartError.create(let result) where result == ES_NEW_CLIENT_RESULT_ERR_NOT_PERMITTED {
             state = .init(state: "needsPermission", detail: "Allow BoxCop Network Filter in Full Disk Access, then refresh. Restart agents after protection starts.")
         } catch CredentialSecurityClient.StartError.create(let result) where result == ES_NEW_CLIENT_RESULT_ERR_NOT_ENTITLED {

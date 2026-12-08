@@ -278,18 +278,19 @@ pub fn remote_execution(text: &str) -> bool {
             return true;
         }
         if let Some(caps) = POWERSHELL.captures(region) {
-            let tail = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+            let tail = caps.get(1).map_or("", |m| m.as_str());
             for f in PS_FLAG.captures_iter(tail) {
-                let m = f.get(0).unwrap();
+                let (Some(m), Some(flag_m)) = (f.get(0), f.get(1)) else {
+                    continue;
+                };
                 let after_ok = tail[m.end()..]
                     .chars()
                     .next()
-                    .map(|c| c.is_whitespace())
-                    .unwrap_or(true);
+                    .is_none_or(char::is_whitespace);
                 if !after_ok {
                     continue;
                 }
-                let flag = f.get(1).unwrap().as_str().to_ascii_lowercase();
+                let flag = flag_m.as_str().to_ascii_lowercase();
                 if flag == "ec" || "encodedcommand".starts_with(&flag) {
                     return true;
                 }

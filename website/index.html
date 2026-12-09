@@ -37,7 +37,7 @@
   <section class="hero wrap" id="top">
     <p class="eyebrow"><span class="chip">Open source · GPL-3.0</span> macOS 14+ · Apple Silicon · Beta</p>
     <h1>Let your AI agents work. <span>Keep your Mac protected.</span></h1>
-    <p class="lede">A free, local macOS app (~8 MB Rust engine + native SwiftUI) that checks what agents install, sandboxes install scripts, blocks threat hosts, and guards local credentials.</p>
+    <p class="lede">A free, local macOS app (~8 MB Rust engine + native SwiftUI) that checks what agents install, sandboxes install scripts, blocks threat hosts, and audits local software health.</p>
     <div class="actions">
       <a class="btn btn-gold" href="https://github.com/LIT-Protocol/boxcop/releases/latest/download/BoxCop-arm64.dmg">Download for macOS</a>
       <a class="btn btn-ghost" href="https://github.com/LIT-Protocol/boxcop">View source on GitHub</a>
@@ -67,7 +67,7 @@
 
 <section class="band" id="layers">
   <div class="wrap">
-    <p class="kicker">Five local choke points</p>
+    <p class="kicker">Four core layers</p>
     <h2 class="h">What can go wrong, and what stops it</h2>
     <p class="sub">Each layer is opt-in and enforces one boundary locally. See the <a href="#status">limits table</a> and <a href="https://github.com/LIT-Protocol/boxcop/blob/main/docs/threat-model.md">threat model</a> for what is out of scope.</p>
     <ol class="layers">
@@ -91,17 +91,12 @@
       </li>
       <li>
         <span class="num">4</span>
-        <p class="risk"><b>Risk</b> A prompt-injected agent or child process reads your SSH or cloud keys.</p>
-        <h3>Credential protection <span class="badge-beta">Opt-in beta</span></h3>
-        <p>Built into the same system extension via Apple Endpoint Security (<code>AUTH_OPEN</code>). Blocks read opens of SSH private keys, AWS/gcloud credentials, <code>~/.npmrc</code>, <code>~/.pypirc</code>, and <code>~/.netrc</code> by signed Claude, Codex, and Cursor trees.</p>
-      </li>
-      <li>
-        <span class="num">5</span>
         <p class="risk"><b>Risk</b> Outdated local apps or language runtimes leave known holes on the machine.</p>
         <h3>Machine health</h3>
         <p>Read-only metadata inventory of <code>/Applications</code>, Homebrew, Python, npm, and version managers (never executes inspected binaries) with hand-reviewed findings and guided Homebrew/Pillow updates.</p>
       </li>
     </ol>
+    <p class="note"><b>Experimental (off by default):</b> Signed builds also include an opt-in <b>Credential protection</b> toggle under Protections using Apple Endpoint Security (<code>AUTH_OPEN</code>) to deny read opens of common SSH, AWS, gcloud, and registry credential files by signed Claude, Codex, and Cursor processes. It requires Full Disk Access and an agent restart, and has important limits listed below.</p>
   </div>
 </section>
 
@@ -151,14 +146,14 @@
             <td data-label="Current limits">Exact hostnames only (no subdomain matching, direct-IP blocking, per-app rules, or payload inspection). Bundled threat list updates with app releases.</td>
           </tr>
           <tr>
-            <th scope="row">4. Credential protection <span class="badge-beta">Beta</span></th>
-            <td data-label="Built today">Endpoint Security (<code>AUTH_OPEN</code>) in the signed system extension blocking reads of SSH/AWS/gcloud/registry credentials by signed Claude Desktop, Claude Code, Codex CLI, and Cursor trees.</td>
-            <td data-label="Current limits">Opt-in; requires Full Disk Access and agent restart. Hooks <code>AUTH_OPEN</code> only (does not cover <code>clonefile</code>/<code>rename</code>/<code>link</code>, env vars, Keychain/<code>ssh-agent</code> APIs, or inherited FDs).</td>
-          </tr>
-          <tr>
-            <th scope="row">5. Machine health</th>
+            <th scope="row">4. Machine health</th>
             <td data-label="Built today">Read-only metadata inventory of apps, Homebrew, Python, npm, and version managers with hand-reviewed advisories and guided updates for selected Homebrew formulae and Pillow.</td>
             <td data-label="Current limits">Curated advisory set rather than general OSV/CVE matching. No embedded Electron/Chromium runtime checks or plaintext-secret scan on disk yet.</td>
+          </tr>
+          <tr>
+            <th scope="row">Credential protection <span class="badge-beta">Experimental</span></th>
+            <td data-label="Built today">Off-by-default Endpoint Security (<code>AUTH_OPEN</code>) toggle under Protections in signed builds, denying reads of conventional SSH/AWS/gcloud/registry credential files by four signed binaries (Claude Desktop, Claude Code, Codex CLI, Cursor) and tracked descendants.</td>
+            <td data-label="Current limits">Requires Full Disk Access and agent restart; not in onboarding, Overview, Events, or <code>--status</code>. Hooks <code>AUTH_OPEN</code> only (no <code>clonefile</code>/<code>rename</code>/<code>link</code>, env vars, Keychain/<code>ssh-agent</code>, or inherited FDs), unmuted serial callback, 5-minute exceptions do not carry across retried CLI commands, and only VM-tested once against a synthetic Cursor probe.</td>
           </tr>
         </tbody>
       </table>
@@ -171,7 +166,7 @@
   <div class="wrap narrow">
     <p class="kicker">Open source first</p>
     <p class="big">Free and GPL-3.0 for individuals.</p>
-    <p class="body">All five layers, full source, no account, and no CLA. If enough developers and engineering teams adopt BoxCop, we plan to offer an optional team plan for orgs that trust their engineers and want shared policies and extra security — never creepy MDM surveillance.</p>
+    <p class="body">Every protection layer, full source, no account, and no CLA. If enough developers and engineering teams adopt BoxCop, we plan to offer an optional team plan for orgs that trust their engineers and want shared policies and extra security — never creepy MDM surveillance.</p>
     <div class="actions">
       <a class="btn btn-gold" href="https://github.com/LIT-Protocol/boxcop/releases/latest/download/BoxCop-arm64.dmg">Download for macOS</a>
       <a class="btn btn-ghost" href="https://github.com/LIT-Protocol/boxcop">Star or contribute on GitHub</a>

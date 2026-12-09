@@ -92,7 +92,7 @@ upgrades for existing installations.
 | **Install gate** | `~/.npmrc` -> `127.0.0.1:8794` | **Fails closed**: routed npm/pnpm installs fail rather than bypassing the check. | Stale feed (>24 h) keeps enforcing and warns; bad signatures are rejected. |
 | **Containment** | `script-shell` -> `sandbox-exec` + `127.0.0.1:8795` | **Fails closed (network)**: scripts still run sandboxed with zero network access. | Unreachable Unix registration socket denies non-default hosts. |
 | **Outbound control** | `NEFilterDataProvider` (root sysext) | **Keeps enforcing**: runs independently of the GUI app. | Missing/corrupt threat list or preference file **fails open** to logging-only and reports `Needs setup`. |
-| **Credential protection** | Endpoint Security `AUTH_OPEN` (root sysext) | **Keeps enforcing**: runs independently of the GUI app. | Unresolved paths / unknown scope **fail open** to avoid wedging the OS; gaps and failures surface as `degraded`. |
+| **Credential protection** *(opt-in beta)* | Endpoint Security `AUTH_OPEN` (root sysext) | **Keeps enforcing**: runs independently of the GUI app. | Unresolved paths / unknown scope **fail open** to avoid wedging the OS; gaps and failures surface as `degraded`. |
 | **Machine health** | Read-only filesystem metadata scan | Stops scheduled scans until reopened. | Unreadable roots mark coverage incomplete rather than claiming "safe". |
 
 ## Explicitly out of scope

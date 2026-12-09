@@ -1,7 +1,8 @@
 # Protection layers
 
-The app ships the install gate, containment, outbound control, credential
-protection (opt-in beta), and machine health. Agent action checks and smart
+The app ships four main layers — install gate, containment, outbound control,
+and machine health — plus an experimental, off-by-default credential protection
+toggle in signed builds. Agent action checks and smart
 triage are retained in source for future work. Each section says what the layer
 does, where it is implemented, what it does not do, and which existing tools we
 use as a reference.
@@ -150,40 +151,7 @@ Little Snitch for per-app outbound firewalls: reimplement from documented
 behaviour. The fields we record follow the process and destination metadata LuLu
 documents. Next: per-app rules keyed to signing identity.
 
-## 4. Credential protection (opt-in beta)
-
-**What it does.** Blocks recognized AI coding agents (Claude Desktop, Claude Code,
-Codex CLI, and Cursor) and their tracked descendants from reading common local
-credential files.
-
-**How.** Built into the same Developer ID signed system extension using Apple's
-Endpoint Security framework (`ES_EVENT_TYPE_AUTH_OPEN`). Agent identity is
-matched against kernel-supplied Team ID and signing identifier (never paths or
-process names), and tracked across `fork`/`exec`/`exit` via full audit tokens.
-A metadata-only file-identity index catches existing symlinks and hard links by
-device and inode without doing I/O inside the authorization callback. Denied
-reads can be temporarily allowed for 5 minutes for that exact process
-incarnation and file.
-
-| | |
-| --- | --- |
-| ES client and file-identity index | `desktop/macos/Sources/BoxCopEndpointSecurity/` |
-| Policy, tracker, exceptions | `desktop/macos/Sources/BoxCopCore/Credential*.swift` |
-| Extension integration and peer auth | `desktop/macos/Sources/BoxCopNetworkFilter/CredentialProtection.swift` |
-| Docs | [credential-protection.md](credential-protection.md) |
-
-**Limits.** Opt-in under Protections; requires the signed release build, Full
-Disk Access, and an agent restart. Hooks `AUTH_OPEN` only (does not intercept
-`clonefile`/`rename`/`link`/`copyfile`, environment variables, Keychain or
-`ssh-agent` APIs, or inherited file descriptors). See
-[credential-protection.md](credential-protection.md) and
-[threat-model.md](threat-model.md).
-
-**Reference tools.**
-[Santa](https://github.com/northpolesec/santa) (permissive) for Endpoint
-Security architecture and execution/file controls.
-
-## 5. Machine health
+## 4. Machine health
 
 **What it does.** Finds installed software with a reviewed security finding and
 helps fix some of it.
@@ -214,15 +182,55 @@ NVD. [Gitleaks](https://github.com/gitleaks/gitleaks) (permissive) for finding
 secrets in files. Not built here. Next: a "plaintext secrets on this Mac" check
 whose patterns are shared with outbound secret detection.
 
+## Experimental (off by default): Credential protection
+
+**What it does.** Optionally blocks four recognized signed AI coding agent
+binaries (Claude Desktop, Claude Code, Codex CLI, and Cursor) and their tracked
+descendants from reading common local credential files.
+
+**How.** Built into the same Developer ID signed system extension using Apple's
+Endpoint Security framework (`ES_EVENT_TYPE_AUTH_OPEN`). Agent identity is
+matched against kernel-supplied Team ID and signing identifier (never paths or
+process names), and tracked across `fork`/`exec`/`exit` via full audit tokens.
+A metadata-only file-identity index catches existing symlinks and hard links by
+device and inode without doing I/O inside the authorization callback. Denied
+reads can be temporarily allowed for 5 minutes for that exact process
+incarnation and file.
+
+| | |
+| --- | --- |
+| ES client and file-identity index | `desktop/macos/Sources/BoxCopEndpointSecurity/` |
+| Policy, tracker, exceptions | `desktop/macos/Sources/BoxCopCore/Credential*.swift` |
+| Extension integration and peer auth | `desktop/macos/Sources/BoxCopNetworkFilter/CredentialProtection.swift` |
+| Docs | [credential-protection.md](credential-protection.md) |
+
+**Limits.** Off by default under Protections (not in onboarding, Overview,
+Events, or `BoxCop --status`); requires the signed release build, Full Disk
+Access for **BoxCop Network Filter**, and an agent restart. Hooks `AUTH_OPEN`
+only (does not intercept `clonefile`/`rename`/`link`/`copyfile`, environment
+variables, Keychain or `ssh-agent` APIs, or inherited file descriptors). Uses
+an unmuted serial ES callback across system file opens, temporary 5-minute
+exceptions do not carry across retried short-lived commands (`git`, `ssh`),
+blocking `~/.npmrc` can conflict with agent-run npm commands, and signed VM
+acceptance has only been run once against a synthetic Cursor probe (not live
+interactive sessions across all four agents, and not re-run since recent
+extension refactors). See [credential-protection.md](credential-protection.md),
+[security-audit.md](security-audit.md), and [threat-model.md](threat-model.md).
+
+**Reference tools.**
+[Santa](https://github.com/northpolesec/santa) (permissive) for Endpoint
+Security architecture and execution/file controls.
+
 ## Disabled / experimental layers retained in source
 
 ### Agent action checks (disabled)
 
 Cooperative pre-action hooks for Claude Code, Codex, and Cursor (`engine/src/host_agents.rs`,
 `engine/src/commands.rs`, `engine/src/classify.rs`, [host-agent-protection.md](host-agent-protection.md)).
-Disabled in current builds in favor of kernel-enforced Endpoint Security
-credential protection and deterministic install/containment gates; retained in
-source for legacy hook cleanup and potential future prompt/tool context.
+Disabled in current builds while BoxCop focuses on deterministic install,
+containment, and outbound gates (alongside the opt-in Endpoint Security
+credential-protection beta); retained in source for legacy hook cleanup and
+potential future prompt/tool context.
 
 ### Smart triage (disabled)
 

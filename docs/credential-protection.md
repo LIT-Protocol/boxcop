@@ -73,17 +73,35 @@ team, in addition to the existing configuring-user/root socket access check.
 
 ## Limits
 
-This is not a complete credential sandbox. Already-open/inherited descriptors,
-credentials in memory or environment variables, Keychain and SSH-agent APIs,
-custom paths, unrecognized independent tools, and helpers launched through an
-untracked broker remain outside this boundary. File identity indexing has a
-refresh window for newly created/replaced credentials accessed only by aliases.
-Hard-link copies remaining after removal of the canonical credential path lose
-index coverage after refresh. New accounts require restarting protection.
+This is not a complete credential sandbox. Hooks `AUTH_OPEN` only: cloning,
+renaming, linking, or copying a protected file (`clonefile`, `rename`, `link`,
+`exchangedata`, `copyfile`) is not intercepted. Already-open/inherited
+descriptors, credentials in memory or environment variables, Keychain and
+SSH-agent APIs, custom paths, unrecognized independent tools (including
+npm/Homebrew-installed agent CLIs), and helpers launched through an untracked
+broker remain outside this boundary. File identity indexing has a refresh window
+for newly created/replaced credentials accessed only by aliases. Hard-link
+copies remaining after removal of the canonical credential path lose index
+coverage after refresh. New accounts require restarting protection.
+
+Operational limits tracked in [security-audit.md](security-audit.md):
+
+- The ES client subscribes globally to `AUTH_OPEN` without kernel path/process
+  muting (non-agent and write-only opens take a zero-lock fast path, but every
+  file open still traverses the serial callback).
+- **Allow for 5 minutes** is keyed to the blocked process's audit token, so a
+  retried short-lived command (`git`, `ssh`) starts a new process and blocks
+  again.
+- Denials appear only as the last 5 in-memory lines on the Protections card;
+  Credential protection is not listed in Onboarding, Overview, Events,
+  notifications, or `BoxCop --status`.
+- Denying reads of `~/.npmrc` can interfere with agent-spawned `npm` commands
+  (including reading BoxCop's own `~/.npmrc` routing blocks) when `npm` runs as
+  a tracked descendant.
 
 Write-only opens are not denied by this read-protection policy. Persistence and
-write protection remain separate roadmap work. Network filtering, agent hooks,
-registry routing and install-script containment remain useful and unchanged.
+write protection remain separate roadmap work. Network filtering, registry
+routing and install-script containment remain useful and unchanged.
 
 ## Recorded VM acceptance (2026-11-13)
 
@@ -111,8 +129,11 @@ denial and waits for real expiry. Native UI controls drive pause/resume and FDA.
 These tests cover the new credential boundary and network regression, not all six
 existing product layers. The VM's install gate reported `needs_setup` (its local
 listener was not answering); no passing install-gate claim is made. Replacement
-races, every agent UI, uninstallation and sustained event/deadline stress remain
-additional acceptance work.
+races, every agent UI, `~/.npmrc` interaction with agent-run npm, uninstallation
+and sustained event/deadline stress remain additional acceptance work. Subsequent
+extension refactors (such as the December 2026 fast-path and socket-handling
+changes) passed unit tests in CI (`swift test`) but have not yet been re-run
+through the signed VM acceptance harness.
 
 ## Broader signed VM acceptance checklist
 

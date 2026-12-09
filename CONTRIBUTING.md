@@ -13,7 +13,7 @@ or send a pull request that fixes it.
 
 - A false block or a missed threat you ran into. Reproduce it with an inert
   fixture and add it as a test.
-- Any item under "Things that need improvement and suggested contributions" in
+- Any item under "Threat model, security audit, and suggested contributions" in
   the [README](README.md), or under "Open findings" in the
   [security audit](docs/security-audit.md).
 - Coverage for a package manager or agent BoxCop does not handle yet (pip, uv,

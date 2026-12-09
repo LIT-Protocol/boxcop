@@ -4,21 +4,20 @@ This directory holds the Homebrew cask definition for BoxCop (`Casks/boxcop.rb`)
 and a deterministic renderer (`render_cask.py`) for updating it from a GitHub
 release's `SHA256SUMS` file.
 
-## User install commands (once the tap repository is published)
+## User install commands
 
-Create a public GitHub repository named `LIT-Protocol/homebrew-tap` containing
-`Casks/boxcop.rb`. Users on Apple silicon Macs running macOS 14 or later can
-then install BoxCop with:
+The tap is published at [`LIT-Protocol/homebrew-tap`](https://github.com/LIT-Protocol/homebrew-tap).
+Users on Apple silicon Macs running macOS 14 or later can install BoxCop with:
+
+```sh
+brew install --cask lit-protocol/tap/boxcop
+```
+
+Or tap first, then install:
 
 ```sh
 brew tap lit-protocol/tap
 brew install --cask boxcop
-```
-
-Or in one command:
-
-```sh
-brew install --cask lit-protocol/tap/boxcop
 ```
 
 *(Note: newer Homebrew versions may prompt you to trust a third-party tap first

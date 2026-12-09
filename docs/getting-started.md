@@ -9,7 +9,13 @@ later.
 
 ## Install
 
-Open `BoxCop.dmg` and drag BoxCop to Applications. Open it from there: BoxCop
+Install with [Homebrew](https://github.com/LIT-Protocol/homebrew-tap):
+
+```sh
+brew install --cask lit-protocol/tap/boxcop
+```
+
+Or open `BoxCop.dmg` and drag BoxCop to Applications. Open it from `/Applications`: BoxCop
 asks to be moved when it is started from anywhere else, because the network extension refers to `/Applications/BoxCop.app`.
 
 BoxCop lives in the menu bar. Its icon shows the overall state, and **Open

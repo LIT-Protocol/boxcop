@@ -150,7 +150,15 @@ a:focus-visible, .btn:focus-visible { outline: 3px solid var(--gold); outline-of
 .lede { font-size: clamp(18px, 2.1vw, 21.5px); line-height: 1.45; color: #C9D8F5; max-width: 34em; margin: 24px auto 0; text-wrap: balance; }
 .actions { display: flex; gap: 14px; justify-content: center; flex-wrap: wrap; margin-top: 32px; }
 .fine { font-size: 14px; color: #9FB3DB; margin-top: 16px; }
+.fine + .fine { margin-top: 8px; }
 .fine a { color: #C9D8F5; }
+.fine code {
+  color: #EEF3FF;
+  background: rgba(16, 34, 74, .75);
+  border: 1px solid rgba(127, 176, 255, .28);
+  padding: 2px 8px;
+  border-radius: 6px;
+}
 
 /* ---------- real app screenshot ---------- */
 

@@ -1,0 +1,188 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>4 Ways We Escaped Our Own macOS sandbox-exec Proxy (and Fixed Them Without a Root CA) — BoxCop</title>
+<meta name="description" content="LaunchServices escapes, TLS ClientHello SNI fronting on shared CDNs, plain HTTP Host header smuggling, and symlinked dotfiles — four real containment bugs we reproduced and fixed in Rust without installing a MITM root CA.">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#0E2147">
+<meta property="og:title" content="4 Ways We Escaped Our Own macOS sandbox-exec Proxy (and Fixed Them Without a Root CA)">
+<meta property="og:description" content="LaunchServices escapes, TLS SNI fronting on shared CDNs, HTTP Host smuggling, and symlinked dotfiles — reproduced and fixed in BoxCop's Rust containment proxy without a root CA.">
+<meta property="og:type" content="article">
+<meta property="og:url" content="https://boxcop.litprotocol.com/blog/sandbox-exec-escapes.html">
+<meta property="og:site_name" content="BoxCop">
+<meta property="og:image" content="https://boxcop.litprotocol.com/assets/og-sandbox-escapes.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="4 Ways We Escaped Our Own sandbox-exec Proxy — LaunchServices, TLS SNI fronting, HTTP Host smuggling, and symlinked dotfiles">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="4 Ways We Escaped Our Own macOS sandbox-exec Proxy (and Fixed Them Without a Root CA)">
+<meta name="twitter:description" content="Four real containment bypasses from BoxCop's pre-launch security audit, and how we closed them in Rust without pushing a MITM root CA.">
+<meta name="twitter:image" content="https://boxcop.litprotocol.com/assets/og-sandbox-escapes.png">
+<link rel="canonical" href="https://boxcop.litprotocol.com/blog/sandbox-exec-escapes.html">
+<link rel="icon" href="../assets/favicon.svg" type="image/svg+xml">
+<link rel="icon" href="../assets/favicon-64.png" type="image/png" sizes="64x64">
+<link rel="apple-touch-icon" href="../assets/apple-touch-icon.png">
+<link rel="stylesheet" href="../styles.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+
+<main id="main">
+<div class="top post-top">
+  <header class="nav wrap">
+    <a class="brand" href="../" aria-label="BoxCop home">
+      <img src="../assets/boxcop-mark.svg" alt="" width="34" height="34">
+      <span>BoxCop</span>
+    </a>
+    <nav aria-label="Sections">
+      <a href="../#layers">Layers</a>
+      <a href="../#local">Privacy</a>
+      <a href="../#status">Limits</a>
+      <a href="https://github.com/LIT-Protocol/boxcop">GitHub</a>
+    </nav>
+    <a class="btn btn-small btn-gold" href="https://github.com/LIT-Protocol/boxcop/releases/latest/download/BoxCop-arm64.dmg">Download DMG</a>
+  </header>
+
+  <header class="wrap narrow post-hero">
+    <p class="eyebrow"><span class="chip">Pre-launch Security Audit</span> macOS Containment Deep Dive</p>
+    <h1>4 Ways We Escaped Our Own macOS <code>sandbox-exec</code> Proxy (and Fixed Them Without a Root CA)</h1>
+    <p class="lede">Before open-sourcing BoxCop, we tried to break our own npm install-script sandbox. Four realistic bypasses worked on the first try — and closing them taught us where Seatbelt and non-MITM proxies actually hold, and where they still don't.</p>
+    <div class="post-meta">
+      <span>December 2026</span>
+      <span>·</span>
+      <span>Rust · macOS Seatbelt · TLS ClientHello</span>
+      <span>·</span>
+      <span><a href="https://github.com/LIT-Protocol/boxcop/blob/main/docs/security-audit.md" style="color:#C9D8F5">Full audit log</a></span>
+    </div>
+  </header>
+</div>
+
+<article class="article">
+  <div class="wrap narrow">
+    <h2>The setup: containing npm install scripts without a root CA</h2>
+    <p>When an AI coding agent like Claude Code, Codex, or Cursor runs <code>npm install</code> on your Mac, every dependency's <code>preinstall</code>, <code>install</code>, and <code>postinstall</code> script inherits your full user permissions: your SSH keys, cloud credentials, shell profiles, and unrestricted outbound network access.</p>
+    <p>In <a href="../">BoxCop</a>, we wanted a fast, zero-cloud guardrail that runs natively on macOS without asking developers to move their workflow into Docker — and without installing a custom TLS-intercepting root CA into macOS Keychain, Node, Python, Git, and browsers. Pushing a local MITM CA breaks certificate pinning, creates fragile toolchain behavior, and turns the security tool itself into a high-value target.</p>
+    <p>Our containment layer combines two local pieces in <a href="https://github.com/LIT-Protocol/boxcop/blob/main/engine/src/package_scripts.rs"><code>engine/src/package_scripts.rs</code></a>:</p>
+    <ol>
+      <li>A thin <code>script-shell</code> wrapper wired into <code>~/.npmrc</code> that intercepts dependency lifecycle scripts inside <code>node_modules</code> (or npm's cache), registers the run over a <code>0600</code> Unix domain socket to obtain a per-run token and attribute the calling coding agent via macOS <code>LOCAL_PEERPID</code>, and <code>exec</code>s the script under <code>/usr/bin/sandbox-exec</code>.</li>
+      <li>A Seatbelt profile denying all direct networking except two loopback ports — our local allowlist proxy on <code>127.0.0.1:8795</code> and the local registry firewall on <code>127.0.0.1:8794</code> — plus write denials on persistence paths like <code>~/.npmrc</code>, shell startup files, and <code>~/Library/LaunchAgents</code>. (The same engine also powers one-off CLI containment via <code>boxcop-engine --contain</code>, which adds read denials on <code>~/.ssh</code>, <code>~/.aws</code>, <code>~/.gnupg</code>, cloud CLI configs, and Keychains.)</li>
+    </ol>
+    <p>On paper, that looked tight: direct sockets fail with <code>EPERM</code>, child processes inherit the Seatbelt profile across <code>fork</code> and <code>exec</code>, and any HTTP/HTTPS traffic has to ask our loopback proxy for an allowlisted host like <code>registry.npmjs.org</code> or <code>nodejs.org</code>.</p>
+    <p>Then we audited our own implementation before launch and tried to break out of it. Four bypasses worked immediately.</p>
+
+    <h2>Escape #1: Handing work to LaunchServices (<code>open Probe.app</code>)</h2>
+    <p>Seatbelt follows <code>fork</code> and <code>exec</code>, so spawning a detached background shell script stays trapped inside the sandbox. What we forgot is that macOS ships system daemons living <em>outside</em> your process tree that will happily spawn a new process for you over IPC.</p>
+    <p>Inside our "contained" sandbox, an install script could drop a 5-line <code>.app</code> bundle into <code>/tmp</code> (an <code>Info.plist</code> setting <code>LSBackgroundOnly = true</code> plus an executable shell script at <code>Contents/MacOS/probe</code>) and run:</p>
+<pre><code>/usr/bin/open -g -j /tmp/Probe.app</code></pre>
+    <p><code>open</code> asks LaunchServices to launch the bundle. LaunchServices spawns it as a fresh child of <code>launchd</code>, completely outside our Seatbelt profile — with full outbound network access and no write restrictions. Sending Apple Events (for example via <code>osascript -e 'tell application ...'</code>) offers the same delegation escape into an already-running unsandboxed app.</p>
+
+    <h3>The fix</h3>
+    <p>Two Seatbelt lines, shared as <code>ESCAPE_DENIALS</code> across both npm script containment and <code>boxcop-engine --contain</code>:</p>
+<pre><code>(deny lsopen)
+(deny appleevent-send)</code></pre>
+    <p>We turned the exact exploit into an automated macOS regression test (<code>contained_processes_cannot_hand_work_to_launch_services</code> in <a href="https://github.com/LIT-Protocol/boxcop/blob/main/engine/tests/audit_regressions.rs"><code>engine/tests/audit_regressions.rs</code></a>) that builds a real <code>Probe.app</code> bundle, executes <code>/usr/bin/open -g -j</code> under <code>containment::run</code>, and asserts both a non-zero exit code and that the escape marker file is never written.</p>
+
+    <h2>Escape #2: TLS SNI fronting across shared CDN edges</h2>
+    <p>Default allowlisted hosts for npm install scripts include <code>registry.npmjs.org</code> and <code>nodejs.org</code> (plus package-specific defaults like <code>github.com</code> or <code>storage.googleapis.com</code> for common native builds). Many of those hostnames sit on shared multi-tenant CDN edges like Cloudflare or Fastly.</p>
+    <p>A textbook HTTP <code>CONNECT</code> proxy does this:</p>
+    <ol>
+      <li>Receive <code>CONNECT registry.npmjs.org:443 HTTP/1.1</code>.</li>
+      <li>Check <code>registry.npmjs.org</code> against the allowlist — approved.</li>
+      <li>Resolve <code>registry.npmjs.org</code> to a public IP (a Cloudflare edge IP), open a TCP socket, reply <code>HTTP/1.1 200 Connection established</code>, and blindly relay bytes both ways.</li>
+    </ol>
+    <p>We tested this against a real public CDN during the audit. Once the proxy replied <code>200</code>, a contained client didn't ask Cloudflare for <code>registry.npmjs.org</code> at all — it simply sent a TLS <code>ClientHello</code> whose Server Name Indication (SNI) extension named a completely different site hosted on the same Cloudflare edge (such as an attacker-controlled Cloudflare Worker or proxied domain). The edge routed the TLS handshake straight to that other origin, using the allowed tunnel as a free pass to any domain sharing the CDN.</p>
+    <p>Two related variants fell out of the same tunnel logic: sending <code>CONNECT registry.npmjs.org:80</code> to smuggle raw plaintext HTTP with an arbitrary <code>Host</code> header inside an opaque tunnel, and sending TLS Encrypted Client Hello (ECH, extension <code>0xfe0d</code>) so the true destination hostname is encrypted inside the handshake.</p>
+
+    <h3>The fix (without a root CA)</h3>
+    <p>You don't need to decrypt TLS to read the <code>ClientHello</code> — it travels in the clear on the first bytes of the tunnel. We changed <code>handle_proxy_connection</code> in <a href="https://github.com/LIT-Protocol/boxcop/blob/main/engine/src/package_scripts.rs"><code>engine/src/package_scripts.rs</code></a> so that:</p>
+    <ul>
+      <li><strong>No port-80 tunnels:</strong> <code>CONNECT</code> to port 80 is refused with HTTP <code>403</code>. Plain HTTP must arrive as a forward-proxy request where we can rewrite headers.</li>
+      <li><strong>Zero bytes reach upstream until SNI is verified:</strong> On port 443, after sending <code>200 Connection established</code>, the proxy buffers the client's opening bytes (up to <code>MAX_CLIENT_HELLO = 16 KiB</code>, 10-second deadline) and runs a strict pure-Rust parser (<code>client_hello_sni</code>) before writing a single byte to the upstream socket.</li>
+      <li><strong>Strict record reassembly:</strong> The parser reassembles a <code>ClientHello</code> split across arbitrary TLS handshake records (even 1-byte fragments), rejects non-handshake records interleaved mid-hello, rejects non-TLS protocols (plain HTTP, SSH, SSLv2), rejects duplicate <code>server_name</code> extensions or trailing handshake messages sharing the record, and refuses any handshake carrying <code>EXT_ENCRYPTED_CLIENT_HELLO</code> (<code>0xfe0d</code>).</li>
+      <li><strong>Exact match or drop:</strong> Only if <code>ClientHelloSni::Host(sni)</code> matches the approved <code>CONNECT</code> hostname case-insensitively do we flush the exact buffered bytes verbatim upstream and start bidirectional relay. Any mismatch closes the socket immediately with zero bytes delivered and logs the attempted SNI host in the Events view.</li>
+    </ul>
+<pre><code>// engine/src/package_scripts.rs (simplified)
+let (data, outcome) = read_client_hello(&amp;mut stream, buffered);
+match outcome {
+    ClientHelloSni::Host(ref sni) if sni_matches_host(sni, &amp;host) =&gt; {}
+    ClientHelloSni::Host(sni) =&gt; {
+        guard.tunnel_refused(token.as_deref(), &amp;sni, port);
+        return; // zero bytes ever forwarded to upstream
+    }
+    _ =&gt; return, // NotTls, Malformed, Missing, or Encrypted (ECH)
+}</code></pre>
+
+    <div class="callout">
+      <p><b>Residual limit (no magic claims):</b> Because BoxCop deliberately refuses to install a MITM root CA, we cannot inspect the encrypted HTTP <code>Host</code> header inside an established TLS session. Classic domain fronting — sending an approved SNI like <code>registry.npmjs.org</code> and then a different HTTP <code>Host</code> header inside TLS — is stopped only where the CDN edge enforces SNI-equals-Host agreement (major CDNs like Cloudflare and Fastly reject mismatched SNI/Host by default today, but not every multi-tenant origin does).</p>
+    </div>
+
+    <h2>Escape #3: Plain HTTP <code>Host</code> header smuggling</h2>
+    <p>For plain HTTP forward-proxy requests (<code>GET http://registry.npmjs.org/foo HTTP/1.1</code>), we initially validated the host in the request URI and forwarded the client's headers straight to the origin.</p>
+    <p>That recreated the exact same shared-edge bypass in cleartext: a script could pass the URL allowlist with <code>http://registry.npmjs.org/exfil</code> while attaching <code>Host: attacker.example</code> — or even two headers with mixed casing and spacing (<code>Host:</code> plus <code>hOsT :</code>) to exploit parser discrepancies at the edge.</p>
+
+    <h3>The fix</h3>
+    <p>In forward-proxy mode, we drop every client-supplied <code>Host</code>, <code>Proxy-Authorization</code>, <code>Proxy-Connection</code>, <code>Connection</code>, and <code>Keep-Alive</code> header case-insensitively, reject <code>Transfer-Encoding</code> (avoiding chunked request smuggling), downgrade the upstream hop to <code>HTTP/1.0</code> with <code>Connection: close</code>, and synthesize a single <code>Host</code> header directly from the parsed, approved URL authority:</p>
+<pre><code>match parsed.port() {
+    Some(explicit) =&gt; { let _ = write!(head_buf, "Host: {host}:{explicit}\r\n"); }
+    None =&gt; { let _ = write!(head_buf, "Host: {host}\r\n"); }
+}</code></pre>
+    <p>Our regression test (<code>forward_proxy_sends_the_approved_host_not_the_client_supplied_one</code>) sends both <code>Host: attacker.example</code> and <code>hOsT : second.attacker.example</code> and verifies that the origin receives only one canonical <code>Host</code> header matching the approved target, with no <code>Proxy-Authorization</code> leaked.</p>
+
+    <h2>Escape #4: Symlinked dotfiles</h2>
+    <p>Our Seatbelt profile denied writes to <code>~/.zshrc</code>, <code>~/.npmrc</code>, and <code>~/Library/LaunchAgents</code>, and <code>--contain</code> denied reads from <code>~/.ssh</code> and <code>~/.aws</code>. On a fresh macOS VM, every test passed.</p>
+    <p>On a real developer Mac, lots of people keep dotfiles in a Git repo and symlink them into <code>$HOME</code> (GNU Stow, Chezmoi, Nix/Home Manager, or a manual <code>ln -s ~/dotfiles/zshrc ~/.zshrc</code>).</p>
+    <p>macOS Seatbelt evaluates <code>file-write*</code> and <code>file-read*</code> rules against <strong>resolved real paths</strong>, not symlink paths. So:</p>
+<pre><code>(deny file-write* (literal "/Users/alice/.zshrc"))</code></pre>
+    <p>silently allowed <code>echo PLANTED &gt;&gt; ~/.zshrc</code> whenever <code>~/.zshrc</code> pointed to <code>/Users/alice/dotfiles/zshrc</code>. The same applied to reading private keys through a symlinked <code>~/.ssh</code> directory.</p>
+
+    <h3>The fix</h3>
+    <p>Every protected file and directory now passes through <code>with_resolved</code> (<a href="https://github.com/LIT-Protocol/boxcop/blob/main/engine/src/package_scripts.rs"><code>engine/src/package_scripts.rs</code></a>), which canonicalizes the path via <code>fs::canonicalize</code> and emits Seatbelt rules for <em>both</em> the symlink path and its resolved target:</p>
+<pre><code>pub fn with_resolved(path: String) -&gt; Vec&lt;String&gt; {
+    match fs::canonicalize(&amp;path) {
+        Ok(real) =&gt; {
+            let real = real.to_string_lossy().into_owned();
+            if real == path { vec![path] } else { vec![path, real] }
+        }
+        Err(_) =&gt; vec![path],
+    }
+}</code></pre>
+    <p>The regression test (<code>protected_dotfiles_stay_protected_when_they_are_symlinks</code>) symlinks both <code>~/.zshrc</code> and <code>~/.ssh</code> into a separate <code>dotfiles/</code> directory, runs a contained shell attempting to append to <code>~/.zshrc</code> and read <code>~/.ssh/id_ed25519</code>, and asserts that both fail.</p>
+
+    <h2>What is still broken (open audit findings)</h2>
+    <p>We don't think a security tool earns trust by pretending its beta sandbox is airtight. All remaining open containment issues are documented in <a href="https://github.com/LIT-Protocol/boxcop/blob/main/docs/security-audit.md"><code>docs/security-audit.md</code></a> and tracked as open issues:</p>
+    <ul>
+      <li><strong>Default-allow filesystem writes (<a href="https://github.com/LIT-Protocol/boxcop/issues/34">#34</a>):</strong> The npm install-script Seatbelt profile still starts with <code>(allow default)</code> and denies a fixed list of sensitive paths. A hostile install script can still write into <code>.git/hooks</code>, <code>~/.gitconfig</code>, or sibling packages in <code>node_modules</code> — where code runs uncontained later. Moving to a strict write allowlist (current package directory, npm cache, and temp) is our highest-priority containment milestone.</li>
+      <li><strong>Fixed unauthenticated loopback ports (<a href="https://github.com/LIT-Protocol/boxcop/issues/38">#38</a>):</strong> The registry firewall (<code>127.0.0.1:8794</code>) and install-script proxy (<code>127.0.0.1:8795</code>) bind fixed loopback ports. Another local user on a shared Mac could pre-bind those ports before BoxCop starts; moving to authenticated or ephemeral bindings is tracked next.</li>
+      <li><strong>npm-only automatic routing today:</strong> Automatic install-script containment currently hooks npm's <code>script-shell</code> only; pnpm, Yarn, Bun, Python installers, and MCP servers require <code>boxcop-engine --contain</code> manually until automatic routing is expanded.</li>
+      <li><strong>Apple's deprecated <code>sandbox-exec</code>:</strong> Seatbelt remains deeply embedded in macOS itself, but Apple marks the <code>sandbox-exec</code> CLI deprecated. Endpoint Security covers file/exec enforcement long-term, while per-process network containment still needs a clean post-Seatbelt path if Apple ever removes the CLI.</li>
+    </ul>
+
+    <h2>Try it or poke more holes in it</h2>
+    <p><a href="../">BoxCop</a> is free, GPL-3.0, and 100% local (an ~8 MB synchronous Rust engine with <code>#![forbid(unsafe_code)]</code> and a native SwiftUI Mac app, zero accounts, zero telemetry, and CI-verified zero outbound egress when protections are off). If you find another bypass inside a documented boundary, we'd genuinely love to hear about it via <a href="https://github.com/LIT-Protocol/boxcop/blob/main/SECURITY.md"><code>SECURITY.md</code></a> or an issue/PR.</p>
+
+    <div class="back-row">
+      <a class="btn btn-gold" href="https://github.com/LIT-Protocol/boxcop/releases/latest/download/BoxCop-arm64.dmg">Download BoxCop for macOS</a>
+      <a class="btn btn-ghost" style="color:var(--text); border-color:var(--line);" href="https://github.com/LIT-Protocol/boxcop/blob/main/docs/security-audit.md">Read the full security audit</a>
+      <a href="../" style="margin-left:auto;">← Back to BoxCop</a>
+    </div>
+  </div>
+</article>
+</main>
+
+<footer class="foot">
+  <div class="wrap">
+    <a class="brand" href="../" aria-label="BoxCop home">
+      <img src="../assets/boxcop-mark.svg" alt="" width="30" height="30">
+      <span>BoxCop</span>
+    </a>
+    <p>Built by <a href="https://litprotocol.com">Lit Protocol</a>. GPL-3.0-or-later.</p>
+    <a href="https://github.com/LIT-Protocol/boxcop">GitHub</a>
+    <a href="https://github.com/LIT-Protocol/boxcop/blob/main/docs/threat-model.md">Threat model</a>
+    <a href="https://github.com/LIT-Protocol/boxcop/blob/main/docs/security-audit.md">Security audit</a>
+    <p class="yr">2026</p>
+  </div>
+</footer>
+</body>
+</html>

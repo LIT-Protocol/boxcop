@@ -2,9 +2,10 @@
 
 The marketing site for BoxCop. It is a static page with no build step:
 
-- `index.html`: the whole site, one page.
-- `styles.css`: all styles, including dark mode and the phone layout.
-- `assets/`: the BoxCop mark, the app icon and the favicons, copied from `../brand/`.
+- `index.html`: main product landing page, including OpenGraph and Twitter Card metadata.
+- `blog/`: static engineering writeups sharing `styles.css` (e.g. `blog/sandbox-exec-escapes.html`).
+- `styles.css`: all styles, including dark mode, article typography, and the phone layout.
+- `assets/`: the BoxCop mark, app icon, favicons, real app screenshots (`app-events-*.png`), and 1200x630 OpenGraph preview cards (`og-card.png`, `og-sandbox-escapes.png`).
 
 There is no JavaScript, no framework, no external font, no CDN, no tracker and no cookie.
 The hero uses real light and dark screenshots rendered from `BoxCop --dev-interface-preview`

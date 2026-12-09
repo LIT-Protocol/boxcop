@@ -19,7 +19,13 @@ Coding agents run `npm install`, postinstall scripts, and shell commands with yo
 
 ## Install and verify in 30 seconds
 
-Download `BoxCop-arm64.dmg` above or grab the versioned DMG from the [latest release](https://github.com/LIT-Protocol/boxcop/releases/latest) (Developer ID signed and notarized; `SHA256SUMS` and `build-evidence.json` attached) and drag BoxCop to `/Applications`.
+Install with [Homebrew](https://github.com/LIT-Protocol/homebrew-tap):
+
+```sh
+brew install --cask lit-protocol/tap/boxcop
+```
+
+Or download `BoxCop-arm64.dmg` above / grab the versioned DMG from the [latest release](https://github.com/LIT-Protocol/boxcop/releases/latest) (Developer ID signed and notarized; `SHA256SUMS` and `build-evidence.json` attached) and drag BoxCop to `/Applications`.
 
 First launch gives you a single screen with an opt-in switch per layer. Any lines BoxCop adds to `~/.npmrc` are clearly marked and removed cleanly when you turn a layer off. See [docs/getting-started.md](docs/getting-started.md) for setup, CLI status checks (`BoxCop --status`), and uninstall steps, or jump to [Build from source](#build-from-source) if you prefer compiling it yourself.
 

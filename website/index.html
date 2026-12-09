@@ -7,9 +7,21 @@
 <meta name="description" content="Free, open-source macOS app (GPL-3.0) that puts local guardrails around AI coding agents and daily package installs. Rust engine, native SwiftUI, zero telemetry.">
 <meta name="color-scheme" content="light dark">
 <meta name="theme-color" content="#0E2147">
-<meta property="og:title" content="BoxCop">
-<meta property="og:description" content="Open-source local guardrails for Macs running AI coding agents. No account, no cloud, no telemetry.">
+<meta property="og:title" content="BoxCop — Open-source local guardrails for AI coding agents on macOS">
+<meta property="og:description" content="Free, open-source macOS app (GPL-3.0) with an ~8 MB Rust engine and native SwiftUI UI. Blocks malicious npm/PyPI releases, sandboxes install scripts, and stops outbound threat hosts. No account, no root CA, no telemetry.">
 <meta property="og:type" content="website">
+<meta property="og:url" content="https://boxcop.litprotocol.com/">
+<meta property="og:site_name" content="BoxCop">
+<meta property="og:image" content="https://boxcop.litprotocol.com/assets/og-card.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="BoxCop open-source local guardrails for AI coding agents on macOS, showing the native SwiftUI Events window blocking malicious npm installs and postinstall connections">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="BoxCop — Open-source local guardrails for AI coding agents on macOS">
+<meta name="twitter:description" content="Free, open-source macOS app (GPL-3.0) that checks what agents install, sandboxes install scripts, and blocks threat hosts. No root CA, no telemetry.">
+<meta name="twitter:image" content="https://boxcop.litprotocol.com/assets/og-card.png">
+<meta name="twitter:image:alt" content="BoxCop native macOS Events window blocking malicious npm installs and postinstall script network attempts">
+<link rel="canonical" href="https://boxcop.litprotocol.com/">
 <link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
 <link rel="icon" href="assets/favicon-64.png" type="image/png" sizes="64x64">
 <link rel="apple-touch-icon" href="assets/apple-touch-icon.png">
@@ -29,6 +41,7 @@
       <a href="#layers">Layers</a>
       <a href="#local">Privacy</a>
       <a href="#status">Limits</a>
+      <a href="blog/sandbox-exec-escapes.html">Writeup</a>
       <a href="https://github.com/LIT-Protocol/boxcop">GitHub</a>
     </nav>
     <a class="btn btn-small btn-gold" href="https://github.com/LIT-Protocol/boxcop/releases/latest/download/BoxCop-arm64.dmg">Download DMG</a>
@@ -42,6 +55,7 @@
       <a class="btn btn-gold" href="https://github.com/LIT-Protocol/boxcop/releases/latest/download/BoxCop-arm64.dmg">Download for macOS</a>
       <a class="btn btn-ghost" href="https://github.com/LIT-Protocol/boxcop">View source on GitHub</a>
     </div>
+    <p class="fine">Or via Homebrew: <code>brew install --cask lit-protocol/tap/boxcop</code></p>
     <p class="fine">Developer ID signed &amp; notarized (<a href="https://github.com/LIT-Protocol/boxcop/releases/latest">SHA256SUMS</a>). No account. No telemetry. No root CA / TLS MITM.</p>
   </section>
 
@@ -184,6 +198,7 @@
     </a>
     <p>Built by <a href="https://litprotocol.com">Lit Protocol</a>. GPL-3.0-or-later.</p>
     <a href="https://github.com/LIT-Protocol/boxcop">GitHub</a>
+    <a href="blog/sandbox-exec-escapes.html">Sandbox writeup</a>
     <a href="https://github.com/LIT-Protocol/boxcop/blob/main/docs/threat-model.md">Threat model</a>
     <a href="https://github.com/LIT-Protocol/boxcop/blob/main/docs/security-audit.md">Security audit</a>
     <p class="yr">2026</p>

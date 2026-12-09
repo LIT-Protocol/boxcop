@@ -54,7 +54,7 @@ broader ecosystem coverage, then optional team workflows.
 
 ## Risks
 
-- **Scope.** Five layers is a lot. Integration quality and staying out of the
+- **Scope.** Four core layers plus an Endpoint Security beta is a lot. Integration quality and staying out of the
   developer's way matter more than layer count.
 - **Maintenance load.** We own every layer, and package managers and coding
   agents keep moving.

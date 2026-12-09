@@ -149,8 +149,9 @@ The app identifier is `local.sentinel.endpoint` and the extension identifier is
 `local.sentinel.endpoint.network-filter`. These are unchanged from the app BoxCop
 was ported from, because the Developer ID provisioning profiles are bound to
 them. Both need the `content-filter-provider-systemextension` capability; the app
-also needs `com.apple.developer.system-extension.install`. No Endpoint Security
-entitlement is requested.
+also needs `com.apple.developer.system-extension.install`, and the shared
+system extension profile also includes `com.apple.developer.endpoint-security.client`
+for the opt-in credential protection beta (see [credential-protection.md](credential-protection.md)).
 
 `./build.sh` validates both profiles, embeds the extension with the bundled threat
 list, signs, notarizes and staples. See [releasing.md](releasing.md). The app and

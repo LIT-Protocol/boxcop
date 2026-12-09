@@ -23,11 +23,12 @@ with, and outbound control too in a signed release build. Choose the layers you
 want and click **Turn on protection**. Anything macOS still needs from you then
 appears on Overview under "Needs you".
 
-Optional **Credential protection (beta)** is off by default and can be enabled
-under **Protections** in signed release builds. It uses Apple's Endpoint
-Security framework to block recognized coding agents and their descendants from
-reading common local credential files, and requires Full Disk Access plus an
-agent restart.
+Optional **Credential protection (experimental beta)** is off by default and can
+be enabled under **Protections** in signed release builds (it is not included in
+onboarding, Overview, Events, or `BoxCop --status`). It uses Apple's Endpoint
+Security framework (`AUTH_OPEN`) to deny four recognized signed agent binaries
+and their descendants from reading common local credential files, and requires
+Full Disk Access for **BoxCop Network Filter** plus an agent restart.
 
 Some layers need something from you or from macOS:
 
@@ -36,7 +37,7 @@ Some layers need something from you or from macOS:
 | Install gate | Starts a local registry check and routes npm and pnpm through it by adding a marked block to `~/.npmrc` | Nothing |
 | Containment | Routes npm install scripts through BoxCop's sandbox wrapper, with another marked line in `~/.npmrc` | Nothing |
 | Outbound control | Installs a network extension that records new connections and blocks listed hosts | Approve the extension in System Settings, then allow the network filter. Signed builds only. |
-| Credential protection *(opt-in beta)* | Uses Endpoint Security (`AUTH_OPEN`) in the same extension to deny reads of SSH/AWS/gcloud/registry credentials by recognized agents | Enable under **Protections**, grant Full Disk Access to **BoxCop Network Filter**, and restart agents. Signed builds only. |
+| Credential protection *(experimental, off by default)* | Uses Endpoint Security (`AUTH_OPEN`) in the same extension to deny reads of SSH/AWS/gcloud/registry credentials by four recognized signed agents | Enable under **Protections**, grant Full Disk Access to **BoxCop Network Filter**, and restart agents. Signed builds only; see [credential-protection.md](credential-protection.md) for current limits. |
 | Machine health | Scans installed software for reviewed findings | Nothing |
 
 You can change any of this later under Protections.

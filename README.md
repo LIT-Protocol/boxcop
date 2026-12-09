@@ -7,7 +7,7 @@ BoxCop is a free, open-source macOS app (Apple Silicon, macOS 14+, beta) that pu
 
 [![Download BoxCop for macOS (Apple Silicon DMG)](docs/images/download-macos.svg)](https://github.com/LIT-Protocol/boxcop/releases/latest/download/BoxCop-arm64.dmg)
 
-Coding agents run `npm install`, postinstall scripts, and shell commands with your user permissions and credentials in reach, faster than you can review what they pull down. BoxCop puts fast, auditable checks at five local choke points: package downloads, install scripts, outbound connections, credential file opens, and local software inventory. It runs a single ~8 MB synchronous Rust engine behind a native SwiftUI app and macOS system extension — no account, no cloud service, no custom root CA / TLS interception, and no telemetry.
+Coding agents run `npm install`, postinstall scripts, and shell commands with your user permissions and credentials in reach, faster than you can review what they pull down. BoxCop puts fast, auditable checks at four main local boundaries — package downloads, install scripts, outbound connections, and local software inventory — plus an optional, off-by-default Endpoint Security credential-read guard. It runs a single ~8 MB synchronous Rust engine behind a native SwiftUI app and macOS system extension — no account, no cloud service, no custom root CA / TLS interception, and no telemetry.
 
 <p align="center">
   <picture>
@@ -50,8 +50,8 @@ BoxCop runs entirely on your Mac across three local privilege boundaries, with z
     │                                  └─ Drops listed threat hosts before payload;
     │                                     AES-256-GCM encrypted local journal
     │
-    └── Agent credential opens ────► Endpoint Security AUTH_OPEN (root sysext, Swift)
-                                       └─ Blocks SSH/AWS/gcloud/registry reads for
+    └── Agent credential opens ────► Endpoint Security AUTH_OPEN (opt-in beta, Swift)
+        (off by default, experimental) └─ Denies SSH/AWS/gcloud/registry reads for
                                           signed Claude / Codex / Cursor & descendants
 
   BoxCop.app (SwiftUI) ◄── stdin/stdout NDJSON pipe ──► boxcop-engine (~8 MB Rust)
@@ -100,16 +100,7 @@ A macOS Network Extension (`NEFilterDataProvider`) that sees new outgoing connec
 
 *Limits:* Exact hostnames only (no subdomain matching, direct-IP blocking, per-app rules, or TLS/payload inspection). The bundled threat list updates with app releases. Details in [docs/outgoing-connections.md](docs/outgoing-connections.md).
 
-### 4. Credential protection *(opt-in beta, signed release builds)*
-
-Built into the same system extension via Apple's Endpoint Security framework (`ES_EVENT_TYPE_AUTH_OPEN`).
-
-- Denies read opens of SSH private keys, `~/.aws/credentials`, AWS SSO caches, gcloud application default credentials, `~/.npmrc`, `~/.pypirc`, and `~/.netrc` for signed Claude Desktop, Claude Code, Codex CLI, and Cursor processes and their tracked descendants (matched by kernel-verified Team ID + signing identifier and tracked across `fork`/`exec`/`exit` via full audit tokens).
-- Opt-in under **Protections**; requires Full Disk Access and an agent restart. Denied reads can be temporarily allowed for 5 minutes for that exact process incarnation and file.
-
-*Limits:* Hooks `AUTH_OPEN` only (does not intercept file clone/rename/link tricks, environment variables, Keychain/`ssh-agent` APIs, or inherited file descriptors). Details in [docs/credential-protection.md](docs/credential-protection.md).
-
-### 5. Machine health
+### 4. Machine health
 
 Read-only background scan of `/Applications`, Homebrew, Python, npm, and common runtime version managers (`nvm`, `pyenv`, `uv`, `rbenv`, `asdf`, `mise`), matched against a hand-reviewed set of security advisories.
 
@@ -117,6 +108,15 @@ Read-only background scan of `/Applications`, Homebrew, Python, npm, and common 
 - Includes guided updates (preview, approve, apply, rescan) for selected Homebrew formulae and Pillow, plus CLI output formatted for scripts or coding agents (`BoxCop --software-inventory --format findings|agent`).
 
 *Limits:* Curated advisory set rather than general OSV/CVE matching; does not inspect embedded Electron/Chromium runtimes or scan for plaintext secrets on disk. Details in [docs/software-exposure.md](docs/software-exposure.md).
+
+### Experimental (off by default): Credential protection *(signed release builds)*
+
+Built into the same system extension via Apple's Endpoint Security framework (`ES_EVENT_TYPE_AUTH_OPEN`), and off by default under **Protections** (not shown in onboarding, Overview, Events, or `BoxCop --status`).
+
+- Denies read opens of conventional SSH private keys, `~/.aws/credentials`, AWS SSO caches, gcloud application default credentials, `~/.npmrc`, `~/.pypirc`, and `~/.netrc` for four hardcoded signed binaries (Claude Desktop, Claude Code, Codex CLI, and Cursor) and their tracked descendants (matched by kernel-verified Team ID + signing identifier and tracked across `fork`/`exec`/`exit` via full audit tokens).
+- Requires Full Disk Access for **BoxCop Network Filter** and an agent restart.
+
+*Limits & current status:* Early opt-in beta with major open gaps in [docs/credential-protection.md](docs/credential-protection.md) and [docs/security-audit.md](docs/security-audit.md): hooks `AUTH_OPEN` only (does not intercept `clonefile`/`rename`/`link`/`copyfile`, environment variables, Keychain/`ssh-agent` APIs, or inherited file descriptors); does not recognize npm/Homebrew-installed CLIs or other agents; uses an unmuted serial ES callback across system file opens; temporary 5-minute exceptions are keyed to the blocked process incarnation so retried short-lived commands (`git`, `ssh`) block again; denials appear only as the last 5 in-memory lines on the Protections card; blocking `~/.npmrc` can conflict with agent-run npm commands; and live VM acceptance has only been run once against a synthetic Cursor probe (not live interactive sessions across all four agents, and not re-run since recent extension refactors).
 
 See [docs/layers.md](docs/layers.md) for a fuller breakdown of how all layers fit together and how BoxCop credits open-source reference tools (LuLu, Santa, sandbox-runtime, nono, OSV-Scanner, SkillSpector).
 

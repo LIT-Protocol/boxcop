@@ -37,6 +37,16 @@ npm install boxcop-test-malware
 
 `boxcop-test-malware` is a built-in synthetic test rule that always fails with `BOXCOP_KNOWN_MALWARE` (nothing is downloaded, nothing hits npmjs.org) and shows up in the Events view.
 
+## 40-second live demo
+
+Recorded on macOS with signed BoxCop 1.1.1 (SIP enabled): blocking `npm install boxcop-test-malware`, sandboxing a hostile `postinstall` script without a root CA, and denying `~/.aws/credentials` reads + outbound exfil via `boxcop-engine --contain`.
+
+<p align="center">
+  <a href="https://boxcop.litprotocol.com/#demo">
+    <img alt="Watch 40-second live BoxCop macOS demo showing Install gate, postinstall Containment, and CLI --contain blocking malware, ~/.zshrc persistence, and ~/.aws/credentials reads" src="docs/images/demo-video-preview.jpg" width="840">
+  </a>
+</p>
+
 ## Architecture
 
 BoxCop runs entirely on your Mac across three local privilege boundaries, with zero cloud backend and no MITM root certificate:

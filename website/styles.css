@@ -172,6 +172,27 @@ a:focus-visible, .btn:focus-visible { outline: 3px solid var(--gold); outline-of
 }
 .shot figcaption { text-align: center; font-size: 14px; color: #9FB3DB; margin: 18px auto 0; max-width: 48em; }
 
+/* ---------- live demo video ---------- */
+
+.demo-frame { margin: 36px auto 0; max-width: 980px; }
+.demo-video {
+  display: block;
+  width: 100%;
+  height: auto;
+  aspect-ratio: 16 / 9;
+  border-radius: 14px;
+  border: 1px solid var(--line);
+  background: #081226;
+  box-shadow: 0 28px 64px -22px rgba(8, 18, 38, .48);
+}
+.demo-frame figcaption {
+  text-align: center;
+  font-size: 14px;
+  color: var(--muted);
+  margin: 14px auto 0;
+  max-width: 52em;
+}
+
 /* ---------- sections ---------- */
 
 .band { padding: 96px 0; }

@@ -38,6 +38,7 @@
       <span>BoxCop</span>
     </a>
     <nav aria-label="Sections">
+      <a href="#demo">Demo</a>
       <a href="#layers">Layers</a>
       <a href="#local">Privacy</a>
       <a href="#status">Limits</a>
@@ -76,6 +77,22 @@
     <p class="kicker">The problem</p>
     <p class="big">An AI coding agent on your Mac runs with your full user permissions. So does everything it installs or executes.</p>
     <p class="body">That Mac holds your SSH keys, cloud credentials, private repos, and logged-in sessions. One compromised npm package or one rogue postinstall script is enough to reach them. BoxCop puts fast, deterministic checks at the main local choke points without getting in your way.</p>
+  </div>
+</section>
+
+<section class="band alt" id="demo">
+  <div class="wrap">
+    <p class="kicker">See it in action</p>
+    <h2 class="h">40 seconds of live local blocks on macOS</h2>
+    <p class="sub">Recorded on macOS with signed BoxCop 1.1.1 (SIP enabled): blocking a malicious npm install before download, sandboxing a hostile <code>postinstall</code> script without a root CA, and denying credential reads with <code>boxcop-engine --contain</code>.</p>
+    <figure class="demo-frame">
+      <video class="demo-video" controls playsinline preload="metadata" poster="assets/demo-poster.jpg" width="1920" height="1080">
+        <source src="assets/boxcop-demo.mp4" type="video/mp4">
+        <track kind="captions" src="assets/boxcop-demo.vtt" srclang="en" label="English">
+        Your browser does not support HTML5 video. <a href="assets/boxcop-demo.mp4">Download the 1080p MP4 demo</a>.
+      </video>
+      <figcaption>Unedited real-time run in a disposable macOS VM using synthetic test fixtures (<code>boxcop-test-malware</code>, a local mock <code>postinstall</code> script, and a fake <code>~/.aws/credentials</code> file).</figcaption>
+    </figure>
   </div>
 </section>
 

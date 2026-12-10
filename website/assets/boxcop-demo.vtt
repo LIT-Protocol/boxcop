@@ -1,0 +1,22 @@
+WEBVTT
+
+00:00.300 --> 00:05.550
+Install gate (1 of 3): An agent runs npm install on a known malicious package (boxcop-test-malware).
+
+00:05.800 --> 00:10.650
+Blocked locally before download with HTTP 403 BOXCOP_KNOWN_MALWARE. Nothing hits npmjs.org, and the event appears in BoxCop Events.
+
+00:10.900 --> 00:15.100
+Containment (2 of 3): A dependency runs a postinstall script attempting to exfiltrate data and append to ~/.zshrc.
+
+00:15.350 --> 00:24.100
+Sandboxed locally under sandbox-exec without a root CA: outbound exfil returns 403, the ~/.zshrc write fails with EPERM, a macOS alert fires, and BoxCop logs the event.
+
+00:24.350 --> 00:28.100
+CLI containment (3 of 3): Wrapping an untrusted script with boxcop-engine --contain locks down credentials and network access.
+
+00:28.350 --> 00:36.200
+Reading ~/.aws/credentials fails with Operation not permitted and outbound upload returns 403 — all logged locally in BoxCop Events.
+
+00:36.400 --> 00:39.800
+BoxCop: Open-source local guardrails for AI coding agents on macOS. Install via Homebrew: brew install --cask lit-protocol/tap/boxcop.

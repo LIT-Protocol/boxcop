@@ -75,6 +75,11 @@ When enabled:
 - **Signed-feed precedence:** Confirmed (`BOXCOP_KNOWN_MALWARE`) and reported
   (`BOXCOP_REPORTED_MALWARE`) malware blocks always take precedence over
   minimum release age, even for brand-new releases.
+- **Settings file failures:** A missing settings file means off. A file that
+  is not a private (`0600`) regular file owned by you, is a symlink, or does not
+  parse is ignored, so the setting reads as off and the app shows **Off**. A
+  transient read error keeps the last setting that was read rather than turning
+  the cooldown off.
 - `/status` reports `"release_age_policy": null` when off, or the active npm
   cooldown settings when on. PyPI is not affected by this setting.
 

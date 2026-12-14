@@ -42,6 +42,7 @@ pub const ARTIFACT_LIMIT: u64 = 1024 * 1024 * 1024;
 pub const TEST_PACKAGE: &str = "boxcop-test-malware";
 pub const RELEASE_AGE_FILE: &str = "release-age.json";
 pub const MAX_NPM_MIN_RELEASE_AGE_HOURS: u32 = 24 * 365;
+const MAX_NPM_MIN_RELEASE_AGE_SECONDS: u64 = MAX_NPM_MIN_RELEASE_AGE_HOURS as u64 * 3600;
 const MAX_RELEASE_AGE_BYTES: u64 = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,7 +66,7 @@ impl NpmReleaseAgePolicy {
             None
         } else {
             Some(Self {
-                min_age_seconds: seconds,
+                min_age_seconds: seconds.min(MAX_NPM_MIN_RELEASE_AGE_SECONDS),
             })
         }
     }
@@ -145,12 +146,26 @@ impl ReleaseAgeSettings {
         match &self.backing {
             ReleaseAgeBacking::Fixed(lock) => *lock.lock().unwrap_or_else(|e| e.into_inner()),
             ReleaseAgeBacking::File { path, cache } => {
-                let Ok(mut file) = open_readonly_nofollow(path) else {
-                    *cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                    return None;
+                // A missing file means the setting was never turned on. Any other I/O failure
+                // (descriptor exhaustion under load, a transient read error) keeps the last
+                // policy that was read so the cooldown does not silently switch off.
+                let last_known = || {
+                    cache
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .as_ref()
+                        .and_then(|(_, policy)| *policy)
+                };
+                let mut file = match open_readonly_nofollow(path) {
+                    Ok(file) => file,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                        *cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                        return None;
+                    }
+                    Err(_) => return last_known(),
                 };
                 let Ok(meta) = file.metadata() else {
-                    return None;
+                    return last_known();
                 };
                 if !meta.file_type().is_file()
                     || meta.uid() != current_uid()
@@ -177,8 +192,10 @@ impl ReleaseAgeSettings {
                     .take(MAX_RELEASE_AGE_BYTES + 1)
                     .read_to_end(&mut raw)
                     .is_err()
-                    || raw.len() as u64 > MAX_RELEASE_AGE_BYTES
                 {
+                    return last_known();
+                }
+                if raw.len() as u64 > MAX_RELEASE_AGE_BYTES {
                     return None;
                 }
                 let parsed = parse_release_age_file(&raw);
@@ -563,11 +580,18 @@ pub fn is_self_test(ecosystem: &str, name: &str) -> bool {
 }
 
 pub fn whole_package(verdicts: &[Value]) -> Value {
-    let rank = |v: &Value| match v["refused"].as_str() {
-        Some("confirmed") => 0u8,
-        Some("reported") => 1u8,
-        Some("too_new") => 2u8,
-        _ => 3u8,
+    // Feed verdicts outrank the cooldown. Among cooldown blocks, report the release that becomes
+    // eligible first (timed releases before ones missing a publish time), so the message names
+    // the earliest time the package can actually be installed.
+    let rank = |v: &Value| {
+        let tier = match v["refused"].as_str() {
+            Some("confirmed") => 0u8,
+            Some("reported") => 1u8,
+            Some("too_new") => 2u8,
+            _ => 3u8,
+        };
+        let eligible = v["eligible_at"].as_str();
+        (tier, eligible.is_none(), eligible.unwrap_or("").to_string())
     };
     match verdicts {
         [] => Value::Null,
@@ -722,7 +746,11 @@ impl Firewall {
                 "missing_publish_time": true,
             }));
         };
-        let min_duration = chrono::Duration::seconds(policy.min_age_seconds as i64);
+        // `min_age_seconds` is a public field; clamp it so an oversized value can neither wrap
+        // negative (allowing everything) nor overflow chrono.
+        let min_duration = chrono::Duration::seconds(
+            policy.min_age_seconds.min(MAX_NPM_MIN_RELEASE_AGE_SECONDS) as i64,
+        );
         if now.signed_duration_since(published_at) >= min_duration {
             return None;
         }

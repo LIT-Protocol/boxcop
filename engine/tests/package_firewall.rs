@@ -13,8 +13,8 @@ use boxcop_engine::package_intelligence::{
     sign, verify, Policy, PolicyStore,
 };
 use boxcop_engine::package_proxy::{
-    artifact_url, ArtifactStream, Firewall, NpmReleaseAgePolicy, RegistryServer,
-    ReleaseAgeSettings, UpstreamClient, UpstreamError, NPM_INSTALL_MEDIA_TYPE,
+    artifact_url, whole_package, ArtifactStream, Firewall, FirewallError, NpmReleaseAgePolicy,
+    RegistryServer, ReleaseAgeSettings, UpstreamClient, UpstreamError, NPM_INSTALL_MEDIA_TYPE,
 };
 use boxcop_engine::package_routing::{disable, enable, status, BLOCK, REGISTRY};
 use boxcop_engine::package_service::provision;
@@ -1264,4 +1264,109 @@ fn npm_minimum_release_age_cutoff_ranges_pins_missing_times_and_feed_precedence(
     );
 
     server.shutdown();
+}
+
+#[test]
+fn release_age_settings_keep_last_policy_when_the_file_cannot_be_read() {
+    use boxcop_engine::fs_util::current_uid;
+    use std::os::unix::fs::PermissionsExt;
+    if current_uid() == 0 {
+        return; // root ignores file modes, so the unreadable case cannot be produced.
+    }
+    let dir = TempDir::new().unwrap();
+    let settings = ReleaseAgeSettings::in_directory(dir.path());
+    assert_eq!(settings.current(), None, "off by default");
+    settings.set_npm_min_age_hours(24).unwrap();
+    assert_eq!(settings.min_age_hours(), 24);
+    let path = dir.path().join("release-age.json");
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    // An I/O failure other than "not found" must not silently turn the cooldown off.
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+    assert_eq!(settings.min_age_hours(), 24);
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    // Removing the file is the documented way back to the default (off).
+    fs::remove_file(&path).unwrap();
+    assert_eq!(settings.current(), None);
+    // Symlinks are never followed.
+    fs::write(
+        dir.path().join("elsewhere.json"),
+        br#"{"npm_min_age_hours":24}"#,
+    )
+    .unwrap();
+    symlink(dir.path().join("elsewhere.json"), &path).unwrap();
+    assert_eq!(settings.current(), None);
+}
+
+#[test]
+fn oversized_release_age_policy_never_wraps_into_allowing_new_releases() {
+    let dir = TempDir::new().unwrap();
+    let key = SigningKey::from_bytes(&[7u8; 32]);
+    let store = Arc::new(RwLock::new(
+        PolicyStore::open(
+            dir.path().join("policy.json"),
+            key.verifying_key().to_bytes().to_vec(),
+        )
+        .unwrap(),
+    ));
+    let upstream = Arc::new(TimedNpmUpstream::new(vec![(
+        "huge-age",
+        npm_fixture_doc(
+            "huge-age",
+            &[("1.0.0", Some("2026-12-10T11:00:00Z"))],
+            json!({"latest": "1.0.0"}),
+            true,
+        ),
+    )]));
+    let now = Utc.with_ymd_and_hms(2026, 12, 10, 12, 0, 0).unwrap();
+    let fw = Firewall::new(store, vec![b'k'; 32], Some(upstream), None, None)
+        .with_clock(Arc::new(move || now))
+        .with_npm_min_release_age(Some(NpmReleaseAgePolicy {
+            min_age_seconds: u64::MAX,
+        }));
+    let verdict = fw
+        .refusal("/refused/BOXCOP_RELEASE_TOO_NEW/npm/huge-age/1.0.0/huge-age-1.0.0.tgz")
+        .unwrap();
+    assert_eq!(verdict["refused"], "too_new");
+    match fw.npm_artifact("/npm/huge-age/-/huge-age-1.0.0.tgz") {
+        Err(FirewallError::Blocked(v)) => assert_eq!(v["refused"], "too_new"),
+        other => panic!("expected a cooldown block, got {:?}", other.map(|_| ())),
+    }
+    assert_eq!(
+        NpmReleaseAgePolicy::from_seconds(u64::MAX)
+            .unwrap()
+            .min_age_hours(),
+        24 * 365
+    );
+}
+
+#[test]
+fn whole_package_cooldown_block_names_the_earliest_eligible_release() {
+    let too_new = |ver: &str, eligible: Option<&str>| {
+        json!({
+            "decision": "block", "reports": [], "ecosystem": "npm", "name": "fresh",
+            "version": ver, "refused": "too_new",
+            "published_at": eligible.map(|_| "2026-12-10T00:00:00Z"),
+            "eligible_at": eligible, "min_age_seconds": 86400,
+            "missing_publish_time": eligible.is_none(),
+        })
+    };
+    let rows = vec![
+        too_new("1.0.2", None),
+        too_new("1.0.1", Some("2026-12-12T00:00:00Z")),
+        too_new("1.0.0", Some("2026-12-11T00:00:00Z")),
+    ];
+    let merged = whole_package(&rows);
+    assert_eq!(merged["eligible_at"], "2026-12-11T00:00:00Z");
+    assert!(merged["version"].is_null());
+
+    // A feed verdict still outranks every cooldown block.
+    let mut with_feed = rows.clone();
+    with_feed.push(
+        json!({"decision": "review", "reports": [], "ecosystem": "npm",
+        "name": "fresh", "version": "0.9.0", "refused": "reported"}),
+    );
+    assert_eq!(whole_package(&with_feed)["refused"], "reported");
 }

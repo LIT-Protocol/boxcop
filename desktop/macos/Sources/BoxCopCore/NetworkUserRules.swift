@@ -324,7 +324,26 @@ public struct NetworkUserRuleStore: Sendable {
                 throw CocoaError(.fileWriteNoPermission)
             }
         }
-        try Data(policy.serialize().utf8).write(to: url, options: .atomic)
-        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        // Create the replacement as 0600 from the start (never briefly umask-readable), flush it, then rename it
+        // over the old file so readers see either the old or the new list, never a partial write.
+        let bytes = Array(policy.serialize().utf8)
+        let temp = url.deletingLastPathComponent()
+            .appendingPathComponent(".\(Self.filename).\(UUID().uuidString).tmp")
+        let fd = open(temp.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw CocoaError(.fileWriteNoPermission) }
+        var written = 0
+        var ok = fchmod(fd, 0o600) == 0
+        while ok && written < bytes.count {
+            let count = bytes.withUnsafeBytes { write(fd, $0.baseAddress!.advanced(by: written), bytes.count - written) }
+            if count < 0 && errno == EINTR { continue }
+            if count <= 0 { ok = false; break }
+            written += count
+        }
+        ok = ok && fsync(fd) == 0
+        ok = close(fd) == 0 && ok
+        guard ok, rename(temp.path, url.path) == 0 else {
+            unlink(temp.path)
+            throw CocoaError(.fileWriteUnknown)
+        }
     }
 }

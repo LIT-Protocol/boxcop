@@ -211,6 +211,26 @@ final class NetworkUserRulesTests: XCTestCase {
         XCTAssertEqual(try String(contentsOf: victim), "untouched")
     }
 
+    func testRuleStoreSaveReplacesUnsafeFileAtomicallyWithPrivateModeAndNoLeftovers() throws {
+        let dir = try directory()
+        let store = NetworkUserRuleStore(directory: dir)
+        // A pre-existing world-readable rule file is replaced by a private one, not chmod-ed in place.
+        try Data("example.test\n".utf8).write(to: store.url)
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: store.url.path)
+        XCTAssertThrowsError(try store.load())
+
+        let previous = umask(0o022)
+        defer { umask(previous) }
+        try store.save(try NetworkUserRulePolicy(text: "*.example.test\n"))
+        let attrs = try FileManager.default.attributesOfItem(atPath: store.url.path)
+        XCTAssertEqual((attrs[.posixPermissions] as? NSNumber)?.intValue, 0o600)
+        XCTAssertEqual(try store.load().patterns, ["*.example.test"])
+
+        try store.save(try NetworkUserRulePolicy())
+        XCTAssertEqual(try store.load().patterns, [])
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: dir.path), [NetworkUserRuleStore.filename])
+    }
+
     func testUserRuleEventDecisionFeedReasonAndSignedControlCommands() throws {
         let policy = try NetworkUserRulePolicy(text: "*.example.test\n")
         let match = try XCTUnwrap(policy.match(urlHost: "sub.example.test", remoteHostname: nil))

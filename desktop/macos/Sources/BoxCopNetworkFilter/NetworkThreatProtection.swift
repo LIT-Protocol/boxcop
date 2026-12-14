@@ -77,9 +77,31 @@ final class NetworkThreatProtection: @unchecked Sendable {
                 userRulesLoadError = nil
             } catch {
                 userRules = try! NetworkUserRulePolicy()
-                userRulesLoadError = "Cannot read saved outbound rules. Custom rules are inactive until updated."
+                userRulesLoadError = Self.unreadableUserRulesMessage
             }
+        } else {
+            // The storage directory exists but failed validation: saved rules were not read, so say so
+            // instead of presenting an empty list as if no rules were saved.
+            userRulesLoadError = Self.unreadableUserRulesMessage
         }
+    }
+
+    private static let unreadableUserRulesMessage =
+        "Cannot read saved outbound rules. Custom rules are inactive; adding or removing a rule replaces the unreadable saved list."
+
+    /// Rules an edit should start from. After a failed load, retry once so a recovered file is not overwritten
+    /// with only the new rule; report whether the edit will replace a still-unreadable saved list.
+    private func userRulesForEdit() -> (rules: NetworkUserRulePolicy, replacesUnreadable: Bool) {
+        let (current, failed) = lock.withLock { (userRules, userRulesLoadError != nil) }
+        guard failed else { return (current, false) }
+        if let reloaded = try? userRuleStore.load() {
+            lock.withLock {
+                userRules = reloaded
+                userRulesLoadError = nil
+            }
+            return (reloaded, false)
+        }
+        return (current, true)
     }
 
     func match(urlHost: String?, remoteHostname: String?) -> NetworkThreatMatch? {
@@ -129,7 +151,7 @@ final class NetworkThreatProtection: @unchecked Sendable {
 
     /// Invoked only for the signed app on the control socket (NetworkControlCommand.requiresSignedController).
     func addUserRule(_ raw: String) -> String {
-        let current = lock.withLock { userRules }
+        let (current, replacesUnreadable) = userRulesForEdit()
         do {
             let (updated, rule, added) = try current.adding(raw)
             if !added {
@@ -140,9 +162,10 @@ final class NetworkThreatProtection: @unchecked Sendable {
                 userRules = updated
                 userRulesLoadError = nil
             }
-            return rule.isWildcard
+            let message = rule.isWildcard
                 ? "Added wildcard rule \(rule.pattern) (matches subdomains only, not the bare domain)."
                 : "Added exact-host rule \(rule.pattern)."
+            return replacesUnreadable ? message + " The unreadable saved rule list was replaced." : message
         } catch let error as NetworkHostRuleError {
             return error.localizedDescription
         } catch {
@@ -152,7 +175,7 @@ final class NetworkThreatProtection: @unchecked Sendable {
 
     /// Invoked only for the signed app on the control socket (NetworkControlCommand.requiresSignedController).
     func removeUserRule(_ raw: String) -> String {
-        let current = lock.withLock { userRules }
+        let (current, _) = userRulesForEdit()
         do {
             let (updated, rule, removed) = try current.removing(raw)
             if !removed {

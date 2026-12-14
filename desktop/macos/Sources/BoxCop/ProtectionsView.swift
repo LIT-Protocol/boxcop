@@ -89,6 +89,30 @@ private struct InstallGateDetails: View {
                         if let error = status.updateError, !error.isEmpty { Fact(label: "Last update", value: error, warning: true) }
                     }
                 }
+                SectionTitle("Minimum release age (npm)")
+                HStack(spacing: 10) {
+                    Text("Hold newly published npm versions before installing")
+                        .font(.system(size: 12)).foregroundStyle(Palette.ink)
+                    Spacer()
+                    Picker("", selection: Binding(
+                        get: { status.npmMinReleaseAgeHours },
+                        set: { model.setNpmMinReleaseAge(hours: $0) }
+                    )) {
+                        Text("Off").tag(0)
+                        Text("24 hours").tag(24)
+                        Text("3 days (72h)").tag(72)
+                        Text("7 days (168h)").tag(168)
+                        if ![0, 24, 72, 168].contains(status.npmMinReleaseAgeHours) {
+                            Text("\(status.npmMinReleaseAgeHours) hours").tag(status.npmMinReleaseAgeHours)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(width: 140)
+                    .disabled(model.paused)
+                    .accessibilityLabel("Minimum release age for npm")
+                }
+                Text("Off by default. When on, npm releases inside the cooldown (or missing a publish time) are blocked while ranges pick the newest eligible older release.")
+                    .font(.system(size: 11.5)).foregroundStyle(Palette.quiet).fixedSize(horizontal: false, vertical: true)
                 SectionTitle("Allowed releases")
                 if status.exceptions.isEmpty {
                     Text("None. Every release on the malware feed is blocked. A release that is reported but not confirmed can be allowed from its event.")

@@ -1,15 +1,21 @@
 //! Opt-in, loopback-only, read-only public npm/PyPI registry firewall.
 
+use crate::engine::WallClock;
 use crate::event_log::EventLog;
+use crate::fs_util::{
+    atomic_write, current_uid, flock_exclusive, open_lock_file, open_readonly_nofollow,
+    parse_timestamp, private_directory,
+};
 use crate::http_util::{
     accept_backoff, bind_loopback, read_http_request, wake_loopback, write_http_response,
     HttpRequest, Semaphore, MAX_CONNECTIONS,
 };
-use crate::json_util::canonical;
+use crate::json_util::{as_exact_i64, canonical};
 use crate::package_exceptions::Exceptions;
 use crate::package_intelligence::{package_name, parse_version, PolicyStore, MAX_BYTES};
 use crate::package_transport::download_bytes;
 use base64::Engine as _;
+use chrono::{DateTime, SecondsFormat, Utc};
 use hmac::{Hmac, KeyInit, Mac};
 use percent_encoding::{percent_decode_str, utf8_percent_encode, NON_ALPHANUMERIC};
 use regex::Regex;
@@ -18,6 +24,8 @@ use sha2::Sha256;
 use std::collections::{BTreeSet, HashMap};
 use std::io::{self, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
@@ -32,6 +40,200 @@ pub const NPM_INSTALL_MEDIA_TYPE: &str = "application/vnd.npm.install-v1+json";
 pub const ARTIFACT_LIMIT: u64 = 1024 * 1024 * 1024;
 
 pub const TEST_PACKAGE: &str = "boxcop-test-malware";
+pub const RELEASE_AGE_FILE: &str = "release-age.json";
+pub const MAX_NPM_MIN_RELEASE_AGE_HOURS: u32 = 24 * 365;
+const MAX_RELEASE_AGE_BYTES: u64 = 4096;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NpmReleaseAgePolicy {
+    pub min_age_seconds: u64,
+}
+
+impl NpmReleaseAgePolicy {
+    pub fn from_hours(hours: u32) -> Option<Self> {
+        if hours == 0 {
+            None
+        } else {
+            Some(Self {
+                min_age_seconds: u64::from(hours.min(MAX_NPM_MIN_RELEASE_AGE_HOURS)) * 3600,
+            })
+        }
+    }
+
+    pub fn from_seconds(seconds: u64) -> Option<Self> {
+        if seconds == 0 {
+            None
+        } else {
+            Some(Self {
+                min_age_seconds: seconds,
+            })
+        }
+    }
+
+    pub fn min_age_hours(&self) -> u32 {
+        (self.min_age_seconds / 3600).min(u64::from(MAX_NPM_MIN_RELEASE_AGE_HOURS)) as u32
+    }
+
+    pub fn status_json(&self) -> Value {
+        json!({
+            "ecosystem": "npm",
+            "min_age_hours": self.min_age_hours(),
+            "min_age_seconds": self.min_age_seconds,
+            "missing_publish_time": "block",
+        })
+    }
+}
+
+pub fn format_release_age(min_age_seconds: u64) -> String {
+    if min_age_seconds.is_multiple_of(86_400) && min_age_seconds >= 86_400 {
+        let days = min_age_seconds / 86_400;
+        if days == 1 {
+            "24-hour".to_string()
+        } else {
+            format!("{days}-day ({}-hour)", min_age_seconds / 3600)
+        }
+    } else if min_age_seconds.is_multiple_of(3600) && min_age_seconds >= 3600 {
+        let hours = min_age_seconds / 3600;
+        if hours == 1 {
+            "1-hour".to_string()
+        } else {
+            format!("{hours}-hour")
+        }
+    } else {
+        format!("{min_age_seconds}-second")
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct ReleaseAgeCacheId {
+    ino: u64,
+    mtime_ns: i128,
+    size: u64,
+}
+
+enum ReleaseAgeBacking {
+    Fixed(Mutex<Option<NpmReleaseAgePolicy>>),
+    File {
+        path: PathBuf,
+        cache: Mutex<Option<(ReleaseAgeCacheId, Option<NpmReleaseAgePolicy>)>>,
+    },
+}
+
+/// Opt-in npm minimum release age setting. Off (`None`) by default; file-backed instances
+/// reload immediately without restarting the proxy.
+pub struct ReleaseAgeSettings {
+    backing: ReleaseAgeBacking,
+}
+
+impl ReleaseAgeSettings {
+    pub fn fixed(policy: Option<NpmReleaseAgePolicy>) -> Self {
+        Self {
+            backing: ReleaseAgeBacking::Fixed(Mutex::new(policy)),
+        }
+    }
+
+    pub fn in_directory(directory: impl AsRef<Path>) -> Self {
+        Self {
+            backing: ReleaseAgeBacking::File {
+                path: directory.as_ref().join(RELEASE_AGE_FILE),
+                cache: Mutex::new(None),
+            },
+        }
+    }
+
+    pub fn current(&self) -> Option<NpmReleaseAgePolicy> {
+        match &self.backing {
+            ReleaseAgeBacking::Fixed(lock) => *lock.lock().unwrap_or_else(|e| e.into_inner()),
+            ReleaseAgeBacking::File { path, cache } => {
+                let Ok(mut file) = open_readonly_nofollow(path) else {
+                    *cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    return None;
+                };
+                let Ok(meta) = file.metadata() else {
+                    return None;
+                };
+                if !meta.file_type().is_file()
+                    || meta.uid() != current_uid()
+                    || (meta.mode() & 0o077) != 0
+                    || meta.size() > MAX_RELEASE_AGE_BYTES
+                {
+                    return None;
+                }
+                let cid = ReleaseAgeCacheId {
+                    ino: meta.ino(),
+                    mtime_ns: (meta.mtime() as i128) * 1_000_000_000 + (meta.mtime_nsec() as i128),
+                    size: meta.size(),
+                };
+                {
+                    let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some((ref old_id, cached)) = *guard {
+                        if *old_id == cid {
+                            return cached;
+                        }
+                    }
+                }
+                let mut raw = Vec::new();
+                if (&mut file)
+                    .take(MAX_RELEASE_AGE_BYTES + 1)
+                    .read_to_end(&mut raw)
+                    .is_err()
+                    || raw.len() as u64 > MAX_RELEASE_AGE_BYTES
+                {
+                    return None;
+                }
+                let parsed = parse_release_age_file(&raw);
+                *cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((cid, parsed));
+                parsed
+            }
+        }
+    }
+
+    pub fn min_age_hours(&self) -> u32 {
+        self.current().map(|p| p.min_age_hours()).unwrap_or(0)
+    }
+
+    pub fn set_npm_min_age_hours(&self, hours: u32) -> Result<(), String> {
+        if hours > MAX_NPM_MIN_RELEASE_AGE_HOURS {
+            return Err(format!(
+                "Minimum release age must be between 0 and {MAX_NPM_MIN_RELEASE_AGE_HOURS} hours."
+            ));
+        }
+        let policy = NpmReleaseAgePolicy::from_hours(hours);
+        match &self.backing {
+            ReleaseAgeBacking::Fixed(lock) => {
+                *lock.lock().unwrap_or_else(|e| e.into_inner()) = policy;
+                Ok(())
+            }
+            ReleaseAgeBacking::File { path, cache } => {
+                let parent = path
+                    .parent()
+                    .ok_or_else(|| "Invalid release-age settings path".to_string())?;
+                private_directory(parent).map_err(|e| e.to_string())?;
+                let lock_path = parent.join(format!(".{RELEASE_AGE_FILE}.lock"));
+                let lock_file = open_lock_file(&lock_path).map_err(|e| e.to_string())?;
+                flock_exclusive(&lock_file, false).map_err(|e| e.to_string())?;
+                let data = serde_json::to_vec(&json!({
+                    "npm_min_age_hours": hours,
+                }))
+                .map_err(|e| e.to_string())?;
+                atomic_write(path, &data).map_err(|e| e.to_string())?;
+                *cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                let _ = self.current();
+                Ok(())
+            }
+        }
+    }
+}
+
+fn parse_release_age_file(raw: &[u8]) -> Option<NpmReleaseAgePolicy> {
+    let value: Value = serde_json::from_slice(raw).ok()?;
+    let obj = value.as_object()?;
+    let hours = obj.get("npm_min_age_hours").and_then(as_exact_i64)?;
+    if !(0..=i64::from(MAX_NPM_MIN_RELEASE_AGE_HOURS)).contains(&hours) {
+        return None;
+    }
+    NpmReleaseAgePolicy::from_hours(hours as u32)
+}
 
 pub fn test_report() -> Value {
     json!({
@@ -45,6 +247,7 @@ pub fn test_report() -> Value {
 pub fn refusal_code(tier: &str) -> &'static str {
     match tier {
         "reported" => "BOXCOP_REPORTED_MALWARE",
+        "too_new" => "BOXCOP_RELEASE_TOO_NEW",
         _ => "BOXCOP_KNOWN_MALWARE",
     }
 }
@@ -53,6 +256,9 @@ pub fn refusal_notice(tier: &str) -> &'static str {
     match tier {
         "reported" => {
             "Blocked by BoxCop: reported as malware, not yet confirmed. Open BoxCop for details."
+        }
+        "too_new" => {
+            "Blocked by BoxCop: release is newer than the configured minimum release age. Open BoxCop for details."
         }
         _ => "Blocked by BoxCop: confirmed malware. Open BoxCop for details.",
     }
@@ -79,6 +285,28 @@ pub fn refusal_message(verdict: &Value) -> String {
         Some(v) => format!("{name}@{v}"),
         None => name.to_string(),
     };
+    if verdict["refused"].as_str() == Some("too_new") {
+        let age_desc = verdict["min_age_seconds"]
+            .as_u64()
+            .map(format_release_age)
+            .unwrap_or_else(|| "configured".to_string());
+        if verdict["missing_publish_time"].as_bool().unwrap_or(false) {
+            return format!(
+                "BoxCop blocked {release} because npm registry metadata is missing a valid publish time and the {age_desc} minimum release age is enabled. Choose an older release with a recorded publish time or turn off minimum release age."
+            );
+        }
+        if let (Some(published), Some(eligible)) = (
+            verdict["published_at"].as_str(),
+            verdict["eligible_at"].as_str(),
+        ) {
+            return format!(
+                "BoxCop blocked {release} (published {published}, newer than the {age_desc} minimum release age; eligible at {eligible}). Use an older release or retry after the cooldown."
+            );
+        }
+        return format!(
+            "BoxCop blocked {release} because it is newer than the {age_desc} minimum release age. Use an older release or retry after the cooldown."
+        );
+    }
     let reason = if verdict["refused"].as_str() == Some("confirmed") {
         "confirmed malware"
     } else {
@@ -335,11 +563,18 @@ pub fn is_self_test(ecosystem: &str, name: &str) -> bool {
 }
 
 pub fn whole_package(verdicts: &[Value]) -> Value {
+    let rank = |v: &Value| match v["refused"].as_str() {
+        Some("confirmed") => 0u8,
+        Some("reported") => 1u8,
+        Some("too_new") => 2u8,
+        _ => 3u8,
+    };
     match verdicts {
         [] => Value::Null,
         [only] => only.clone(),
-        [first, ..] => {
-            let mut copy = first.clone();
+        many => {
+            let best = many.iter().min_by_key(|v| rank(v)).unwrap_or(&many[0]);
+            let mut copy = best.clone();
             if let Some(obj) = copy.as_object_mut() {
                 obj.insert("version".into(), Value::Null);
             }
@@ -419,6 +654,8 @@ pub struct Firewall {
     pub blocks: AtomicU64,
     pub log: Option<EventLog>,
     pub exceptions: Option<Arc<Exceptions>>,
+    pub clock: WallClock,
+    pub release_age: Arc<ReleaseAgeSettings>,
 }
 
 impl Firewall {
@@ -436,7 +673,72 @@ impl Firewall {
             blocks: AtomicU64::new(0),
             log,
             exceptions,
+            clock: Arc::new(Utc::now),
+            release_age: Arc::new(ReleaseAgeSettings::fixed(None)),
         }
+    }
+
+    pub fn with_clock(mut self, clock: WallClock) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    pub fn with_npm_min_release_age(mut self, policy: Option<NpmReleaseAgePolicy>) -> Self {
+        self.release_age = Arc::new(ReleaseAgeSettings::fixed(policy));
+        self
+    }
+
+    pub fn with_release_age_settings(mut self, settings: Arc<ReleaseAgeSettings>) -> Self {
+        self.release_age = settings;
+        self
+    }
+
+    pub fn npm_release_age(&self) -> Option<NpmReleaseAgePolicy> {
+        self.release_age.current()
+    }
+
+    fn evaluate_npm_release_age(
+        &self,
+        name: &str,
+        candidate: &str,
+        time_map: Option<&Map<String, Value>>,
+        policy: NpmReleaseAgePolicy,
+        now: DateTime<Utc>,
+    ) -> Option<Value> {
+        let published_raw = time_map
+            .and_then(|map| map.get(candidate))
+            .and_then(|v| v.as_str());
+        let Some(published_at) = published_raw.and_then(|raw| parse_timestamp(raw).ok()) else {
+            return Some(json!({
+                "decision": "block",
+                "reports": [],
+                "ecosystem": "npm",
+                "name": name,
+                "version": candidate,
+                "refused": "too_new",
+                "published_at": Value::Null,
+                "eligible_at": Value::Null,
+                "min_age_seconds": policy.min_age_seconds,
+                "missing_publish_time": true,
+            }));
+        };
+        let min_duration = chrono::Duration::seconds(policy.min_age_seconds as i64);
+        if now.signed_duration_since(published_at) >= min_duration {
+            return None;
+        }
+        let eligible_at = published_at + min_duration;
+        Some(json!({
+            "decision": "block",
+            "reports": [],
+            "ecosystem": "npm",
+            "name": name,
+            "version": candidate,
+            "refused": "too_new",
+            "published_at": published_at.to_rfc3339_opts(SecondsFormat::Secs, true),
+            "eligible_at": eligible_at.to_rfc3339_opts(SecondsFormat::Secs, true),
+            "min_age_seconds": policy.min_age_seconds,
+            "missing_publish_time": false,
+        }))
     }
 
     pub fn block_count(&self) -> u64 {
@@ -527,6 +829,20 @@ impl Firewall {
         entry.insert("sources".into(), Value::Array(sources_vec));
         entry.insert("self_test".into(), Value::Bool(self_test));
         entry.insert("tier".into(), Value::String(tier.to_string()));
+        if tier == "too_new" {
+            if let Some(published) = verdict.get("published_at").and_then(|v| v.as_str()) {
+                entry.insert("published_at".into(), Value::String(published.to_string()));
+            }
+            if let Some(eligible) = verdict.get("eligible_at").and_then(|v| v.as_str()) {
+                entry.insert("eligible_at".into(), Value::String(eligible.to_string()));
+            }
+            if let Some(secs) = verdict.get("min_age_seconds").and_then(|v| v.as_u64()) {
+                entry.insert("min_age_seconds".into(), Value::Number(secs.into()));
+            }
+            if verdict["missing_publish_time"].as_bool().unwrap_or(false) {
+                entry.insert("missing_publish_time".into(), Value::Bool(true));
+            }
+        }
         let repeat_key = format!(
             "{}|{}|{}|{}",
             eco.unwrap_or("None"),
@@ -551,21 +867,44 @@ impl Firewall {
         )
     }
 
-    pub fn refusal(&self, path: &str) -> Result<Value, String> {
+    pub fn refusal(&self, path: &str) -> Result<Value, FirewallError> {
         let parts: Vec<&str> = path.split('/').collect();
         if parts.len() != 7 || !matches!(parts[3], "npm" | "PyPI") {
-            return Err("Invalid refusal link".into());
+            return Err(FirewallError::Invalid("Invalid refusal link".into()));
         }
         let eco = parts[3];
         let raw_name = percent_decode_str(parts[4])
             .decode_utf8()
-            .map_err(|_| "Invalid refusal link".to_string())?;
+            .map_err(|_| FirewallError::Invalid("Invalid refusal link".into()))?;
         let raw_ver = percent_decode_str(parts[5])
             .decode_utf8()
-            .map_err(|_| "Invalid refusal link".to_string())?;
+            .map_err(|_| FirewallError::Invalid("Invalid refusal link".into()))?;
         let name = package_name(eco, &raw_name)?;
         parse_version(eco, &raw_ver)?;
-        Ok(self.verdict(eco, &name, Some(&raw_ver)))
+        let verdict = self.verdict(eco, &name, Some(&raw_ver));
+        if verdict["refused"].is_string() {
+            return Ok(verdict);
+        }
+        if eco == "npm" {
+            if let Some(age_policy) = self.npm_release_age() {
+                let upstream_url = format!("https://registry.npmjs.org/{}", quote_all(&name));
+                let metadata = self.upstream.metadata(&upstream_url, false)?;
+                if metadata["name"].as_str() != Some(name.as_str()) {
+                    return Err(FirewallError::Invalid("Package identity mismatch".into()));
+                }
+                let time_map = metadata.get("time").and_then(|v| v.as_object());
+                if let Some(age_verdict) = self.evaluate_npm_release_age(
+                    &name,
+                    &raw_ver,
+                    time_map,
+                    age_policy,
+                    (self.clock)(),
+                ) {
+                    return Ok(age_verdict);
+                }
+            }
+        }
+        Ok(verdict)
     }
 
     pub fn link(
@@ -670,11 +1009,16 @@ impl Firewall {
                 return Err(FirewallError::Blocked(v));
             }
         }
+        let age_policy = self.npm_release_age();
         let upstream_url = format!("https://registry.npmjs.org/{}", quote_all(&name));
-        let metadata = self.upstream.metadata(&upstream_url, compact)?;
+        let metadata = self
+            .upstream
+            .metadata(&upstream_url, compact && age_policy.is_none())?;
         if metadata["name"].as_str() != Some(name.as_str()) {
             return Err(FirewallError::Invalid("Package identity mismatch".into()));
         }
+        let now = (self.clock)();
+        let time_map = metadata.get("time").and_then(|v| v.as_object());
         let raw_versions = metadata["versions"]
             .as_object()
             .ok_or_else(|| FirewallError::Invalid("Missing versions".into()))?;
@@ -698,7 +1042,16 @@ impl Firewall {
                 .and_then(|v| v.as_object())
                 .ok_or_else(|| FirewallError::Invalid("Missing dist".into()))?
                 .clone();
-            let verdict = self.verdict("npm", &name, Some(candidate));
+            let mut verdict = self.verdict("npm", &name, Some(candidate));
+            if verdict["refused"].is_null() {
+                if let Some(policy) = age_policy {
+                    if let Some(age_verdict) =
+                        self.evaluate_npm_release_age(&name, candidate, time_map, policy, now)
+                    {
+                        verdict = age_verdict;
+                    }
+                }
+            }
             if let Some(tier) = verdict["refused"].as_str() {
                 blocked.insert(candidate.clone(), verdict.clone());
                 manifest.insert(
@@ -801,11 +1154,16 @@ impl Firewall {
         if is_self_test("npm", name) {
             return Err(FirewallError::Blocked(self.verdict("npm", name, None)));
         }
+        let age_policy = self.npm_release_age();
         let upstream_url = format!("https://registry.npmjs.org/{}", quote_all(name));
-        let metadata = self.upstream.metadata(&upstream_url, true)?;
+        let metadata = self
+            .upstream
+            .metadata(&upstream_url, age_policy.is_none())?;
         if metadata["name"].as_str() != Some(name) {
             return Err(FirewallError::Invalid("Package identity mismatch".into()));
         }
+        let now = (self.clock)();
+        let time_map = metadata.get("time").and_then(|v| v.as_object());
         let raw_versions = metadata["versions"]
             .as_object()
             .ok_or_else(|| FirewallError::Invalid("Missing versions".into()))?;
@@ -845,6 +1203,13 @@ impl Firewall {
             let verdict = self.verdict("npm", name, Some(ver));
             if verdict["refused"].is_string() {
                 return Err(FirewallError::Blocked(verdict));
+            }
+            if let Some(policy) = age_policy {
+                if let Some(age_verdict) =
+                    self.evaluate_npm_release_age(name, ver, time_map, policy, now)
+                {
+                    return Err(FirewallError::Blocked(age_verdict));
+                }
             }
         }
         if candidates.len() != 1 {
@@ -1229,6 +1594,13 @@ fn handle_request(
                 obj.insert(
                     "scope".into(),
                     Value::String("Public npm/PyPI requests routed through this proxy only".into()),
+                );
+                obj.insert(
+                    "release_age_policy".into(),
+                    firewall
+                        .npm_release_age()
+                        .map(|p| p.status_json())
+                        .unwrap_or(Value::Null),
                 );
             }
             respond_json(stream, is_head, 200, &status_val, "application/json", None);

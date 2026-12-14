@@ -65,8 +65,9 @@ through the proxy is opt-in and reversible.
 | Docs | [package-registry-firewall.md](package-registry-firewall.md), [skill-security.md](skill-security.md) |
 
 **Limits.** The reported tier includes research and borderline packages, so a
-legitimate release can be refused until you allow it. No minimum release age, so a
-malicious release is allowed until a source lists it. The app routes npm and pnpm only; pip and uv work when pointed at
+legitimate release can be refused until you allow it. Minimum release age is
+opt-in (off by default) and covers npm only, so PyPI and default npm installs
+allow a new malicious release until a source lists it. The app routes npm and pnpm only; pip and uv work when pointed at
 the proxy by hand. Private registries, direct URLs, git dependencies and existing
 caches bypass the proxy. No MCP server or editor extension checks. Skill checks are
 narrow text patterns.

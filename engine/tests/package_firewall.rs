@@ -13,11 +13,13 @@ use boxcop_engine::package_intelligence::{
     sign, verify, Policy, PolicyStore,
 };
 use boxcop_engine::package_proxy::{
-    artifact_url, ArtifactStream, Firewall, RegistryServer, UpstreamClient, UpstreamError,
+    artifact_url, ArtifactStream, Firewall, NpmReleaseAgePolicy, RegistryServer,
+    ReleaseAgeSettings, UpstreamClient, UpstreamError, NPM_INSTALL_MEDIA_TYPE,
 };
 use boxcop_engine::package_routing::{disable, enable, status, BLOCK, REGISTRY};
 use boxcop_engine::package_service::provision;
 use boxcop_engine::security_events::firewall_events;
+use chrono::{DateTime, TimeZone, Utc};
 use ed25519_dalek::SigningKey;
 use rand::{rngs::SysRng, TryRng};
 use serde_json::{json, Value};
@@ -815,4 +817,451 @@ fn package_routing_reversibility_and_safety() {
     fs::remove_file(dir2.path().join(".npmrc")).unwrap();
     symlink(dir2.path().join("other"), dir2.path().join(".npmrc")).unwrap();
     assert!(enable(dir2.path(), &st2).is_err());
+}
+
+struct TimedNpmUpstream {
+    packages: Mutex<std::collections::HashMap<String, Value>>,
+    compact_flags: Mutex<Vec<bool>>,
+}
+
+impl TimedNpmUpstream {
+    fn new(packages: Vec<(&str, Value)>) -> Self {
+        let map = packages
+            .into_iter()
+            .map(|(name, doc)| (name.to_string(), doc))
+            .collect();
+        Self {
+            packages: Mutex::new(map),
+            compact_flags: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn take_compact_flags(&self) -> Vec<bool> {
+        std::mem::take(&mut *self.compact_flags.lock().unwrap())
+    }
+}
+
+impl UpstreamClient for TimedNpmUpstream {
+    fn metadata(&self, url: &str, compact: bool) -> Result<Value, UpstreamError> {
+        self.compact_flags.lock().unwrap().push(compact);
+        let name = url
+            .strip_prefix("https://registry.npmjs.org/")
+            .ok_or_else(|| UpstreamError::Invalid("Unexpected host".into()))?;
+        let guard = self.packages.lock().unwrap();
+        let Some(full) = guard.get(name) else {
+            return Err(UpstreamError::Status(404));
+        };
+        if compact {
+            // Simulate npm's real compact install metadata, which omits top-level "time".
+            let mut copy = full.clone();
+            if let Some(obj) = copy.as_object_mut() {
+                obj.remove("time");
+            }
+            Ok(copy)
+        } else {
+            Ok(full.clone())
+        }
+    }
+
+    fn stream_artifact(&self, _method: &str, _url: &str) -> Result<ArtifactStream, UpstreamError> {
+        Ok(ArtifactStream {
+            content_length: Some(7),
+            has_content_encoding: false,
+            reader: Box::new(Cursor::new(b"tarball".to_vec())),
+        })
+    }
+}
+
+fn npm_fixture_doc(
+    name: &str,
+    versions: &[(&str, Option<&str>)],
+    tags: Value,
+    include_time_object: bool,
+) -> Value {
+    let mut ver_map = serde_json::Map::new();
+    let mut time_map = serde_json::Map::new();
+    for (ver, published) in versions {
+        ver_map.insert(
+            (*ver).to_string(),
+            json!({
+                "name": name,
+                "version": ver,
+                "dist": {"tarball": format!("https://registry.npmjs.org/{name}/-/{name}-{ver}.tgz")},
+            }),
+        );
+        if let Some(ts) = published {
+            time_map.insert((*ver).to_string(), Value::String((*ts).to_string()));
+        }
+    }
+    let mut doc = json!({
+        "name": name,
+        "dist-tags": tags,
+        "versions": Value::Object(ver_map),
+    });
+    if include_time_object {
+        doc.as_object_mut()
+            .unwrap()
+            .insert("time".into(), Value::Object(time_map));
+    }
+    doc
+}
+
+#[test]
+fn npm_minimum_release_age_cutoff_ranges_pins_missing_times_and_feed_precedence() {
+    let dir = TempDir::new().unwrap();
+    let key = {
+        let mut seed = [0u8; 32];
+        SysRng
+            .try_fill_bytes(&mut seed)
+            .expect("operating system randomness unavailable");
+        SigningKey::from_bytes(&seed)
+    };
+    let store = Arc::new(RwLock::new(
+        PolicyStore::open(
+            dir.path().join("policy.json"),
+            key.verifying_key().to_bytes().to_vec(),
+        )
+        .unwrap(),
+    ));
+    // Brand-new versions that are also listed in the signed malware feed must keep their feed verdicts.
+    let rows = vec![
+        report(
+            "datadog",
+            "DD-fresh-confirmed",
+            "npm",
+            "aged-pkg",
+            vec![json!({"kind": "exact", "versions": ["1.4.0"]})],
+            "block",
+            None,
+            &[],
+            None,
+            None,
+            None,
+        )
+        .unwrap(),
+        report(
+            "github",
+            "GHSA-fresh-reported",
+            "npm",
+            "aged-pkg",
+            vec![json!({"kind": "exact", "versions": ["1.5.0"]})],
+            "review",
+            None,
+            &[],
+            None,
+            None,
+            None,
+        )
+        .unwrap(),
+    ];
+    store
+        .write()
+        .unwrap()
+        .install(&sign(&payload(rows, 1), &key).unwrap())
+        .unwrap();
+
+    // Fixed clock: 2026-12-10T12:00:00Z. With a 72-hour cooldown, the exact cutoff is 2026-12-07T12:00:00Z.
+    let clock_now = Arc::new(Mutex::new(
+        Utc.with_ymd_and_hms(2026, 12, 10, 12, 0, 0).unwrap(),
+    ));
+    let clock_reader = clock_now.clone();
+    let fixed_clock: Arc<dyn Fn() -> DateTime<Utc> + Send + Sync> =
+        Arc::new(move || *clock_reader.lock().unwrap());
+
+    let upstream = Arc::new(TimedNpmUpstream::new(vec![
+        (
+            "aged-pkg",
+            npm_fixture_doc(
+                "aged-pkg",
+                &[
+                    ("1.0.0", Some("2026-12-01T00:00:00Z")), // old eligible release
+                    ("1.1.0", Some("2026-12-07T12:00:00Z")), // exact 72h cutoff -> eligible
+                    ("1.2.0", Some("2026-12-07T12:00:01Z")), // 1s inside cooldown -> blocked
+                    ("1.3.0", Some("2026-12-10T11:00:00Z")), // 1h old -> blocked
+                    ("1.4.0", Some("2026-12-10T11:55:00Z")), // confirmed malware + brand new
+                    ("1.5.0", Some("2026-12-10T11:55:00Z")), // reported malware + brand new
+                ],
+                json!({"latest": "1.3.0"}),
+                true,
+            ),
+        ),
+        (
+            "missing-time-pkg",
+            npm_fixture_doc(
+                "missing-time-pkg",
+                &[
+                    ("1.0.0", Some("2026-11-01T00:00:00Z")), // valid old publish time -> eligible
+                    ("1.1.0", None),                         // missing publish time -> blocked
+                    ("1.2.0", Some("not-a-timestamp")),      // invalid publish time -> blocked
+                ],
+                json!({"latest": "1.1.0"}),
+                true,
+            ),
+        ),
+        (
+            "no-time-object",
+            npm_fixture_doc(
+                "no-time-object",
+                &[("1.0.0", None)],
+                json!({"latest": "1.0.0"}),
+                false,
+            ),
+        ),
+    ]));
+
+    let settings = Arc::new(ReleaseAgeSettings::in_directory(dir.path()));
+    let fw = Arc::new(
+        Firewall::new(
+            store,
+            vec![b'k'; 32],
+            Some(upstream.clone()),
+            Some(EventLog::new(dir.path().join("blocks.json"))),
+            None,
+        )
+        .with_clock(fixed_clock)
+        .with_release_age_settings(settings.clone()),
+    );
+    let server = RegistryServer::start(fw, 0).unwrap();
+    let base = format!("http://127.0.0.1:{}", server.port);
+    let agent = ureq::AgentBuilder::new().try_proxy_from_env(false).build();
+
+    // 1. Default setting is OFF: current behavior and compact metadata are preserved.
+    let status_off: Value = serde_json::from_str(
+        &agent
+            .get(&format!("{base}/status"))
+            .call()
+            .unwrap()
+            .into_string()
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(status_off["release_age_policy"].is_null());
+
+    let doc_off: Value = serde_json::from_str(
+        &agent
+            .get(&format!("{base}/npm/aged-pkg"))
+            .set("Accept", NPM_INSTALL_MEDIA_TYPE)
+            .call()
+            .unwrap()
+            .into_string()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(upstream.take_compact_flags(), vec![true]);
+    assert_eq!(doc_off["dist-tags"]["latest"], "1.3.0");
+    assert!(doc_off["versions"]["1.2.0"].get("deprecated").is_none());
+    assert!(doc_off["versions"]["1.3.0"].get("deprecated").is_none());
+    // Signed-feed blocks still work when release age is off.
+    assert!(doc_off["versions"]["1.4.0"]["deprecated"]
+        .as_str()
+        .unwrap()
+        .contains("confirmed malware"));
+    assert!(doc_off["versions"]["1.5.0"]["deprecated"]
+        .as_str()
+        .unwrap()
+        .contains("not yet confirmed"));
+    // Tarball download of brand-new 1.3.0 succeeds and uses compact metadata when setting is off.
+    assert_eq!(
+        agent
+            .get(&format!("{base}/npm/aged-pkg/-/aged-pkg-1.3.0.tgz"))
+            .call()
+            .unwrap()
+            .into_string()
+            .unwrap(),
+        "tarball"
+    );
+    assert_eq!(upstream.take_compact_flags(), vec![true]);
+
+    // 2. Enable opt-in 72-hour minimum release age live (no restart needed).
+    settings.set_npm_min_age_hours(72).unwrap();
+    assert_eq!(settings.current(), NpmReleaseAgePolicy::from_hours(72));
+    let status_on: Value = serde_json::from_str(
+        &agent
+            .get(&format!("{base}/status"))
+            .call()
+            .unwrap()
+            .into_string()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        status_on["release_age_policy"],
+        json!({
+            "ecosystem": "npm",
+            "min_age_hours": 72,
+            "min_age_seconds": 259200,
+            "missing_publish_time": "block",
+        })
+    );
+
+    // 3. Range / latest resolution with older eligible versions and a release at the exact cutoff.
+    // Even when the client sends the compact Accept header, BoxCop requests full metadata to read "time".
+    let doc_on: Value = serde_json::from_str(
+        &agent
+            .get(&format!("{base}/npm/aged-pkg"))
+            .set("Accept", NPM_INSTALL_MEDIA_TYPE)
+            .call()
+            .unwrap()
+            .into_string()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(upstream.take_compact_flags(), vec![false]);
+
+    // 1.0.0 (9d old) and 1.1.0 (exact 72h cutoff) are eligible; dist-tags.latest moves to 1.1.0.
+    assert_eq!(doc_on["dist-tags"]["latest"], "1.1.0");
+    assert!(doc_on["versions"]["1.0.0"].get("deprecated").is_none());
+    assert!(doc_on["versions"]["1.1.0"].get("deprecated").is_none());
+    assert_eq!(
+        doc_on["versions"]["1.1.0"]["dist"]["tarball"],
+        "https://registry.npmjs.org/aged-pkg/-/aged-pkg-1.1.0.tgz"
+    );
+    // Eligible release right at the exact cutoff streams cleanly.
+    assert_eq!(
+        agent
+            .get(&format!("{base}/npm/aged-pkg/-/aged-pkg-1.1.0.tgz"))
+            .call()
+            .unwrap()
+            .into_string()
+            .unwrap(),
+        "tarball"
+    );
+    assert_eq!(upstream.take_compact_flags(), vec![false]);
+
+    // 1.2.0 (1s inside cooldown) and 1.3.0 (1h old) are deprecated with /refused/BOXCOP_RELEASE_TOO_NEW/... links
+    // so semver ranges like ^1.0.0 pick non-deprecated 1.1.0 while exact pins fail loudly with 403.
+    for ver in ["1.2.0", "1.3.0"] {
+        assert!(doc_on["versions"][ver]["deprecated"]
+            .as_str()
+            .unwrap()
+            .contains("minimum release age"));
+        assert!(doc_on["versions"][ver]["dist"]["tarball"]
+            .as_str()
+            .unwrap()
+            .contains("/refused/BOXCOP_RELEASE_TOO_NEW/npm/aged-pkg/"));
+    }
+
+    // 4. Signed-feed blocks retain precedence over release age even for brand-new releases.
+    assert!(doc_on["versions"]["1.4.0"]["dist"]["tarball"]
+        .as_str()
+        .unwrap()
+        .contains("/refused/BOXCOP_KNOWN_MALWARE/"));
+    assert!(doc_on["versions"]["1.5.0"]["dist"]["tarball"]
+        .as_str()
+        .unwrap()
+        .contains("/refused/BOXCOP_REPORTED_MALWARE/"));
+    match agent
+        .get(
+            doc_on["versions"]["1.4.0"]["dist"]["tarball"]
+                .as_str()
+                .unwrap(),
+        )
+        .call()
+    {
+        Err(ureq::Error::Status(403, resp)) => {
+            let body: Value = serde_json::from_str(&resp.into_string().unwrap()).unwrap();
+            assert_eq!(body["error"], "BOXCOP_KNOWN_MALWARE");
+        }
+        other => panic!("Expected 403 confirmed malware, got {other:?}"),
+    }
+
+    // 5. Exact pin inside cooldown fails via refusal link, direct version metadata, and direct tarball path.
+    let refusal_url = doc_on["versions"]["1.2.0"]["dist"]["tarball"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    for url in [
+        refusal_url.as_str(),
+        &format!("{base}/npm/aged-pkg/1.2.0"),
+        &format!("{base}/npm/aged-pkg/-/aged-pkg-1.2.0.tgz"),
+    ] {
+        match agent.get(url).call() {
+            Err(ureq::Error::Status(403, resp)) => {
+                let body: Value = serde_json::from_str(&resp.into_string().unwrap()).unwrap();
+                assert_eq!(body["error"], "BOXCOP_RELEASE_TOO_NEW", "url={url}");
+                let msg = body["message"].as_str().unwrap();
+                assert!(msg.contains("2026-12-07T12:00:01Z"), "msg={msg}");
+                assert!(msg.contains("2026-12-10T12:00:01Z"), "msg={msg}");
+            }
+            other => panic!("Expected 403 BOXCOP_RELEASE_TOO_NEW for {url}, got {other:?}"),
+        }
+    }
+
+    // Recorded block event uses minimum-release-age policy and is not mislabeled as malware.
+    let evs = firewall_events(dir.path(), 50);
+    let age_ev = evs
+        .iter()
+        .find(|e| e["package"] == "aged-pkg" && e["version"] == "1.2.0")
+        .expect("missing release-age event");
+    assert!(age_ev["title"].as_str().unwrap().contains("(too new)"));
+    assert_eq!(age_ev["policy_ids"], json!(["minimum-release-age"]));
+    assert_eq!(age_ev["allowable"], false);
+
+    // 6. Missing or invalid publish times fail closed while older valid releases remain eligible.
+    let missing_doc: Value = serde_json::from_str(
+        &agent
+            .get(&format!("{base}/npm/missing-time-pkg"))
+            .call()
+            .unwrap()
+            .into_string()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(missing_doc["dist-tags"]["latest"], "1.0.0");
+    assert!(missing_doc["versions"]["1.0.0"].get("deprecated").is_none());
+    for ver in ["1.1.0", "1.2.0"] {
+        let link = missing_doc["versions"][ver]["dist"]["tarball"]
+            .as_str()
+            .unwrap();
+        match agent.get(link).call() {
+            Err(ureq::Error::Status(403, resp)) => {
+                let body: Value = serde_json::from_str(&resp.into_string().unwrap()).unwrap();
+                assert_eq!(body["error"], "BOXCOP_RELEASE_TOO_NEW");
+                assert!(body["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("missing a valid publish time"));
+            }
+            other => panic!("Expected 403 missing publish time for {ver}, got {other:?}"),
+        }
+    }
+    match agent.get(&format!("{base}/npm/no-time-object")).call() {
+        Err(ureq::Error::Status(403, resp)) => {
+            let body: Value = serde_json::from_str(&resp.into_string().unwrap()).unwrap();
+            assert_eq!(body["error"], "BOXCOP_RELEASE_TOO_NEW");
+        }
+        other => panic!("Expected 403 when whole package lacks time object, got {other:?}"),
+    }
+
+    // 7. Advancing the fixed clock by 1 second moves 1.2.0 onto the exact cutoff -> now eligible.
+    *clock_now.lock().unwrap() = Utc.with_ymd_and_hms(2026, 12, 10, 12, 0, 1).unwrap();
+    assert_eq!(
+        agent
+            .get(&format!("{base}/npm/aged-pkg/-/aged-pkg-1.2.0.tgz"))
+            .call()
+            .unwrap()
+            .into_string()
+            .unwrap(),
+        "tarball"
+    );
+    // Stale refusal link now answers 409 because the cooldown has elapsed.
+    assert!(matches!(
+        agent.get(&refusal_url).call(),
+        Err(ureq::Error::Status(409, _))
+    ));
+
+    // 8. Turning minimum release age back off immediately restores default behavior.
+    settings.set_npm_min_age_hours(0).unwrap();
+    assert!(settings.current().is_none());
+    assert_eq!(
+        agent
+            .get(&format!("{base}/npm/aged-pkg/-/aged-pkg-1.3.0.tgz"))
+            .call()
+            .unwrap()
+            .into_string()
+            .unwrap(),
+        "tarball"
+    );
+
+    server.shutdown();
 }

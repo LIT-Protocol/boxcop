@@ -89,10 +89,12 @@ These are not fixed. Most are design limits that need more than a patch.
   the copy, or asking a process outside the agent's tree to read it, is not
   seen. Needs `AUTH_CLONE`, `AUTH_RENAME`, `AUTH_LINK`, `AUTH_EXCHANGEDATA` and
   `AUTH_COPYFILE`. Not yet reproduced on a live system.
-- **Outbound control matches exact hostnames only.** A listed domain does not
-  cover its subdomains, and flows that macOS reports without a hostname
-  (connections by IP address, some raw-socket clients) are never matched. This
-  is documented behaviour, and it is a real limit.
+- **The bundled threat list matches exact hostnames only.** A listed domain in
+  the bundled threat list does not cover its subdomains (custom user outbound
+  rules now support explicit `*.domain` wildcards for subdomains only), and
+  flows that macOS reports without a hostname (connections by IP address, some
+  raw-socket clients) are never matched. This is documented behaviour, and it is
+  a real limit.
 - **One upstream record can block a popular package for everyone.** Up to 100
   new records per hour pass the publisher's review gate, and a confirmed-malware
   record cannot be overridden locally. Needs a protected-names list or
@@ -137,8 +139,7 @@ These are not fixed. Most are design limits that need more than a patch.
 - License texts for the Rust crates linked into the engine are not yet embedded
   in the app bundle.
 - `chrono` is flagged unmaintained (RUSTSEC-2026-0543); no vulnerability.
-- The install gate refetches full package metadata for every tarball and
-  redownloads the whole feed every 15 minutes with no conditional request.
+- The install gate refetches full package metadata for every tarball (feed refreshes now use `ETag` / `If-None-Match` conditional requests).
 - Hook removal rewrites the agent config with sorted keys, after an exact backup.
 
 ## Checked and found sound

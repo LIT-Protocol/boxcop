@@ -176,6 +176,8 @@ private struct OutboundDetails: View {
     @ObservedObject var model: AppModel
     @ObservedObject var network: NetworkConnectionsModel
     @State private var showAll = false
+    @State private var ruleInput = ""
+    @State private var ruleError: String?
 
     private struct AppRow: Identifiable {
         let id: String
@@ -206,6 +208,44 @@ private struct OutboundDetails: View {
                         Toggle("", isOn: Binding(get: { threat.enabled }, set: { network.setThreatBlocking($0) }))
                             .toggleStyle(SwitchStyle()).labelsHidden().disabled(network.busy || model.paused)
                             .accessibilityLabel("Block known malware hosts")
+                    }
+                }
+                SectionTitle("Custom block rules")
+                Text("Block an exact host (example.test) or all subdomains (*.example.test). Wildcards cover subdomains only, not the bare domain.")
+                    .font(.system(size: 11.5)).foregroundStyle(Palette.quiet).fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 8) {
+                    TextField("example.test or *.example.test", text: $ruleInput)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 12, design: .monospaced))
+                        .onChange(of: ruleInput) { _, _ in ruleError = nil }
+                        .onSubmit { submitRule() }
+                    Button("Add") { submitRule() }
+                        .buttonStyle(.quiet)
+                        .disabled(network.busy || model.paused || ruleInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+                if let ruleError {
+                    Text(ruleError).font(.system(size: 11.5)).foregroundStyle(Palette.red).fixedSize(horizontal: false, vertical: true)
+                }
+                if let loadError = snapshot.userRulesError, !loadError.isEmpty {
+                    Text(loadError).font(.system(size: 11.5)).foregroundStyle(Palette.amber).fixedSize(horizontal: false, vertical: true)
+                }
+                let savedRules = (snapshot.userRules ?? []).compactMap { try? NetworkHostRule.parse($0) }
+                if savedRules.isEmpty {
+                    Text("None. Only hosts on the bundled threat list are blocked.").font(.system(size: 12)).foregroundStyle(Palette.quiet)
+                } else {
+                    RowGroup {
+                        ForEach(Array(savedRules.enumerated()), id: \.element.pattern) { index, rule in
+                            if index > 0 { RowDivider() }
+                            HStack(spacing: 8) {
+                                Text(rule.pattern).font(.system(size: 12, design: .monospaced)).lineLimit(1).truncationMode(.middle)
+                                Text(rule.summaryLabel).font(.system(size: 11.5)).foregroundStyle(Palette.quiet).lineLimit(1)
+                                Spacer(minLength: 8)
+                                Button("Remove") { network.removeUserRule(rule.pattern) }
+                                    .buttonStyle(.quiet)
+                                    .disabled(network.busy || model.paused)
+                            }
+                            .padding(.horizontal, 10).frame(height: 32)
+                        }
                     }
                 }
                 let rows = apps
@@ -241,6 +281,15 @@ private struct OutboundDetails: View {
                 }
             }
             if !network.result.isEmpty { Text(network.result).font(.system(size: 12)).foregroundStyle(Palette.quiet) }
+        }
+    }
+
+    private func submitRule() {
+        if let error = network.addUserRule(ruleInput) {
+            ruleError = error
+        } else {
+            ruleError = nil
+            ruleInput = ""
         }
     }
 }

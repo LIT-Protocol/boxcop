@@ -13,7 +13,7 @@ use crate::http_util::{
 use crate::json_util::{as_exact_i64, canonical};
 use crate::package_exceptions::Exceptions;
 use crate::package_intelligence::{package_name, parse_version, PolicyStore, MAX_BYTES};
-use crate::package_transport::download_bytes;
+use crate::package_transport::{download_conditional, ConditionalDownload, DownloadResponse};
 use base64::Engine as _;
 use chrono::{DateTime, SecondsFormat, Utc};
 use hmac::{Hmac, KeyInit, Mac};
@@ -1939,29 +1939,523 @@ fn stream_artifact_response(
     Ok(())
 }
 
-pub fn refresh_with<F>(store: &RwLock<PolicyStore>, url_str: &str, fetch: F) -> Result<(), String>
+fn refresh_conditional_inner<F>(
+    store: &RwLock<PolicyStore>,
+    url_str: &str,
+    allow_loopback_http: bool,
+    fetch: F,
+) -> Result<(), String>
 where
-    F: FnOnce(&str) -> Result<Vec<u8>, String>,
+    F: FnOnce(&str, Option<&str>) -> Result<ConditionalDownload, String>,
 {
     let parsed = Url::parse(url_str).map_err(|_| "Snapshot updates require HTTPS".to_string())?;
-    if parsed.scheme() != "https" || !parsed.username().is_empty() || parsed.password().is_some() {
+    let scheme_ok = if allow_loopback_http {
+        parsed.scheme() == "https"
+            || (parsed.scheme() == "http" && parsed.host_str() == Some("127.0.0.1"))
+    } else {
+        parsed.scheme() == "https"
+    };
+    if !scheme_ok || !parsed.username().is_empty() || parsed.password().is_some() {
         return Err("Snapshot updates require HTTPS".into());
     }
-    match fetch(url_str).and_then(|data| {
-        store
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .install(&data)
-    }) {
-        Ok(()) => {}
+    let if_none_match = store
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .etag_for_url(url_str)
+        .map(str::to_string);
+    let result = fetch(url_str, if_none_match.as_deref());
+    let mut guard = store.write().unwrap_or_else(|e| e.into_inner());
+    match result {
+        Ok(ConditionalDownload::NotModified { etag }) => {
+            if guard.disk_matches_verified() {
+                guard.error = None;
+                if let Some(new_etag) = etag {
+                    guard.record_etag(url_str, Some(&new_etag));
+                }
+            } else {
+                guard.clear_etag();
+                guard.error = Some("Update failed; retaining last verified policy".to_string());
+            }
+        }
+        Ok(ConditionalDownload::Modified(resp)) => match guard.install(&resp.body) {
+            Ok(()) => {
+                let etag = resp.headers.get("etag").map(String::as_str);
+                guard.record_etag(url_str, etag);
+            }
+            Err(_) => {
+                guard.error = Some("Update failed; retaining last verified policy".to_string());
+            }
+        },
         Err(_) => {
-            store.write().unwrap_or_else(|e| e.into_inner()).error =
-                Some("Update failed; retaining last verified policy".to_string());
+            guard.error = Some("Update failed; retaining last verified policy".to_string());
         }
     }
     Ok(())
 }
 
+pub fn refresh_conditional_with<F>(
+    store: &RwLock<PolicyStore>,
+    url_str: &str,
+    fetch: F,
+) -> Result<(), String>
+where
+    F: FnOnce(&str, Option<&str>) -> Result<ConditionalDownload, String>,
+{
+    refresh_conditional_inner(store, url_str, false, fetch)
+}
+
+pub fn refresh_with<F>(store: &RwLock<PolicyStore>, url_str: &str, fetch: F) -> Result<(), String>
+where
+    F: FnOnce(&str) -> Result<Vec<u8>, String>,
+{
+    refresh_conditional_with(store, url_str, |u, _| {
+        fetch(u).map(|body| {
+            ConditionalDownload::Modified(DownloadResponse {
+                body,
+                headers: HashMap::new(),
+            })
+        })
+    })
+}
+
 pub fn refresh(store: &RwLock<PolicyStore>, url_str: &str) -> Result<(), String> {
-    refresh_with(store, url_str, |u| download_bytes(u, MAX_BYTES))
+    refresh_conditional_with(store, url_str, |u, etag| {
+        download_conditional(u, MAX_BYTES, etag)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fs_util::now_iso_utc;
+    use crate::package_intelligence::{report, sign, SCHEMA};
+    use crate::package_transport::download_conditional_loopback_for_test;
+    use ed25519_dalek::SigningKey;
+    use sha2::Digest;
+    use std::collections::VecDeque;
+    use tempfile::TempDir;
+
+    struct FixtureResponse {
+        status: u16,
+        etag: Option<String>,
+        body: Vec<u8>,
+    }
+
+    struct HttpFeedFixture {
+        url: String,
+        received_if_none_match: Arc<Mutex<Vec<Option<String>>>>,
+        responses: Arc<Mutex<VecDeque<FixtureResponse>>>,
+        shutdown: Arc<AtomicBool>,
+        port: u16,
+        handle: Option<JoinHandle<()>>,
+    }
+
+    impl HttpFeedFixture {
+        fn start(path: &str, initial: Vec<FixtureResponse>) -> Self {
+            let (listener, port) = bind_loopback(0).unwrap();
+            let responses = Arc::new(Mutex::new(VecDeque::from(initial)));
+            let received = Arc::new(Mutex::new(Vec::new()));
+            let shutdown = Arc::new(AtomicBool::new(false));
+            let resp_clone = responses.clone();
+            let recv_clone = received.clone();
+            let stop_clone = shutdown.clone();
+            let handle = thread::spawn(move || {
+                while !stop_clone.load(Ordering::Acquire) {
+                    let Ok((mut stream, _)) = listener.accept() else {
+                        break;
+                    };
+                    if stop_clone.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                    let Ok(Some(req)) = read_http_request(&mut BufReader::new(&stream)) else {
+                        continue;
+                    };
+                    let inm = req.header("If-None-Match").map(str::to_string);
+                    recv_clone.lock().unwrap().push(inm);
+                    let next = resp_clone
+                        .lock()
+                        .unwrap()
+                        .pop_front()
+                        .unwrap_or(FixtureResponse {
+                            status: 500,
+                            etag: None,
+                            body: b"no response queued".to_vec(),
+                        });
+                    let mut headers = Vec::new();
+                    if let Some(etag) = next.etag {
+                        headers.push(("ETag".to_string(), etag));
+                    }
+                    let reason = match next.status {
+                        200 => "OK",
+                        304 => "Not Modified",
+                        _ => "Error",
+                    };
+                    let mut head = format!("HTTP/1.1 {} {}\r\n", next.status, reason);
+                    for (k, v) in headers {
+                        head.push_str(&format!("{k}: {v}\r\n"));
+                    }
+                    if next.status != 304 {
+                        head.push_str(&format!(
+                            "Content-Type: application/json\r\nContent-Length: {}\r\n",
+                            next.body.len()
+                        ));
+                    }
+                    head.push_str("Connection: close\r\n\r\n");
+                    let _ = stream.write_all(head.as_bytes());
+                    if next.status != 304 && !next.body.is_empty() {
+                        let _ = stream.write_all(&next.body);
+                    }
+                    let _ = stream.flush();
+                }
+            });
+            Self {
+                url: format!("http://127.0.0.1:{port}{path}"),
+                received_if_none_match: received,
+                responses,
+                shutdown,
+                port,
+                handle: Some(handle),
+            }
+        }
+
+        fn push(&self, resp: FixtureResponse) {
+            self.responses.lock().unwrap().push_back(resp);
+        }
+
+        fn recorded_headers(&self) -> Vec<Option<String>> {
+            self.received_if_none_match.lock().unwrap().clone()
+        }
+    }
+
+    impl Drop for HttpFeedFixture {
+        fn drop(&mut self) {
+            self.shutdown.store(true, Ordering::Release);
+            wake_loopback(self.port);
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    fn signed_feed(key: &SigningKey, sequence: i64, pkg: &str, ver: &str) -> Vec<u8> {
+        let row = report(
+            "datadog",
+            &format!("DD-{pkg}-{sequence}"),
+            "npm",
+            pkg,
+            vec![json!({"kind": "exact", "versions": [ver]})],
+            "block",
+            None,
+            &[],
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let payload = json!({
+            "schema": SCHEMA,
+            "sequence": sequence,
+            "generated_at": now_iso_utc(),
+            "sources": {},
+            "records": [row],
+            "unknown_policy": "allow",
+            "release_age_policy": null,
+        });
+        sign(&payload, key).unwrap()
+    }
+
+    fn refresh_fixture(store: &RwLock<PolicyStore>, url: &str) {
+        refresh_conditional_inner(store, url, true, |u, etag| {
+            download_conditional_loopback_for_test(u, MAX_BYTES, etag)
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn conditional_feed_refresh_handles_200_304_changed_200_rejected_and_missing_cache() {
+        let dir = TempDir::new().unwrap();
+        let key = SigningKey::from_bytes(&[7u8; 32]);
+        let wrong_key = SigningKey::from_bytes(&[9u8; 32]);
+        let feed_v1 = signed_feed(&key, 1, "evil-one", "1.0.0");
+        let feed_v2 = signed_feed(&key, 2, "evil-two", "2.0.0");
+        let bad_feed = signed_feed(&wrong_key, 3, "evil-three", "3.0.0");
+
+        let fixture = HttpFeedFixture::start(
+            "/policy.json",
+            vec![
+                // 1. Initial 200 with ETag
+                FixtureResponse {
+                    status: 200,
+                    etag: Some("\"etag-v1\"".into()),
+                    body: feed_v1.clone(),
+                },
+                // 2. Subsequent 304 Not Modified
+                FixtureResponse {
+                    status: 304,
+                    etag: Some("\"etag-v1\"".into()),
+                    body: Vec::new(),
+                },
+                // 3. Changed 200 with new signed feed + ETag
+                FixtureResponse {
+                    status: 200,
+                    etag: Some("W/\"etag-v2\"".into()),
+                    body: feed_v2.clone(),
+                },
+                // 4. Changed 200 with invalid signature + new ETag (must be rejected)
+                FixtureResponse {
+                    status: 200,
+                    etag: Some("\"etag-bad\"".into()),
+                    body: bad_feed,
+                },
+                // 5. After rejecting bad feed, client still sends v2's ETag and gets 304
+                FixtureResponse {
+                    status: 304,
+                    etag: None,
+                    body: Vec::new(),
+                },
+            ],
+        );
+
+        let policy_path = dir.path().join("policy.json");
+        let store = RwLock::new(
+            PolicyStore::open(&policy_path, key.verifying_key().to_bytes().to_vec()).unwrap(),
+        );
+
+        // 1. Initial 200 (unconditional)
+        refresh_fixture(&store, &fixture.url);
+        {
+            let guard = store.read().unwrap();
+            let pol = guard.policy.as_ref().unwrap();
+            assert_eq!(pol.sequence(), 1);
+            assert_eq!(pol.assess("npm", "evil-one", "1.0.0")["decision"], "block");
+            assert!(guard.error.is_none());
+            assert_eq!(guard.etag_for_url(&fixture.url), Some("\"etag-v1\""));
+        }
+
+        // 2. 304 Not Modified keeps policy and ETag
+        refresh_fixture(&store, &fixture.url);
+        {
+            let guard = store.read().unwrap();
+            assert_eq!(guard.policy.as_ref().unwrap().sequence(), 1);
+            assert!(guard.error.is_none());
+            assert_eq!(guard.etag_for_url(&fixture.url), Some("\"etag-v1\""));
+        }
+
+        // 3. Changed 200 verifies signature and installs sequence 2
+        refresh_fixture(&store, &fixture.url);
+        {
+            let guard = store.read().unwrap();
+            let pol = guard.policy.as_ref().unwrap();
+            assert_eq!(pol.sequence(), 2);
+            assert_eq!(pol.assess("npm", "evil-two", "2.0.0")["decision"], "block");
+            assert!(guard.error.is_none());
+            assert_eq!(guard.etag_for_url(&fixture.url), Some("W/\"etag-v2\""));
+        }
+
+        // 4. Rejected 200 (wrong signing key) leaves sequence 2 usable and does not save bad ETag
+        refresh_fixture(&store, &fixture.url);
+        {
+            let guard = store.read().unwrap();
+            let pol = guard.policy.as_ref().unwrap();
+            assert_eq!(pol.sequence(), 2);
+            assert_eq!(pol.assess("npm", "evil-two", "2.0.0")["decision"], "block");
+            assert_eq!(
+                pol.assess("npm", "evil-three", "3.0.0")["decision"],
+                "unknown"
+            );
+            assert!(guard.error.is_some());
+            assert_eq!(guard.etag_for_url(&fixture.url), Some("W/\"etag-v2\""));
+        }
+
+        // 5. Next 304 clears the transient error and keeps sequence 2 + v2 ETag
+        refresh_fixture(&store, &fixture.url);
+        {
+            let guard = store.read().unwrap();
+            assert_eq!(guard.policy.as_ref().unwrap().sequence(), 2);
+            assert!(guard.error.is_none());
+            assert_eq!(guard.etag_for_url(&fixture.url), Some("W/\"etag-v2\""));
+        }
+
+        // 6. Restart persistence: reopening PolicyStore preserves the ETag for the same URL
+        fixture.push(FixtureResponse {
+            status: 304,
+            etag: None,
+            body: Vec::new(),
+        });
+        let reopened = RwLock::new(
+            PolicyStore::open(&policy_path, key.verifying_key().to_bytes().to_vec()).unwrap(),
+        );
+        assert_eq!(
+            reopened.read().unwrap().etag_for_url(&fixture.url),
+            Some("W/\"etag-v2\"")
+        );
+        assert_eq!(
+            reopened
+                .read()
+                .unwrap()
+                .etag_for_url(&format!("http://127.0.0.1:{}/other.json", fixture.port)),
+            None
+        );
+        refresh_fixture(&reopened, &fixture.url);
+        assert!(reopened.read().unwrap().error.is_none());
+
+        // 7. Missing local cache on disk forces an unconditional download and restores policy.json
+        std::fs::remove_file(&policy_path).unwrap();
+        fixture.push(FixtureResponse {
+            status: 200,
+            etag: Some("\"etag-v2-restored\"".into()),
+            body: feed_v2.clone(),
+        });
+        refresh_fixture(&reopened, &fixture.url);
+        assert!(policy_path.is_file());
+        assert_eq!(
+            reopened.read().unwrap().etag_for_url(&fixture.url),
+            Some("\"etag-v2-restored\"")
+        );
+
+        // 8. Missing local cache at startup (stale .etag without policy.json) also downloads unconditionally
+        std::fs::remove_file(&policy_path).unwrap();
+        assert!(dir.path().join("policy.json.etag").is_file());
+        let cold = RwLock::new(
+            PolicyStore::open(&policy_path, key.verifying_key().to_bytes().to_vec()).unwrap(),
+        );
+        assert_eq!(cold.read().unwrap().etag_for_url(&fixture.url), None);
+        fixture.push(FixtureResponse {
+            status: 200,
+            etag: None, // Server without an ETag
+            body: feed_v2.clone(),
+        });
+        refresh_fixture(&cold, &fixture.url);
+        {
+            let guard = cold.read().unwrap();
+            assert_eq!(guard.policy.as_ref().unwrap().sequence(), 2);
+            assert!(guard.error.is_none());
+            assert_eq!(guard.etag_for_url(&fixture.url), None);
+        }
+
+        // 9. Server without an ETag continues to work on subsequent refreshes (no If-None-Match)
+        let feed_v3 = signed_feed(&key, 3, "evil-four", "4.0.0");
+        fixture.push(FixtureResponse {
+            status: 200,
+            etag: None,
+            body: feed_v3,
+        });
+        refresh_fixture(&cold, &fixture.url);
+        {
+            let guard = cold.read().unwrap();
+            assert_eq!(guard.policy.as_ref().unwrap().sequence(), 3);
+            assert!(guard.error.is_none());
+            assert_eq!(guard.etag_for_url(&fixture.url), None);
+        }
+
+        assert_eq!(
+            fixture.recorded_headers(),
+            vec![
+                None,
+                Some("\"etag-v1\"".into()),
+                Some("\"etag-v1\"".into()),
+                Some("W/\"etag-v2\"".into()),
+                Some("W/\"etag-v2\"".into()),
+                Some("W/\"etag-v2\"".into()),
+                None,
+                None,
+                None,
+            ]
+        );
+    }
+
+    #[test]
+    fn unconditional_request_rejects_unexpected_304_and_production_rejects_http() {
+        let dir = TempDir::new().unwrap();
+        let key = SigningKey::from_bytes(&[11u8; 32]);
+        let fixture = HttpFeedFixture::start(
+            "/policy.json",
+            vec![FixtureResponse {
+                status: 304,
+                etag: Some("\"bogus\"".into()),
+                body: Vec::new(),
+            }],
+        );
+        let store = RwLock::new(
+            PolicyStore::open(
+                dir.path().join("policy.json"),
+                key.verifying_key().to_bytes().to_vec(),
+            )
+            .unwrap(),
+        );
+        refresh_fixture(&store, &fixture.url);
+        assert!(store.read().unwrap().policy.is_none());
+        assert!(store.read().unwrap().error.is_some());
+
+        // Production entry points still strictly require HTTPS.
+        assert!(refresh(&store, &fixture.url).is_err());
+        assert!(download_conditional(&fixture.url, MAX_BYTES, None).is_err());
+    }
+
+    #[test]
+    fn etag_is_not_reused_when_disk_cache_diverges_or_sidecar_is_tampered() {
+        let dir = TempDir::new().unwrap();
+        let key = SigningKey::from_bytes(&[13u8; 32]);
+        let public = key.verifying_key().to_bytes().to_vec();
+        let feed_v1 = signed_feed(&key, 1, "evil-one", "1.0.0");
+        let feed_v2 = signed_feed(&key, 2, "evil-two", "2.0.0");
+        let url = "https://example.invalid/policy.json";
+        let policy_path = dir.path().join("policy.json");
+        let sidecar = dir.path().join("policy.json.etag");
+
+        let store = RwLock::new(PolicyStore::open(&policy_path, public.clone()).unwrap());
+        refresh_conditional_with(&store, url, |_, inm| {
+            assert_eq!(inm, None);
+            Ok(ConditionalDownload::Modified(DownloadResponse {
+                body: feed_v1.clone(),
+                headers: HashMap::from([("etag".to_string(), "\"v1\"".to_string())]),
+            }))
+        })
+        .unwrap();
+        assert_eq!(store.read().unwrap().etag_for_url(url), Some("\"v1\""));
+
+        // Another valid signed policy replaces the file on disk: the in-memory ETag no
+        // longer describes the cache, so the next request must be unconditional and a
+        // 304 must not be accepted as confirming the cache.
+        std::fs::write(&policy_path, &feed_v2).unwrap();
+        assert_eq!(store.read().unwrap().etag_for_url(url), None);
+        refresh_conditional_with(&store, url, |_, inm| {
+            assert_eq!(inm, None);
+            Ok(ConditionalDownload::NotModified { etag: None })
+        })
+        .unwrap();
+        assert!(store.read().unwrap().error.is_some());
+        assert!(!sidecar.exists());
+
+        // Sidecar binding: a sidecar for a different policy digest, an injected header
+        // value, or an oversized file is ignored on open.
+        std::fs::write(&policy_path, &feed_v1).unwrap();
+        let v1_sha = hex::encode(Sha256::digest(&feed_v1));
+        let write_sidecar = |etag: &str, sha: &str| {
+            std::fs::write(
+                &sidecar,
+                serde_json::to_vec(&json!({"url": url, "etag": etag, "policy_sha256": sha}))
+                    .unwrap(),
+            )
+            .unwrap();
+        };
+        let reopen = || PolicyStore::open(&policy_path, public.clone()).unwrap();
+
+        write_sidecar("\"v1\"", &v1_sha);
+        assert_eq!(reopen().etag_for_url(url), Some("\"v1\""));
+        assert_eq!(
+            reopen().etag_for_url("https://example.invalid/other.json"),
+            None
+        );
+
+        write_sidecar("\"v1\"", &hex::encode(Sha256::digest(&feed_v2)));
+        assert_eq!(reopen().etag_for_url(url), None);
+
+        write_sidecar("\"v1\"\r\nX-Injected: 1", &v1_sha);
+        assert_eq!(reopen().etag_for_url(url), None);
+
+        std::fs::write(&sidecar, vec![b' '; 8192]).unwrap();
+        assert_eq!(reopen().etag_for_url(url), None);
+    }
 }

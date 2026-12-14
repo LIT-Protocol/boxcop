@@ -1769,6 +1769,65 @@ pub fn verify_with_limit(
     }
 }
 
+const MAX_ETAG_BYTES: usize = 512;
+const MAX_ETAG_FILE_BYTES: u64 = 4096;
+
+pub fn sanitize_etag(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_ETAG_BYTES {
+        return None;
+    }
+    if !trimmed.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SavedEtag {
+    url: String,
+    etag: String,
+    policy_sha256: String,
+}
+
+fn etag_path_for(policy_path: &Path) -> PathBuf {
+    let mut name = policy_path
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_else(|| std::ffi::OsString::from("policy.json"));
+    name.push(".etag");
+    policy_path.with_file_name(name)
+}
+
+fn load_saved_etag(policy_path: &Path, expected_sha256: &[u8; 32]) -> Option<SavedEtag> {
+    let path = etag_path_for(policy_path);
+    let file = File::open(&path).ok()?;
+    let mut raw = Vec::new();
+    file.take(MAX_ETAG_FILE_BYTES + 1)
+        .read_to_end(&mut raw)
+        .ok()?;
+    if raw.len() as u64 > MAX_ETAG_FILE_BYTES {
+        return None;
+    }
+    let val: Value = serde_json::from_slice(&raw).ok()?;
+    let obj = val.as_object()?;
+    let url = obj.get("url")?.as_str()?.trim();
+    if url.is_empty() || url.len() > 2048 {
+        return None;
+    }
+    let etag = sanitize_etag(obj.get("etag")?.as_str()?)?;
+    let policy_sha256 = obj.get("policy_sha256")?.as_str()?;
+    let expected_hex = hex::encode(expected_sha256);
+    if policy_sha256 != expected_hex {
+        return None;
+    }
+    Some(SavedEtag {
+        url: url.to_string(),
+        etag,
+        policy_sha256: expected_hex,
+    })
+}
+
 #[derive(Debug)]
 pub struct PolicyStore {
     pub path: PathBuf,
@@ -1776,21 +1835,24 @@ pub struct PolicyStore {
     pub policy: Option<Policy>,
     pub error: Option<String>,
     signed_sha256: Option<[u8; 32]>,
+    etag: Option<SavedEtag>,
 }
 
 impl PolicyStore {
     pub fn open(path: impl AsRef<Path>, public_key: Vec<u8>) -> Result<Self, String> {
         let path = path.as_ref().to_path_buf();
-        let (policy, signed_sha256) = if path.exists() {
+        let (policy, signed_sha256, etag) = if path.exists() {
             let file = File::open(&path).map_err(|e| e.to_string())?;
             let mut data = Vec::new();
             file.take((MAX_BYTES + 1) as u64)
                 .read_to_end(&mut data)
                 .map_err(|e| e.to_string())?;
             let digest: [u8; 32] = Sha256::digest(&data).into();
-            (Some(verify(&data, &public_key)?), Some(digest))
+            let verified = verify(&data, &public_key)?;
+            let saved_etag = load_saved_etag(&path, &digest);
+            (Some(verified), Some(digest), saved_etag)
         } else {
-            (None, None)
+            (None, None, None)
         };
         Ok(Self {
             path,
@@ -1798,6 +1860,7 @@ impl PolicyStore {
             policy,
             error: None,
             signed_sha256,
+            etag,
         })
     }
 
@@ -1814,12 +1877,77 @@ impl PolicyStore {
             policy: Some(policy),
             error: None,
             signed_sha256: Some(digest),
+            etag: None,
         }
+    }
+
+    /// SHA-256 of the cached policy file as it is on disk now, if it is readable and in bounds.
+    fn disk_sha256(&self) -> Option<[u8; 32]> {
+        let file = File::open(&self.path).ok()?;
+        let mut data = Vec::new();
+        file.take((MAX_BYTES + 1) as u64)
+            .read_to_end(&mut data)
+            .ok()?;
+        if data.len() > MAX_BYTES {
+            return None;
+        }
+        Some(Sha256::digest(&data).into())
+    }
+
+    /// Whether the on-disk cache holds exactly the verified policy this store is serving.
+    pub fn disk_matches_verified(&self) -> bool {
+        self.policy.is_some()
+            && self.signed_sha256.is_some()
+            && self.disk_sha256() == self.signed_sha256
+    }
+
+    pub fn etag_for_url(&self, url: &str) -> Option<&str> {
+        if !self.disk_matches_verified() {
+            return None;
+        }
+        let sha = self.signed_sha256?;
+        let saved = self.etag.as_ref()?;
+        if saved.url == url && saved.policy_sha256 == hex::encode(sha) {
+            Some(saved.etag.as_str())
+        } else {
+            None
+        }
+    }
+
+    pub fn record_etag(&mut self, url: &str, etag: Option<&str>) {
+        if let (Some(clean), Some(sha)) = (etag.and_then(sanitize_etag), self.signed_sha256) {
+            if self.policy.is_some() && !url.is_empty() && url.len() <= 2048 {
+                let policy_sha256 = hex::encode(sha);
+                let body = json!({
+                    "url": url,
+                    "etag": clean,
+                    "policy_sha256": policy_sha256,
+                });
+                if let Ok(bytes) = serde_json::to_vec(&body) {
+                    let _ = atomic_write(&etag_path_for(&self.path), &bytes);
+                }
+                self.etag = Some(SavedEtag {
+                    url: url.to_string(),
+                    etag: clean,
+                    policy_sha256,
+                });
+                return;
+            }
+        }
+        self.clear_etag();
+    }
+
+    pub fn clear_etag(&mut self) {
+        self.etag = None;
+        let _ = std::fs::remove_file(etag_path_for(&self.path));
     }
 
     pub fn install(&mut self, data: &[u8]) -> Result<(), String> {
         let incoming_sha: [u8; 32] = Sha256::digest(data).into();
         if self.policy.is_some() && self.signed_sha256 == Some(incoming_sha) {
+            if !self.path.is_file() {
+                atomic_write(&self.path, data).map_err(|e| e.to_string())?;
+            }
             self.error = None;
             return Ok(());
         }
@@ -1848,12 +1976,21 @@ impl PolicyStore {
                 if candidate.canonical_sha256 != current.canonical_sha256 {
                     return Err("Policy sequence reused".into());
                 }
+                if !self.path.is_file() {
+                    atomic_write(&self.path, data).map_err(|e| e.to_string())?;
+                }
+                if self.signed_sha256 != Some(incoming_sha) {
+                    self.clear_etag();
+                }
                 self.signed_sha256 = Some(incoming_sha);
                 self.error = None;
                 return Ok(());
             }
         }
         atomic_write(&self.path, data).map_err(|e| e.to_string())?;
+        if self.signed_sha256 != Some(incoming_sha) {
+            self.clear_etag();
+        }
         self.policy = Some(candidate);
         self.signed_sha256 = Some(incoming_sha);
         self.error = None;

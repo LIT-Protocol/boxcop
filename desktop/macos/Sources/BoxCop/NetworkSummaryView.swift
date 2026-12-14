@@ -104,7 +104,7 @@ import BoxCopCore
             if let summary {
                 let blocked = periodRows.reduce(0) { $0 + $1.blocked }
                 Text("\(Set(periodRows.map(\.app)).count) apps · \(Set(periodRows.filter(\.isDomain).map(\.destination)).count) domains · \(periodRows.reduce(0) { $0 + $1.attempts }) attempts")
-                Label(blocked == 0 ? "No blocked attempts in this period" : "\(blocked) attempts blocked: hosts on the threat list",
+                Label(blocked == 0 ? "No blocked attempts in this period" : "\(blocked) attempts blocked: threat list or custom rules",
                       systemImage: blocked == 0 ? "shield" : "shield.lefthalf.filled")
                     .foregroundStyle(blocked == 0 ? Palette.quiet : Palette.red)
                 Text("Statistics collected since \(summary.since.formatted(date: .abbreviated, time: .shortened)). Last 7 days includes today. Counts describe attempts, not transferred data.")

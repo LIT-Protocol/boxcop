@@ -261,8 +261,11 @@ Optional flags:
   the cursor and process withdrawals. A mirror can still lag the original source.
 
 Schedule ingestion according to upstream quotas and incident-response needs. The
-client defaults to polling the published snapshot every 15 minutes. That interval
-is not a malware-detection latency guarantee.
+client defaults to polling the published snapshot every 15 minutes. After
+verifying and installing an update, it saves the server's `ETag` beside the
+cached policy and sends `If-None-Match` on subsequent requests for the same URL,
+falling back to an unconditional download whenever the local cache or `ETag` is
+absent. That polling interval is not a malware-detection latency guarantee.
 
 ## The local proxy
 
@@ -278,7 +281,7 @@ The app routes npm and pnpm for you. You can also route a single install by hand
 npm install --registry=http://127.0.0.1:8794/npm/ --no-audit PACKAGE
 pnpm add --registry=http://127.0.0.1:8794/pnpm/ PACKAGE
 python -m pip install --index-url http://127.0.0.1:8794/pypi/simple/ PACKAGE
-uv pip install --index-url http://127.0.0.1:8794/pypi/simple/ PACKAGE
+uv pip install --default-index http://127.0.0.1:8794/pypi/simple/ PACKAGE
 ```
 
 npm, pnpm, pip and uv pip are covered by automated tests that run the real
@@ -315,6 +318,134 @@ write requests (HTTP 501).
 - **Publishing and auth commands:** `npm publish`, `npm login`, and `npm whoami`
   against the default registry require `--registry=https://registry.npmjs.org/`
   or `publishConfig.registry`.
+
+## Using pip and uv with the local index
+
+Before BoxCop adds persistent routing for Python tools, you can test and use the
+local `/pypi/simple/` index one command at a time. Passing the index on the
+command line leaves user configuration (`~/.config/pip/pip.conf`,
+`~/.config/uv/uv.toml`) and project files (`pyproject.toml`, `uv.lock`)
+untouched.
+
+The walkthrough also tells each tool to ignore existing configuration for the
+duration of the command: `pip --isolated` skips `PIP_*` environment variables
+and user config, and `uv pip --no-config` skips `uv.toml` and `pyproject.toml`.
+Without this, an `extra-index-url` in your config would quietly add
+`https://pypi.org/simple/` back as a second index, and packages could be fetched
+without passing through BoxCop. `--no-config` does not ignore environment
+variables, so also check that `UV_INDEX`, `UV_EXTRA_INDEX_URL` and
+`UV_INDEX_URL` are unset (`env | grep '^UV_'`) before running the `uv` steps.
+
+First confirm BoxCop is running with **Install gate** turned on, and note the
+current `blocked_requests` count:
+
+```sh
+curl -fsS http://127.0.0.1:8794/status
+```
+
+Create a disposable scratch directory so nothing touches your workspace or
+existing virtual environments:
+
+```sh
+SMOKE_DIR="$(mktemp -d)"
+```
+
+### Walkthrough with `pip`
+
+Create a disposable virtual environment and verify both a blocked synthetic
+package and a fresh allowed install:
+
+```sh
+python3 -m venv "$SMOKE_DIR/venv-pip"
+
+# 1. Blocked test package (must fail; never hits PyPI)
+"$SMOKE_DIR/venv-pip/bin/python" -m pip install \
+  --isolated --no-cache-dir \
+  --index-url http://127.0.0.1:8794/pypi/simple/ \
+  boxcop-test-malware
+
+# 2. Fresh allowed package (--no-cache-dir + -v proves the request hit BoxCop)
+"$SMOKE_DIR/venv-pip/bin/python" -m pip install \
+  --isolated --no-cache-dir -v \
+  --index-url http://127.0.0.1:8794/pypi/simple/ \
+  six==1.16.0
+```
+
+How to confirm a fresh request reached BoxCop:
+
+- For `boxcop-test-malware`, `pip` fails with `No matching distribution found`
+  (it hides the HTTP 403 JSON body by default). Re-running
+  `curl -fsS http://127.0.0.1:8794/status` shows `blocked_requests` increased by
+  1, and the `BOXCOP_KNOWN_MALWARE` block appears in BoxCop's **Events** view.
+  You can also inspect the raw refusal directly with
+  `curl -i http://127.0.0.1:8794/pypi/simple/boxcop-test-malware/`.
+- For `six==1.16.0`, `--no-cache-dir` bypasses local wheel caches and `-v`
+  prints both `Looking in indexes: http://127.0.0.1:8794/pypi/simple/` and
+  `Downloading http://127.0.0.1:8794/artifacts/.../six-1.16.0-py2.py3-none-any.whl`.
+
+### Walkthrough with `uv`
+
+Create a disposable virtual environment and run the same two checks with
+`--default-index` (`uv` also still accepts `--index-url` as a deprecated alias):
+
+```sh
+uv venv "$SMOKE_DIR/venv-uv"
+
+# 1. Blocked test package (must fail; never hits PyPI)
+uv pip install \
+  --no-config \
+  --python "$SMOKE_DIR/venv-uv/bin/python" \
+  --no-cache \
+  --default-index http://127.0.0.1:8794/pypi/simple/ \
+  boxcop-test-malware
+
+# 2. Fresh allowed package (--no-cache + -v proves the request hit BoxCop)
+uv pip install \
+  --no-config \
+  --python "$SMOKE_DIR/venv-uv/bin/python" \
+  --no-cache -v \
+  --default-index http://127.0.0.1:8794/pypi/simple/ \
+  six==1.16.0
+```
+
+How to confirm a fresh request reached BoxCop:
+
+- For `boxcop-test-malware`, `uv` exits non-zero with a hint that
+  `http://127.0.0.1:8794/pypi/simple/` returned `403 Forbidden`,
+  `blocked_requests` in `/status` increases by 1, and the block appears in
+  **Events**.
+- For `six==1.16.0`, `--no-cache` forces a fresh network fetch and `-v` prints
+  `DEBUG Sending fresh GET request for: http://127.0.0.1:8794/pypi/simple/six/`
+  followed by `DEBUG Sending fresh GET request for: http://127.0.0.1:8794/artifacts/.../six-1.16.0-py2.py3-none-any.whl`.
+
+### Returning to normal
+
+Delete the disposable directory when finished:
+
+```sh
+rm -rf "$SMOKE_DIR"
+```
+
+Because the local index was only passed as a per-command flag, no user or
+project configuration was modified and subsequent `pip` or `uv` commands already
+use their normal default index (`https://pypi.org/simple/`). If you instead
+exported `PIP_INDEX_URL` or `UV_DEFAULT_INDEX` for a shell session, run:
+
+```sh
+unset PIP_INDEX_URL UV_DEFAULT_INDEX
+```
+
+Do not use this route to generate shared `uv.lock` files yet; see
+[Outages and coverage limits](#outages-and-coverage-limits) below.
+
+### Smoke-tested tool versions
+
+Verified on Apple Silicon macOS (`arm64`) against a running BoxCop install gate
+with user and project configs untouched:
+
+- `Python 3.12.4`
+- `pip 24.0`
+- `uv 0.11.6 (65950801c 2026-04-09 aarch64-apple-darwin)`
 
 ## Turning it on in the app
 

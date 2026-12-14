@@ -1,6 +1,7 @@
 #if os(macOS)
 import Foundation
 import Darwin
+import BoxCopCore
 
 /// Talks to the network extension's root-owned control socket. Read-mostly: history, status and the threat-blocking switch.
 enum NetworkServiceClient {
@@ -11,6 +12,14 @@ enum NetworkServiceClient {
         guard command.utf8.count < 1024, !command.contains("\n") else { return false }
         if ["credential-protection-status", "credential-protection-on", "credential-protection-off", "network-activity", "network-activity-export", "network-threat-blocking-on", "network-threat-blocking-off"].contains(command) { return true }
         if command.hasPrefix("credential-allow ") { return UUID(uuidString: String(command.dropFirst("credential-allow ".count))) != nil }
+        if command.hasPrefix("network-rule-add ") {
+            let raw = String(command.dropFirst("network-rule-add ".count))
+            return (try? NetworkHostRule.parse(raw)) != nil
+        }
+        if command.hasPrefix("network-rule-remove ") {
+            let raw = String(command.dropFirst("network-rule-remove ".count))
+            return (try? NetworkHostRule.parse(raw)) != nil
+        }
         guard command.hasPrefix("network-workflow ") else { return false }
         let cursor = String(command.dropFirst("network-workflow ".count))
         return cursor == "start" || UUID(uuidString: cursor) != nil
@@ -57,7 +66,7 @@ enum NetworkServiceClient {
             return true
         }
         guard wroteAll else { return nil }
-        let limit = command.hasPrefix("network-threat") ? 8192 : command.hasPrefix("network-workflow ") ? 4 * 1024 * 1024 : 24 * 1024 * 1024
+        let limit = (command.hasPrefix("network-threat") || command.hasPrefix("network-rule-")) ? 8192 : command.hasPrefix("network-workflow ") ? 4 * 1024 * 1024 : 24 * 1024 * 1024
         var reply: [UInt8] = []
         var chunk = [UInt8](repeating: 0, count: 65536)
         while reply.count < limit {

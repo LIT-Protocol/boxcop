@@ -240,12 +240,39 @@ uv pip install --index-url http://127.0.0.1:8794/pypi/simple/ PACKAGE
 ```
 
 npm, pnpm, pip and uv pip are covered by automated tests that run the real
-clients. npm and pnpm also have cold frozen-install and lockfile-portability
-tests. The shared `/npm/` route recognizes pnpm's user agent; `/pnpm/` explicitly
-selects pnpm metadata. Yarn, Bun, Rust, Go, Maven, NuGet and other ecosystems are
-not covered. Keep private scoped registries configured directly; the proxy does
-not support private registry authentication or publishing. npm audit is a
-separate service, and this read-only proxy does not implement its POST endpoints.
+clients. npm and pnpm also have cold frozen-install, lockfile-portability, and
+private-scoped-registry tests. The shared `/npm/` route recognizes pnpm's user
+agent; `/pnpm/` explicitly selects pnpm metadata. Yarn, Bun, Rust, Go, Maven,
+NuGet and other ecosystems are not covered. npm audit is a separate service, and
+this read-only proxy does not implement its POST endpoints.
+
+### Private registries and publishing
+
+BoxCop only routes the user-level default `registry=` in `~/.npmrc`, rejects
+requests carrying `Authorization` or `Cookie` headers (HTTP 400), and rejects
+write requests (HTTP 501).
+
+- **Separate-host scoped registries** (GitHub Packages, Artifactory, Verdaccio,
+  AWS CodeArtifact, GitLab, etc.): configure `@scope:registry=` and a
+  host-scoped token (`//registry.example/:_authToken=...`) in project or user
+  `.npmrc`. Scoped packages go directly to the private host with their token;
+  public packages still go through BoxCop. Avoid `replace-registry-host=always`,
+  which causes npm to rewrite private tarball URLs back to the default proxy
+  without credentials (BoxCop refuses to enable routing if `~/.npmrc` sets it).
+- **Project-level mirror or virtual registry:** a `registry=` line in project
+  `.npmrc` overrides user `~/.npmrc`. Installs keep working directly against
+  that registry, bypassing BoxCop for that project.
+- **Private scoped packages hosted on `registry.npmjs.org`:** the proxy never
+  forwards credentials, so unauthenticated requests to public `registry.npmjs.org`
+  return HTTP 404. In pnpm, setting `@scope:registry=https://registry.npmjs.org/`
+  with `//registry.npmjs.org/:_authToken=...` routes that scope directly. In npm,
+  the default `replace-registry-host=npmjs` still rewrites `registry.npmjs.org`
+  tarball URLs back to the default proxy even when `@scope:registry` is set;
+  bypass BoxCop for those projects with `registry=https://registry.npmjs.org/`
+  in project `.npmrc` or `--registry=https://registry.npmjs.org/`.
+- **Publishing and auth commands:** `npm publish`, `npm login`, and `npm whoami`
+  against the default registry require `--registry=https://registry.npmjs.org/`
+  or `publishConfig.registry`.
 
 ## Turning it on in the app
 

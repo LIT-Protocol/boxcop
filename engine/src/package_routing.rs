@@ -18,6 +18,8 @@ pub const SCOPE: &str = "User npm/pnpm defaults; project settings, environment o
 
 static REGISTRY_LINE_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?m)^\s*registry\s*=\s*(.*?)\s*$").unwrap());
+static REPLACE_REGISTRY_HOST_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?m)^\s*replace-registry-host\s*=\s*(.*?)\s*$").unwrap());
 static UNSCOPED_CRED_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?m)^\s*(?:_auth|_authToken|_password)\s*=").unwrap());
 
@@ -62,6 +64,18 @@ pub fn default_registry(text: &str) -> String {
         .unwrap_or_else(|| "https://registry.npmjs.org/".to_string())
 }
 
+pub fn replace_registry_host(text: &str) -> Option<String> {
+    REPLACE_REGISTRY_HOST_RE
+        .captures_iter(text)
+        .last()
+        .and_then(|c| c.get(1))
+        .map(|m| {
+            m.as_str()
+                .trim_matches(|ch| ch == '"' || ch == '\'')
+                .to_string()
+        })
+}
+
 pub fn enable(home: &Path, state: &Path) -> Result<(), String> {
     let path = home.join(".npmrc");
     let receipt = state.join("npm-routing.json");
@@ -80,6 +94,15 @@ pub fn enable(home: &Path, state: &Path) -> Result<(), String> {
     }
     if UNSCOPED_CRED_RE.is_match(&text) {
         return Err("Scope npm credentials to their registry before enabling protection".into());
+    }
+    if replace_registry_host(&text)
+        .as_deref()
+        .is_some_and(|v| v.eq_ignore_ascii_case("always"))
+    {
+        return Err(
+            "Remove replace-registry-host=always from ~/.npmrc before enabling protection so private registries are not redirected to BoxCop"
+                .into(),
+        );
     }
     let newline = !text.is_empty() && !text.ends_with('\n');
     let receipt_bytes = canonical(&json!({

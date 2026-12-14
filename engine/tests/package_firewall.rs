@@ -3,6 +3,9 @@
 use base64::Engine as _;
 use boxcop_engine::event_log::EventLog;
 use boxcop_engine::fs_util::now_iso_utc;
+use boxcop_engine::http_util::{
+    bind_loopback, read_http_request, wake_loopback, write_http_response,
+};
 use boxcop_engine::json_util::canonical;
 use boxcop_engine::package_channel::{
     bootstrap_with_fetcher, rotate_store_with_fetcher, validate_channel,
@@ -19,13 +22,19 @@ use boxcop_engine::package_routing::{disable, enable, status, BLOCK, REGISTRY};
 use boxcop_engine::package_service::provision;
 use boxcop_engine::security_events::firewall_events;
 use ed25519_dalek::SigningKey;
+use flate2::{write::GzEncoder, Compression};
 use rand::{rngs::SysRng, TryRng};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha512};
 use std::collections::HashSet;
 use std::fs;
-use std::io::Cursor;
+use std::io::{BufReader, Cursor, Write};
 use std::os::unix::fs::symlink;
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
 use tempfile::TempDir;
 
 fn payload(rows: Vec<Value>, sequence: i64) -> Value {
@@ -704,21 +713,51 @@ fn registry_firewall_filtering_tiers_exceptions_and_http_guards() {
         other => panic!("Expected 403 confirmed, got {other:?}"),
     }
 
-    // Browser/credential headers refused with 400, POST refused with 501
+    // Browser/credential headers refused with 400, POST/PUT refused with 501
     for (hdr, val) in [
         ("Origin", "https://evil.test"),
         ("Authorization", "Bearer secret"),
         ("Cookie", "secret"),
     ] {
         let res = agent.get(&format!("{base}/npm/mixed")).set(hdr, val).call();
-        assert!(matches!(res, Err(ureq::Error::Status(400, _))), "hdr={hdr}");
+        match res {
+            Err(ureq::Error::Status(400, resp)) => {
+                if hdr == "Authorization" {
+                    assert!(resp.status_text().contains("Credentials not accepted"));
+                    let body: Value = serde_json::from_str(&resp.into_string().unwrap()).unwrap();
+                    let err = body["error"].as_str().unwrap();
+                    assert!(err.contains("does not accept credentials"));
+                    assert!(err.contains("//registry.example/:_authToken"));
+                }
+            }
+            other => panic!("Expected 400 for hdr={hdr}, got {other:?}"),
+        }
     }
-    assert!(matches!(
-        agent
-            .post(&format!("{base}/npm/mixed"))
-            .send_bytes(b"publish"),
-        Err(ureq::Error::Status(501, _))
-    ));
+    match agent
+        .post(&format!("{base}/npm/mixed"))
+        .send_bytes(b"publish")
+    {
+        Err(ureq::Error::Status(501, resp)) => {
+            assert!(resp.status_text().contains("read-only"));
+            let body: Value = serde_json::from_str(&resp.into_string().unwrap()).unwrap();
+            let err = body["error"].as_str().unwrap();
+            assert!(err.contains("read-only"));
+            assert!(err.contains("--registry=https://registry.npmjs.org/"));
+            assert!(err.contains("publishConfig.registry"));
+        }
+        other => panic!("Expected 501 for POST, got {other:?}"),
+    }
+    match agent
+        .put(&format!("{base}/npm/mixed"))
+        .set("Authorization", "Bearer secret")
+        .send_bytes(b"publish")
+    {
+        Err(ureq::Error::Status(501, resp)) => {
+            let body: Value = serde_json::from_str(&resp.into_string().unwrap()).unwrap();
+            assert!(body["error"].as_str().unwrap().contains("read-only"));
+        }
+        other => panic!("Expected 501 for PUT, got {other:?}"),
+    }
 
     // Exact reported release exception works without restart; confirmed never bypassed
     exc.change("allow", "npm", "mixed", "1.1.0").unwrap();
@@ -790,16 +829,35 @@ fn package_routing_reversibility_and_safety() {
     disable(dir2.path(), &st2).unwrap();
     assert!(!dir2.path().join(".npmrc").exists());
 
-    // Custom registry or global authToken refused
+    // Custom registry, global authToken, or replace-registry-host=always refused
     for existing in [
         "registry=https://private.example/\n",
         "_authToken=synthetic-secret\n",
+        "replace-registry-host=always\n",
+        "replace-registry-host = \"ALWAYS\"\n",
     ] {
         fs::write(dir2.path().join(".npmrc"), existing).unwrap();
-        assert!(enable(dir2.path(), &st2).is_err());
+        assert!(
+            enable(dir2.path(), &st2).is_err(),
+            "Should refuse: {existing:?}"
+        );
         assert_eq!(
             fs::read_to_string(dir2.path().join(".npmrc")).unwrap(),
             existing
+        );
+    }
+
+    // Last-line override away from always, and host-scoped npmjs token, remain allowed
+    for allowed in [
+        "replace-registry-host=always\nreplace-registry-host=npmjs\n",
+        "//registry.npmjs.org/:_authToken=synthetic-secret\n",
+    ] {
+        fs::write(dir2.path().join(".npmrc"), allowed).unwrap();
+        enable(dir2.path(), &st2).unwrap();
+        disable(dir2.path(), &st2).unwrap();
+        assert_eq!(
+            fs::read_to_string(dir2.path().join(".npmrc")).unwrap(),
+            allowed
         );
     }
 
@@ -815,4 +873,576 @@ fn package_routing_reversibility_and_safety() {
     fs::remove_file(dir2.path().join(".npmrc")).unwrap();
     symlink(dir2.path().join("other"), dir2.path().join(".npmrc")).unwrap();
     assert!(enable(dir2.path(), &st2).is_err());
+}
+
+fn write_tar_entry(tar: &mut Vec<u8>, path: &str, contents: &[u8]) {
+    let mut header = [0u8; 512];
+    let path_bytes = path.as_bytes();
+    assert!(path_bytes.len() <= 100);
+    header[..path_bytes.len()].copy_from_slice(path_bytes);
+    header[100..108].copy_from_slice(b"0000644\0");
+    header[108..116].copy_from_slice(b"0000000\0");
+    header[116..124].copy_from_slice(b"0000000\0");
+    let size_oct = format!("{:011o}\0", contents.len());
+    header[124..136].copy_from_slice(size_oct.as_bytes());
+    header[136..148].copy_from_slice(b"00000000000\0");
+    header[148..156].copy_from_slice(b"        ");
+    header[156] = b'0';
+    header[257..263].copy_from_slice(b"ustar\0");
+    header[263..265].copy_from_slice(b"00");
+    let checksum: u32 = header.iter().map(|&b| u32::from(b)).sum();
+    let chk_oct = format!("{checksum:06o}\0 ");
+    header[148..156].copy_from_slice(chk_oct.as_bytes());
+    tar.extend_from_slice(&header);
+    tar.extend_from_slice(contents);
+    let pad = (512 - (contents.len() % 512)) % 512;
+    tar.resize(tar.len() + pad, 0);
+}
+
+fn build_npm_tgz(name: &str, version: &str, export_value: &str) -> (Vec<u8>, String) {
+    let mut tar = Vec::new();
+    let pkg_json = json!({
+        "name": name,
+        "version": version,
+        "main": "index.js",
+    })
+    .to_string();
+    let index_js = format!("module.exports = {export_value:?};\n");
+    write_tar_entry(&mut tar, "package/package.json", pkg_json.as_bytes());
+    write_tar_entry(&mut tar, "package/index.js", index_js.as_bytes());
+    tar.resize(tar.len() + 1024, 0);
+    let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+    gz.write_all(&tar).unwrap();
+    let bytes = gz.finish().unwrap();
+    let digest = Sha512::digest(&bytes);
+    let integrity = format!(
+        "sha512-{}",
+        base64::engine::general_purpose::STANDARD.encode(digest)
+    );
+    (bytes, integrity)
+}
+
+struct PublicOnlyUpstream {
+    tgz: Vec<u8>,
+    integrity: String,
+    metadata_urls: Mutex<Vec<String>>,
+    artifact_urls: Mutex<Vec<String>>,
+}
+
+impl UpstreamClient for PublicOnlyUpstream {
+    fn metadata(&self, url: &str, _compact: bool) -> Result<Value, UpstreamError> {
+        self.metadata_urls.lock().unwrap().push(url.to_string());
+        if url == "https://registry.npmjs.org/public-lib" {
+            Ok(json!({
+                "name": "public-lib",
+                "dist-tags": {"latest": "1.0.0"},
+                "versions": {
+                    "1.0.0": {
+                        "name": "public-lib",
+                        "version": "1.0.0",
+                        "dist": {
+                            "tarball": "https://registry.npmjs.org/public-lib/-/public-lib-1.0.0.tgz",
+                            "integrity": self.integrity,
+                        }
+                    }
+                }
+            }))
+        } else {
+            Err(UpstreamError::Status(404))
+        }
+    }
+
+    fn stream_artifact(&self, _method: &str, url: &str) -> Result<ArtifactStream, UpstreamError> {
+        self.artifact_urls.lock().unwrap().push(url.to_string());
+        if url == "https://registry.npmjs.org/public-lib/-/public-lib-1.0.0.tgz" {
+            Ok(ArtifactStream {
+                content_length: Some(self.tgz.len() as u64),
+                has_content_encoding: false,
+                reader: Box::new(Cursor::new(self.tgz.clone())),
+            })
+        } else {
+            Err(UpstreamError::Status(404))
+        }
+    }
+}
+
+struct MockPrivateRegistry {
+    port: u16,
+    hits: Arc<Mutex<Vec<(String, bool)>>>,
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl MockPrivateRegistry {
+    fn start(token: &str, tgz: Vec<u8>, integrity: String) -> Self {
+        let (listener, port) = bind_loopback(0).unwrap();
+        let hits = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let expected_auth = format!("Bearer {token}");
+        let hits_bg = hits.clone();
+        let stop_bg = stop.clone();
+        let handle = thread::spawn(move || {
+            for stream in listener.incoming() {
+                if stop_bg.load(Ordering::SeqCst) {
+                    break;
+                }
+                let Ok(mut stream) = stream else {
+                    continue;
+                };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                let Ok(read_clone) = stream.try_clone() else {
+                    continue;
+                };
+                let mut reader = BufReader::new(read_clone);
+                let Ok(Some(req)) = read_http_request(&mut reader) else {
+                    continue;
+                };
+                let auth_ok = req.header("Authorization") == Some(expected_auth.as_str());
+                hits_bg.lock().unwrap().push((req.target.clone(), auth_ok));
+                let is_head = req.method == "HEAD";
+                if !auth_ok {
+                    let body = br#"{"error":"unauthorized"}"#;
+                    let len = body.len().to_string();
+                    let _ = write_http_response(
+                        &mut stream,
+                        401,
+                        Some("Unauthorized"),
+                        &[
+                            ("Content-Type", "application/json"),
+                            ("Content-Length", &len),
+                        ],
+                        if is_head { None } else { Some(body) },
+                    );
+                    continue;
+                }
+                let lower = req.target.to_ascii_lowercase();
+                if lower == "/@private%2finternal-lib" || lower == "/@private/internal-lib" {
+                    let doc = json!({
+                        "name": "@private/internal-lib",
+                        "dist-tags": {"latest": "1.0.0"},
+                        "versions": {
+                            "1.0.0": {
+                                "name": "@private/internal-lib",
+                                "version": "1.0.0",
+                                "dist": {
+                                    "tarball": format!("http://127.0.0.1:{port}/@private/internal-lib/-/internal-lib-1.0.0.tgz"),
+                                    "integrity": integrity,
+                                }
+                            }
+                        }
+                    });
+                    let body = serde_json::to_vec(&doc).unwrap();
+                    let len = body.len().to_string();
+                    let _ = write_http_response(
+                        &mut stream,
+                        200,
+                        None,
+                        &[
+                            ("Content-Type", "application/json"),
+                            ("Content-Length", &len),
+                        ],
+                        if is_head { None } else { Some(&body) },
+                    );
+                } else if lower == "/@private/internal-lib/-/internal-lib-1.0.0.tgz" {
+                    let len = tgz.len().to_string();
+                    let _ = write_http_response(
+                        &mut stream,
+                        200,
+                        None,
+                        &[
+                            ("Content-Type", "application/octet-stream"),
+                            ("Content-Length", &len),
+                        ],
+                        if is_head { None } else { Some(&tgz) },
+                    );
+                } else {
+                    let body = br#"{"error":"not found"}"#;
+                    let len = body.len().to_string();
+                    let _ = write_http_response(
+                        &mut stream,
+                        404,
+                        None,
+                        &[
+                            ("Content-Type", "application/json"),
+                            ("Content-Length", &len),
+                        ],
+                        if is_head { None } else { Some(body) },
+                    );
+                }
+            }
+        });
+        Self {
+            port,
+            hits,
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    fn shutdown(mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        wake_loopback(self.port);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn corepack_home() -> Option<std::path::PathBuf> {
+    if let Some(existing) = std::env::var_os("COREPACK_HOME") {
+        let p = std::path::PathBuf::from(existing);
+        if p.is_dir() {
+            return Some(p);
+        }
+    }
+    let real_home = std::env::var_os("HOME").map(std::path::PathBuf::from)?;
+    for rel in [".cache/node/corepack", "Library/Caches/node/corepack"] {
+        let cand = real_home.join(rel);
+        if cand.is_dir() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+fn clean_pkg_manager_cmd(bin: &str) -> Option<Command> {
+    let cp_home = corepack_home();
+    let mut probe = Command::new(bin);
+    probe.arg("--version").env("COREPACK_ENABLE_NETWORK", "0");
+    if let Some(ref p) = cp_home {
+        probe.env("COREPACK_HOME", p);
+    }
+    let available = probe.output().is_ok_and(|o| o.status.success());
+    if !available {
+        return None;
+    }
+    let mut cmd = Command::new(bin);
+    for (k, _) in std::env::vars() {
+        let lower = k.to_ascii_lowercase();
+        if lower.starts_with("npm_config_")
+            || lower.starts_with("pnpm_")
+            || matches!(
+                lower.as_str(),
+                "http_proxy" | "https_proxy" | "all_proxy" | "no_proxy"
+            )
+        {
+            cmd.env_remove(&k);
+        }
+    }
+    cmd.env("COREPACK_ENABLE_NETWORK", "0");
+    if let Some(p) = cp_home {
+        cmd.env("COREPACK_HOME", p);
+    }
+    Some(cmd)
+}
+
+#[test]
+fn real_npm_and_pnpm_install_with_project_private_scoped_registry() {
+    let dir = TempDir::new().unwrap();
+    let key = SigningKey::from_bytes(&[9u8; 32]);
+    let store = Arc::new(RwLock::new(
+        PolicyStore::open(
+            dir.path().join("policy.json"),
+            key.verifying_key().to_bytes().to_vec(),
+        )
+        .unwrap(),
+    ));
+    store
+        .write()
+        .unwrap()
+        .install(&sign(&payload(vec![], 1), &key).unwrap())
+        .unwrap();
+
+    let (pub_tgz, pub_integrity) = build_npm_tgz("public-lib", "1.0.0", "from-public");
+    let (priv_tgz, priv_integrity) =
+        build_npm_tgz("@private/internal-lib", "1.0.0", "from-private");
+
+    let upstream = Arc::new(PublicOnlyUpstream {
+        tgz: pub_tgz,
+        integrity: pub_integrity,
+        metadata_urls: Mutex::new(Vec::new()),
+        artifact_urls: Mutex::new(Vec::new()),
+    });
+    let fw = Arc::new(Firewall::new(
+        store,
+        vec![b'k'; 32],
+        Some(upstream.clone()),
+        None,
+        None,
+    ));
+    let boxcop = RegistryServer::start(fw, 0).unwrap();
+    let private_reg = MockPrivateRegistry::start("test-private-token", priv_tgz, priv_integrity);
+
+    // Scoped vs unscoped upstream 404 responses on the live proxy
+    let agent = ureq::AgentBuilder::new().try_proxy_from_env(false).build();
+    let boxcop_base = format!("http://127.0.0.1:{}", boxcop.port);
+    for scoped_path in [
+        "/npm/@org%2Fprivate-pkg",
+        "/@org/private-pkg/-/private-pkg-1.0.0.tgz",
+    ] {
+        match agent.get(&format!("{boxcop_base}{scoped_path}")).call() {
+            Err(ureq::Error::Status(404, resp)) => {
+                assert!(resp.status_text().contains("public npmjs.org"));
+                let body: Value = serde_json::from_str(&resp.into_string().unwrap()).unwrap();
+                let err = body["error"].as_str().unwrap();
+                assert!(err.contains("public registry.npmjs.org"), "err={err}");
+                assert!(err.contains("@scope:registry"), "err={err}");
+            }
+            other => panic!("Expected scoped 404 for {scoped_path}, got {other:?}"),
+        }
+    }
+    match agent
+        .get(&format!("{boxcop_base}/npm/missing-public"))
+        .call()
+    {
+        Err(ureq::Error::Status(404, resp)) => {
+            let body: Value = serde_json::from_str(&resp.into_string().unwrap()).unwrap();
+            assert_eq!(body["error"], "Package or artifact not found upstream");
+        }
+        other => panic!("Expected unscoped 404, got {other:?}"),
+    }
+
+    let project_npmrc = format!(
+        "@private:registry=http://127.0.0.1:{0}/\n//127.0.0.1:{0}/:_authToken=test-private-token\n",
+        private_reg.port
+    );
+    let pkg_json = json!({
+        "name": "scoped-consumer",
+        "version": "1.0.0",
+        "dependencies": {
+            "public-lib": "1.0.0",
+            "@private/internal-lib": "1.0.0",
+        }
+    })
+    .to_string();
+
+    let home = dir.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    fs::write(
+        home.join(".npmrc"),
+        format!(
+            "# BEGIN BOXCOP PACKAGE PROTECTION\nregistry=http://127.0.0.1:{}/npm/\n# END BOXCOP PACKAGE PROTECTION\n",
+            boxcop.port
+        ),
+    )
+    .unwrap();
+
+    // Real npm: fresh install + cold frozen `npm ci` + scoped-404 terminal error
+    if let Some(mut cmd) = clean_pkg_manager_cmd("npm") {
+        upstream.metadata_urls.lock().unwrap().clear();
+        upstream.artifact_urls.lock().unwrap().clear();
+        private_reg.hits.lock().unwrap().clear();
+
+        let proj = dir.path().join("npm-proj");
+        let cache = dir.path().join("npm-cache");
+        fs::create_dir_all(&proj).unwrap();
+        fs::write(proj.join(".npmrc"), &project_npmrc).unwrap();
+        fs::write(proj.join("package.json"), &pkg_json).unwrap();
+
+        let out = cmd
+            .arg("install")
+            .current_dir(&proj)
+            .env("HOME", &home)
+            .env("npm_config_cache", &cache)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "npm install failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            fs::read_to_string(proj.join("node_modules/public-lib/index.js"))
+                .unwrap()
+                .contains("from-public")
+        );
+        assert!(
+            fs::read_to_string(proj.join("node_modules/@private/internal-lib/index.js"))
+                .unwrap()
+                .contains("from-private")
+        );
+
+        // Public traffic went through BoxCop; private traffic went only to the private registry with auth
+        let pub_meta = upstream.metadata_urls.lock().unwrap().clone();
+        let pub_art = upstream.artifact_urls.lock().unwrap().clone();
+        assert!(pub_meta.iter().any(|u| u.ends_with("/public-lib")));
+        assert!(pub_art.iter().any(|u| u.ends_with("/public-lib-1.0.0.tgz")));
+        assert!(!pub_meta.iter().any(|u| u.contains("internal-lib")));
+        assert!(!pub_art.iter().any(|u| u.contains("internal-lib")));
+
+        let priv_hits = private_reg.hits.lock().unwrap().clone();
+        assert!(priv_hits.len() >= 2, "priv_hits={priv_hits:?}");
+        assert!(priv_hits.iter().all(|(_, auth_ok)| *auth_ok));
+        assert!(!priv_hits
+            .iter()
+            .any(|(path, _)| path.contains("public-lib")));
+
+        let lockfile = fs::read_to_string(proj.join("package-lock.json")).unwrap();
+        assert!(lockfile.contains("https://registry.npmjs.org/public-lib/-/public-lib-1.0.0.tgz"));
+        assert!(!lockfile.contains(&format!("127.0.0.1:{}", boxcop.port)));
+
+        // Cold `npm ci` with empty cache and no node_modules
+        fs::remove_dir_all(proj.join("node_modules")).unwrap();
+        let _ = fs::remove_dir_all(&cache);
+        upstream.metadata_urls.lock().unwrap().clear();
+        upstream.artifact_urls.lock().unwrap().clear();
+        private_reg.hits.lock().unwrap().clear();
+
+        let ci = clean_pkg_manager_cmd("npm")
+            .unwrap()
+            .arg("ci")
+            .current_dir(&proj)
+            .env("HOME", &home)
+            .env("npm_config_cache", &cache)
+            .output()
+            .unwrap();
+        assert!(
+            ci.status.success(),
+            "npm ci failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&ci.stdout),
+            String::from_utf8_lossy(&ci.stderr)
+        );
+        assert!(upstream
+            .artifact_urls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|u| u.ends_with("/public-lib-1.0.0.tgz")));
+        assert!(private_reg
+            .hits
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(p, ok)| p.ends_with("internal-lib-1.0.0.tgz") && *ok));
+
+        // Unconfigured private scoped package on npmjs.org surfaces actionable BoxCop 404 hint
+        let miss_dir = dir.path().join("npm-miss");
+        fs::create_dir_all(&miss_dir).unwrap();
+        fs::write(
+            miss_dir.join("package.json"),
+            r#"{"name":"miss","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        let miss = clean_pkg_manager_cmd("npm")
+            .unwrap()
+            .args(["install", "@org/unconfigured-private", "--no-audit"])
+            .current_dir(&miss_dir)
+            .env("HOME", &home)
+            .env("npm_config_cache", &cache)
+            .output()
+            .unwrap();
+        assert!(!miss.status.success());
+        let combined = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&miss.stdout),
+            String::from_utf8_lossy(&miss.stderr)
+        );
+        assert!(
+            combined.contains("BoxCop's proxy does not forward credentials"),
+            "Expected actionable BoxCop hint in npm output, got:\n{combined}"
+        );
+    }
+
+    // Real pnpm: fresh install + cold `--frozen-lockfile`
+    if let Some(mut cmd) = clean_pkg_manager_cmd("pnpm") {
+        upstream.metadata_urls.lock().unwrap().clear();
+        upstream.artifact_urls.lock().unwrap().clear();
+        private_reg.hits.lock().unwrap().clear();
+
+        let proj = dir.path().join("pnpm-proj");
+        let store_dir = dir.path().join("pnpm-store");
+        let xdg = dir.path().join("pnpm-xdg");
+        fs::create_dir_all(&proj).unwrap();
+        fs::create_dir_all(&xdg).unwrap();
+        fs::write(proj.join(".npmrc"), &project_npmrc).unwrap();
+        fs::write(proj.join("package.json"), &pkg_json).unwrap();
+
+        let out = cmd
+            .args(["install", "--store-dir"])
+            .arg(&store_dir)
+            .current_dir(&proj)
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", &xdg)
+            .env("XDG_CACHE_HOME", &xdg)
+            .env("XDG_DATA_HOME", &xdg)
+            .env("XDG_STATE_HOME", &xdg)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "pnpm install failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            fs::read_to_string(proj.join("node_modules/public-lib/index.js"))
+                .unwrap()
+                .contains("from-public")
+        );
+        assert!(
+            fs::read_to_string(proj.join("node_modules/@private/internal-lib/index.js"))
+                .unwrap()
+                .contains("from-private")
+        );
+
+        let pub_meta = upstream.metadata_urls.lock().unwrap().clone();
+        let pub_art = upstream.artifact_urls.lock().unwrap().clone();
+        assert!(pub_meta.iter().any(|u| u.ends_with("/public-lib")));
+        assert!(pub_art.iter().any(|u| u.ends_with("/public-lib-1.0.0.tgz")));
+        assert!(!pub_meta.iter().any(|u| u.contains("internal-lib")));
+        assert!(!pub_art.iter().any(|u| u.contains("internal-lib")));
+
+        let priv_hits = private_reg.hits.lock().unwrap().clone();
+        assert!(priv_hits.len() >= 2, "priv_hits={priv_hits:?}");
+        assert!(priv_hits.iter().all(|(_, auth_ok)| *auth_ok));
+        assert!(!priv_hits
+            .iter()
+            .any(|(path, _)| path.contains("public-lib")));
+
+        let lockfile = fs::read_to_string(proj.join("pnpm-lock.yaml")).unwrap();
+        assert!(!lockfile.contains(&format!("127.0.0.1:{}", boxcop.port)));
+
+        // Cold `--frozen-lockfile`
+        fs::remove_dir_all(proj.join("node_modules")).unwrap();
+        let _ = fs::remove_dir_all(&store_dir);
+        upstream.metadata_urls.lock().unwrap().clear();
+        upstream.artifact_urls.lock().unwrap().clear();
+        private_reg.hits.lock().unwrap().clear();
+
+        let frozen = clean_pkg_manager_cmd("pnpm")
+            .unwrap()
+            .args(["install", "--frozen-lockfile", "--store-dir"])
+            .arg(&store_dir)
+            .current_dir(&proj)
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", &xdg)
+            .env("XDG_CACHE_HOME", &xdg)
+            .env("XDG_DATA_HOME", &xdg)
+            .env("XDG_STATE_HOME", &xdg)
+            .output()
+            .unwrap();
+        assert!(
+            frozen.status.success(),
+            "pnpm frozen install failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&frozen.stdout),
+            String::from_utf8_lossy(&frozen.stderr)
+        );
+        assert!(upstream
+            .artifact_urls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|u| u.ends_with("/public-lib-1.0.0.tgz")));
+        assert!(private_reg
+            .hits
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(p, ok)| p.ends_with("internal-lib-1.0.0.tgz") && *ok));
+    }
+
+    private_reg.shutdown();
+    boxcop.shutdown();
 }

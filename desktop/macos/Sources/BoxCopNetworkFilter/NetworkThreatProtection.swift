@@ -10,7 +10,10 @@ final class NetworkThreatProtection: @unchecked Sendable {
     private let lock = NSLock()
     private var enabled = true
     private var settingsError: String?
+    private var userRules = try! NetworkUserRulePolicy()
+    private var userRulesLoadError: String?
     private let settingsURL = NetworkActivityService.root.appendingPathComponent("threat-blocking.txt")
+    private let userRuleStore = NetworkUserRuleStore(directory: NetworkActivityService.root, requireRootOwner: true)
     private struct Manifest: Decodable {
         let source: String
         let revision: String
@@ -35,6 +38,7 @@ final class NetworkThreatProtection: @unchecked Sendable {
             policy = nil
             loadError = "Bundled threat list unavailable. Connections are only observed."
         }
+        var rootValidated = false
         do {
             for path in ["/Library", "/Library/Application Support", NetworkActivityService.root.path] {
                 var info = stat()
@@ -46,29 +50,52 @@ final class NetworkThreatProtection: @unchecked Sendable {
                     throw CocoaError(.fileReadNoPermission)
                 }
             }
+            rootValidated = true
             let fd = open(settingsURL.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
             if fd < 0 {
-                if errno == ENOENT { return }
-                throw CocoaError(.fileReadNoPermission)
+                if errno != ENOENT {
+                    throw CocoaError(.fileReadNoPermission)
+                }
+            } else {
+                defer { close(fd) }
+                var info = stat()
+                guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_uid == 0,
+                      info.st_mode & 0o077 == 0, info.st_size <= 16 else { throw CocoaError(.fileReadNoPermission) }
+                let data = try FileHandle(fileDescriptor: fd, closeOnDealloc: false).readToEnd() ?? Data()
+                guard let setting = String(data: data, encoding: .utf8), ["enabled", "disabled"].contains(setting) else {
+                    throw CocoaError(.fileReadCorruptFile)
+                }
+                enabled = setting == "enabled"
             }
-            defer { close(fd) }
-            var info = stat()
-            guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_uid == 0,
-                  info.st_mode & 0o077 == 0, info.st_size <= 16 else { throw CocoaError(.fileReadNoPermission) }
-            let data = try FileHandle(fileDescriptor: fd, closeOnDealloc: false).readToEnd() ?? Data()
-            guard let setting = String(data: data, encoding: .utf8), ["enabled", "disabled"].contains(setting) else {
-                throw CocoaError(.fileReadCorruptFile)
-            }
-            enabled = setting == "enabled"
         } catch {
             enabled = false
             settingsError = "Cannot read blocking preference. Re-enable threat blocking to retry."
         }
+        if rootValidated {
+            do {
+                userRules = try userRuleStore.load()
+                userRulesLoadError = nil
+            } catch {
+                userRules = try! NetworkUserRulePolicy()
+                userRulesLoadError = "Cannot read saved outbound rules. Custom rules are inactive until updated."
+            }
+        }
     }
 
     func match(urlHost: String?, remoteHostname: String?) -> NetworkThreatMatch? {
-        let active = lock.withLock { enabled }
-        return policy?.match(urlHost: urlHost, remoteHostname: remoteHostname, enabled: active)
+        let (active, rules) = lock.withLock { (enabled, userRules) }
+        if let threat = policy?.match(urlHost: urlHost, remoteHostname: remoteHostname, enabled: active) {
+            return threat
+        }
+        return rules.match(urlHost: urlHost, remoteHostname: remoteHostname, enabled: active)
+    }
+
+    func userRulePatterns() -> [String] {
+        lock.withLock { userRules.patterns }
+    }
+
+    func userRulesError() -> String? {
+        lock.withLock { userRulesLoadError }
     }
 
     func status() -> NetworkThreatStatus {
@@ -97,6 +124,50 @@ final class NetworkThreatProtection: @unchecked Sendable {
             return value ? "Threat-domain blocking enabled." : "Threat-domain blocking off. Connections are still logged."
         } catch {
             return "Could not save the blocking preference; no change was applied."
+        }
+    }
+
+    /// Invoked only for the signed app on the control socket (NetworkControlCommand.requiresSignedController).
+    func addUserRule(_ raw: String) -> String {
+        let current = lock.withLock { userRules }
+        do {
+            let (updated, rule, added) = try current.adding(raw)
+            if !added {
+                return "\(rule.pattern) is already on your outbound block list."
+            }
+            try userRuleStore.save(updated)
+            lock.withLock {
+                userRules = updated
+                userRulesLoadError = nil
+            }
+            return rule.isWildcard
+                ? "Added wildcard rule \(rule.pattern) (matches subdomains only, not the bare domain)."
+                : "Added exact-host rule \(rule.pattern)."
+        } catch let error as NetworkHostRuleError {
+            return error.localizedDescription
+        } catch {
+            return "Could not save outbound rules; no change was applied."
+        }
+    }
+
+    /// Invoked only for the signed app on the control socket (NetworkControlCommand.requiresSignedController).
+    func removeUserRule(_ raw: String) -> String {
+        let current = lock.withLock { userRules }
+        do {
+            let (updated, rule, removed) = try current.removing(raw)
+            if !removed {
+                return "\(rule.pattern) is not on your outbound block list."
+            }
+            try userRuleStore.save(updated)
+            lock.withLock {
+                userRules = updated
+                userRulesLoadError = nil
+            }
+            return "Removed outbound rule \(rule.pattern)."
+        } catch let error as NetworkHostRuleError {
+            return error.localizedDescription
+        } catch {
+            return "Could not save outbound rules; no change was applied."
         }
     }
 }

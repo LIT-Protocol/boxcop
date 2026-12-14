@@ -89,10 +89,12 @@ These are not fixed. Most are design limits that need more than a patch.
   the copy, or asking a process outside the agent's tree to read it, is not
   seen. Needs `AUTH_CLONE`, `AUTH_RENAME`, `AUTH_LINK`, `AUTH_EXCHANGEDATA` and
   `AUTH_COPYFILE`. Not yet reproduced on a live system.
-- **Outbound control matches exact hostnames only.** A listed domain does not
-  cover its subdomains, and flows that macOS reports without a hostname
-  (connections by IP address, some raw-socket clients) are never matched. This
-  is documented behaviour, and it is a real limit.
+- **The bundled threat list matches exact hostnames only.** A listed domain in
+  the bundled threat list does not cover its subdomains (custom user outbound
+  rules now support explicit `*.domain` wildcards for subdomains only), and
+  flows that macOS reports without a hostname (connections by IP address, some
+  raw-socket clients) are never matched. This is documented behaviour, and it is
+  a real limit.
 - **One upstream record can block a popular package for everyone.** Up to 100
   new records per hour pass the publisher's review gate, and a confirmed-malware
   record cannot be overridden locally. Needs a protected-names list or

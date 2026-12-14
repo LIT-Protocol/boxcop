@@ -111,10 +111,10 @@ $ENGINE --contain -- ./untrusted-script.sh   # no network at all
 
 A macOS Network Extension (`NEFilterDataProvider`) that sees new outgoing connections from every process on the machine before payload transfer.
 
-- Blocks exact hostnames matching a bundled snapshot of [HaGeZi Threat Intelligence Feeds](https://github.com/hagezi/dns-blocklists#tifmini).
+- Blocks exact hostnames matching a bundled snapshot of [HaGeZi Threat Intelligence Feeds](https://github.com/hagezi/dns-blocklists#tifmini), plus optional custom user block rules supporting exact hosts (`example.test`) and explicit subdomain wildcards (`*.example.test`, covering subdomains only and not the bare domain).
 - Records connection metadata (process path, ancestry, code-signing identity, destination) locally in a bounded, AES-256-GCM encrypted journal (key stored in the macOS Keychain).
 
-*Limits:* Exact hostnames only (no subdomain matching, direct-IP blocking, per-app rules, or TLS/payload inspection). The bundled threat list updates with app releases. Details in [docs/outgoing-connections.md](docs/outgoing-connections.md).
+*Limits:* The bundled threat list matches exact hostnames only (custom rules support explicit `*.domain` wildcards for subdomains only); direct-IP blocking, per-app rules, and TLS/payload inspection are not supported. The bundled threat list updates with app releases. Details in [docs/outgoing-connections.md](docs/outgoing-connections.md).
 
 ### 4. Machine health
 
@@ -179,7 +179,7 @@ Before launch we wrote up the [threat model](docs/threat-model.md) and ran a ful
 - **Broader automatic containment:** Extend install-script containment beyond npm to pnpm, Yarn, Bun, and Python installers, and add automatic containment for MCP servers and agent-written scripts.
 - **Install gate improvements:** Add a minimum release age (cooldown window for brand-new releases), first-class app routing for `pip`/`uv`/Yarn/Bun/Cargo, conditional HTTP requests (`ETag`) for feed refreshes, and two-source corroboration or top-package safeguards so a single bad upstream record cannot break widely used packages.
 - **Stronger Endpoint Security coverage:** Subscribe to `AUTH_CLONE`, `AUTH_RENAME`, `AUTH_LINK`, `AUTH_EXCHANGEDATA`, and `AUTH_COPYFILE` alongside `AUTH_OPEN`; mute uninteresting system paths/processes to eliminate unnecessary ES callback volume; improve temporary exceptions so retried short-lived commands (`git`, `ssh`) do not immediately re-block.
-- **Richer outbound control:** Subdomain/wildcard matching, per-app rules keyed to code-signing identity, out-of-band threat-list updates between app releases, and restricting connection-history reads (which include process arguments) to the signed app.
+- **Richer outbound control:** Per-app rules keyed to code-signing identity, out-of-band threat-list updates between app releases, and restricting connection-history reads (which include process arguments) to the signed app.
 - **Expanded machine health:** General OSV vulnerability matching alongside reviewed advisories, embedded Electron/Chromium/Tauri runtime checks, and a local plaintext-secret scanner.
 - **Local hardening & publisher integrity:** Replace fixed unauthenticated localhost ports (`8794`/`8795`) with authenticated or ephemeral bindings, and hash-chain unsigned publisher cache state on the `package-feed-v2` branch against the last signed feed.
 - **Bug reports & false blocks:** Reproducible tests with inert fixtures for any false positive, workflow friction, or missed threat.

@@ -48,7 +48,13 @@ public struct NetworkActivityEvent: Codable, Identifiable, Sendable {
         self.remoteAddress = remoteAddress; self.remotePort = remotePort; self.localAddress = localAddress; self.localPort = localPort
         self.hostname = hostname; self.hostnameSource = hostnameSource; self.url = url; self.transport = transport
         self.socketFamily = socketFamily; self.socketType = socketType; self.socketProtocol = socketProtocol; self.flowType = flowType
-        self.direction = "outbound"; self.decision = threat == nil ? "observed_allowed" : "blocked_threat_domain"; self.threat = threat; self.bootSessionID = bootSessionID
+        self.direction = "outbound"
+        if let threat {
+            self.decision = threat.source == NetworkUserRulePolicy.matchSource ? "blocked_user_rule" : "blocked_threat_domain"
+        } else {
+            self.decision = "observed_allowed"
+        }
+        self.threat = threat; self.bootSessionID = bootSessionID
     }
     /// Preserve attribution provenance. Never present an IP or reverse lookup as a verified domain.
     public static func destination(urlHost: String?, remoteHostname: String?) -> (name: String?, source: String) {
@@ -64,6 +70,8 @@ public enum NetworkControlCommand {
     public static func requiresSignedController(_ command: String) -> Bool {
         ["credential-protection-on", "credential-protection-off", "network-threat-blocking-on", "network-threat-blocking-off"].contains(command)
             || command.hasPrefix("credential-allow ")
+            || command.hasPrefix("network-rule-add ")
+            || command.hasPrefix("network-rule-remove ")
     }
 }
 public struct NetworkActivitySnapshot: Codable, Sendable {
@@ -79,9 +87,12 @@ public struct NetworkActivitySnapshot: Codable, Sendable {
     public let retentionBytes: Int
     public let threatProtection: NetworkThreatStatus?
     public let blocked: UInt64?
-    public init(events: [NetworkActivityEvent], observed: UInt64, dropped: UInt64, writeFailures: UInt64, lastFlow: Date?, startedAt: Date, retentionBytes: Int, threatProtection: NetworkThreatStatus? = nil, blocked: UInt64 = 0) {
+    public var userRules: [String]?
+    public var userRulesError: String?
+    public init(events: [NetworkActivityEvent], observed: UInt64, dropped: UInt64, writeFailures: UInt64, lastFlow: Date?, startedAt: Date, retentionBytes: Int, threatProtection: NetworkThreatStatus? = nil, blocked: UInt64 = 0, userRules: [String]? = nil, userRulesError: String? = nil) {
         mode = "observe_all"; self.events = events; self.observed = observed; self.dropped = dropped; self.writeFailures = writeFailures
         self.lastFlow = lastFlow; self.startedAt = startedAt; self.retentionBytes = retentionBytes
         self.threatProtection = threatProtection; self.blocked = blocked
+        self.userRules = userRules; self.userRulesError = userRulesError
     }
 }

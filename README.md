@@ -85,7 +85,7 @@ A local read-only registry proxy (`127.0.0.1:8794`) that checks package requests
 - Refuses both confirmed malware (`BOXCOP_KNOWN_MALWARE`) and unconfirmed reports (`BOXCOP_REPORTED_MALWARE`) with HTTP 403.
 - Blocked versions are marked deprecated (npm/pnpm) or yanked (PyPI) in metadata rather than silently stripped, so version ranges and `latest` resolve to the newest clean version while pinning a blocked version fails loudly with a BoxCop error naming the release.
 - Unconfirmed (`BOXCOP_REPORTED_MALWARE`) blocks can be overridden one exact version at a time from the Events view; confirmed malware cannot.
-- Automatically configures `~/.npmrc` for `npm` and `pnpm`. `pip` and `uv` work by pointing `--index-url` at `http://127.0.0.1:8794/pypi/simple/`.
+- Automatically configures `~/.npmrc` for `npm` and `pnpm`. `pip` (`--index-url`) and `uv` (`--default-index`) can opt in per command against `http://127.0.0.1:8794/pypi/simple/` without modifying user or project config; see the [pip and uv walkthrough](docs/package-registry-firewall.md#using-pip-and-uv-with-the-local-index).
 - The repo also includes a standalone CLI (`boxcop-skill-scan`) for checking agent skill and instruction files offline.
 
 *Limits:* Feed-based only (no minimum release age yet). Direct URLs, git dependencies, private registries, and existing package caches bypass the proxy. Details in [docs/package-registry-firewall.md](docs/package-registry-firewall.md).

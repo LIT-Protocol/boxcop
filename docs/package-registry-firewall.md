@@ -219,8 +219,11 @@ Optional flags:
   the cursor and process withdrawals. A mirror can still lag the original source.
 
 Schedule ingestion according to upstream quotas and incident-response needs. The
-client defaults to polling the published snapshot every 15 minutes. That interval
-is not a malware-detection latency guarantee.
+client defaults to polling the published snapshot every 15 minutes. After
+verifying and installing an update, it saves the server's `ETag` beside the
+cached policy and sends `If-None-Match` on subsequent requests for the same URL,
+falling back to an unconditional download whenever the local cache or `ETag` is
+absent. That polling interval is not a malware-detection latency guarantee.
 
 ## The local proxy
 

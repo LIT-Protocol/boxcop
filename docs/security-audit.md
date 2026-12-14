@@ -137,8 +137,7 @@ These are not fixed. Most are design limits that need more than a patch.
 - License texts for the Rust crates linked into the engine are not yet embedded
   in the app bundle.
 - `chrono` is flagged unmaintained (RUSTSEC-2026-0543); no vulnerability.
-- The install gate refetches full package metadata for every tarball and
-  redownloads the whole feed every 15 minutes with no conditional request.
+- The install gate refetches full package metadata for every tarball (feed refreshes now use `ETag` / `If-None-Match` conditional requests).
 - Hook removal rewrites the agent config with sorted keys, after an exact backup.
 
 ## Checked and found sound

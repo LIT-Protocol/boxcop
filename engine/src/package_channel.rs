@@ -3,9 +3,9 @@
 use crate::fs_util::{atomic_write, home_dir};
 use crate::json_util::as_exact_i64;
 use crate::local_package_policy::state_directory;
-use crate::package_intelligence::{verify, Policy, PolicyStore};
+use crate::package_intelligence::{verify, Policy, PolicyStore, MAX_BYTES};
 use crate::package_routing;
-use crate::package_transport::download_default;
+use crate::package_transport::{download, DownloadResponse};
 use base64::Engine as _;
 use serde_json::{json, Value};
 use std::fs;
@@ -156,9 +156,25 @@ pub fn bootstrap_store_with_fetcher<F>(
 where
     F: FnOnce(&str) -> Result<Vec<u8>, String>,
 {
+    bootstrap_store_with_response(channel, directory, |url| {
+        fetch(url).map(|body| DownloadResponse {
+            body,
+            headers: std::collections::HashMap::new(),
+        })
+    })
+}
+
+fn bootstrap_store_with_response<F>(
+    channel: &Value,
+    directory: &Path,
+    fetch: F,
+) -> Result<PolicyStore, String>
+where
+    F: FnOnce(&str) -> Result<DownloadResponse, String>,
+{
     let validated = parse_channel(channel)?;
-    let data = fetch(&validated.url)?;
-    let policy = verify(&data, &validated.public_key)?;
+    let resp = fetch(&validated.url)?;
+    let policy = verify(&resp.body, &validated.public_key)?;
     if policy.sequence() < validated.minimum_sequence
         || policy.status()["stale"].as_bool().unwrap_or(true)
     {
@@ -172,7 +188,8 @@ where
         }
     }
     let mut store = PolicyStore::open(directory.join("policy.json"), validated.public_key.clone())?;
-    store.install_verified_bytes(&data, policy)?;
+    store.install_verified_bytes(&resp.body, policy)?;
+    store.record_etag(&validated.url, resp.headers.get("etag").map(String::as_str));
     if !pinned.exists() {
         atomic_write(&pinned, &validated.public_key).map_err(|e| e.to_string())?;
     }
@@ -194,15 +211,31 @@ pub fn rotate_store_with_fetcher<F>(
 where
     F: FnOnce(&str) -> Result<Vec<u8>, String>,
 {
+    rotate_store_with_response(channel, directory, |url| {
+        fetch(url).map(|body| DownloadResponse {
+            body,
+            headers: std::collections::HashMap::new(),
+        })
+    })
+}
+
+fn rotate_store_with_response<F>(
+    channel: &Value,
+    directory: &Path,
+    fetch: F,
+) -> Result<PolicyStore, String>
+where
+    F: FnOnce(&str) -> Result<DownloadResponse, String>,
+{
     let validated = parse_channel(channel)?;
     let pinned = directory.join("public.key");
     let existing = fs::read(&pinned).map_err(|e| e.to_string())?;
     if !validated.retired_public_keys.contains(&existing) {
         return Err(KEY_MISMATCH.into());
     }
-    let data = fetch(&validated.url)
+    let resp = fetch(&validated.url)
         .map_err(|e| format!("Could not download the malware list for the new signing key: {e}"))?;
-    let policy = verify(&data, &validated.public_key)?;
+    let policy = verify(&resp.body, &validated.public_key)?;
     if policy.sequence() < validated.minimum_sequence
         || policy.status()["stale"].as_bool().unwrap_or(true)
     {
@@ -214,14 +247,18 @@ where
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.to_string()),
     }
+    let _ = fs::remove_file(directory.join("policy.json.etag"));
     let mut store = PolicyStore::open(&path, validated.public_key.clone())?;
-    store.install_verified_bytes(&data, policy)?;
+    store.install_verified_bytes(&resp.body, policy)?;
+    store.record_etag(&validated.url, resp.headers.get("etag").map(String::as_str));
     atomic_write(&pinned, &validated.public_key).map_err(|e| e.to_string())?;
     Ok(store)
 }
 
 pub fn rotate_store(channel: &Value, directory: &Path) -> Result<PolicyStore, String> {
-    rotate_store_with_fetcher(channel, directory, download_default)
+    rotate_store_with_response(channel, directory, |url| {
+        download(url, None, MAX_BYTES, &[])
+    })
 }
 
 pub fn bootstrap_with_fetcher<F>(
@@ -239,11 +276,16 @@ where
 }
 
 pub fn bootstrap_store(channel: &Value, directory: &Path) -> Result<PolicyStore, String> {
-    bootstrap_store_with_fetcher(channel, directory, download_default)
+    bootstrap_store_with_response(channel, directory, |url| {
+        download(url, None, MAX_BYTES, &[])
+    })
 }
 
 pub fn bootstrap(channel: &Value, directory: &Path) -> Result<Policy, String> {
-    bootstrap_with_fetcher(channel, directory, download_default)
+    let store = bootstrap_store(channel, directory)?;
+    store
+        .policy
+        .ok_or_else(|| "Bootstrap produced no policy".to_string())
 }
 
 pub fn management_status(home: &Path, channel_override: Option<Option<Value>>) -> Value {

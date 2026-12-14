@@ -92,6 +92,36 @@ import UniformTypeIdentifiers
         }
     }
 
+    @discardableResult
+    func addUserRule(_ raw: String) -> String? {
+        let rule: NetworkHostRule
+        do {
+            rule = try NetworkHostRule.parse(raw)
+        } catch {
+            return error.localizedDescription
+        }
+        guard !busy else { return "Wait for the current action to finish." }
+        busy = true
+        Task {
+            result = await NetworkServiceClient.send("network-rule-add " + rule.pattern)
+                ?? "The network extension did not answer. Try again."
+            await refresh()
+            busy = false
+        }
+        return nil
+    }
+
+    func removeUserRule(_ pattern: String) {
+        guard let rule = try? NetworkHostRule.parse(pattern), !busy else { return }
+        busy = true
+        Task {
+            result = await NetworkServiceClient.send("network-rule-remove " + rule.pattern)
+                ?? "The network extension did not answer. Try again."
+            await refresh()
+            busy = false
+        }
+    }
+
     func removeProtection() async -> Bool {
         guard !busy else { return false }
         busy = true

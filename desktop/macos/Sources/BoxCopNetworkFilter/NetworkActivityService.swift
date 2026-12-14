@@ -236,7 +236,8 @@ final class NetworkActivityService: @unchecked Sendable {
             var report = lock.withLock {
                 NetworkActivitySnapshot(events: recent.reversed(), observed: observed, dropped: dropped,
                     writeFailures: failures, lastFlow: lastFlow, startedAt: startedAt, retentionBytes: journal.limit * 2,
-                    threatProtection: threatProtection.status(), blocked: blocked)
+                    threatProtection: threatProtection.status(), blocked: blocked,
+                    userRules: threatProtection.userRulePatterns(), userRulesError: threatProtection.userRulesError())
             }
             report.summary = currentSummary
             report.summaryError = currentSummaryError
@@ -262,6 +263,12 @@ final class NetworkActivityService: @unchecked Sendable {
         }
         if command == "network-threat-blocking-on" { return threatProtection.setEnabled(true) }
         if command == "network-threat-blocking-off" { return threatProtection.setEnabled(false) }
+        if command.hasPrefix("network-rule-add ") {
+            return threatProtection.addUserRule(String(command.dropFirst("network-rule-add ".count)))
+        }
+        if command.hasPrefix("network-rule-remove ") {
+            return threatProtection.removeUserRule(String(command.dropFirst("network-rule-remove ".count)))
+        }
         return "Unsupported command"
     }
 }

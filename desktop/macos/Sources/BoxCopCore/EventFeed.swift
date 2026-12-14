@@ -146,9 +146,16 @@ extension FeedEvent {
         if let identifier = event.process.signingIdentifier { signing.append(identifier) }
         if let team = event.process.teamIdentifier { signing.append("team \(team)") }
         if signing.isEmpty, event.process.signingStatus != "unavailable" { signing.append(event.process.signingStatus.replacingOccurrences(of: "_", with: " ")) }
+        let reason: String
+        if threat.source == NetworkUserRulePolicy.matchSource {
+            let pattern = threat.rule ?? threat.hostname
+            reason = "\(threat.hostname) matched your outbound rule \(pattern). The connection was dropped before any data was sent."
+        } else {
+            reason = "\(threat.hostname) is on the list of known malware and phishing hosts (\(threat.source)). The connection was dropped before any data was sent."
+        }
         self.init(id: "network:" + event.id.uuidString, time: event.timestamp, layer: .outboundControl, status: .blocked,
                   title: "Blocked connection to \(threat.hostname)",
-                  reason: "\(threat.hostname) is on the list of known malware and phishing hosts (\(threat.source)). The connection was dropped before any data was sent.",
+                  reason: reason,
                   subject: threat.hostname + (event.remotePort.map { ":" + $0 } ?? ""),
                   source: app ?? process ?? "Unknown app", chain: chain, signing: signing.isEmpty ? nil : signing.joined(separator: ", "))
     }

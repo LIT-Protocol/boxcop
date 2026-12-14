@@ -49,13 +49,35 @@ half the previous size fails the release. Each release attaches the shipped
 snapshot. Retrieval time must not be substituted for publication time. This is not a continuously updated threat service.
 
 Matching checks both URL host and remote hostname supplied by macOS, lowercases
-ASCII names, and removes one DNS trailing dot. Only exact hostnames match: no
-substring, suffix, shared-IP or "strange-looking name" rules. Punycode labels work;
-raw Unicode, malformed names and IP literals are not domain matches. No reverse
-DNS is used. Unlisted subdomains, direct-IP flows, missing/spoofed hostname
-metadata, proxies/VPN tunnels, encrypted DNS, established connections and traffic
-outside this extension's visibility can evade this layer. It does not inspect
-TLS, scan downloads or distinguish individual safe/unsafe paths on a listed host.
+ASCII names, and removes one DNS trailing dot. For the bundled threat list, only
+exact hostnames match: no substring, suffix, shared-IP or "strange-looking name"
+rules. Punycode labels work; raw Unicode, malformed names and IP literals are not
+domain matches. No reverse DNS is used. Unlisted subdomains, direct-IP flows,
+missing/spoofed hostname metadata, proxies/VPN tunnels, encrypted DNS,
+established connections and traffic outside this extension's visibility can evade
+this layer. It does not inspect TLS, scan downloads or distinguish individual
+safe/unsafe paths on a listed host.
+
+### Custom outbound block rules
+
+Alongside the separate bundled threat list, you can add custom block rules under
+**Protections → Outbound control**. Rules are saved in the private
+`user-rules.txt` file (root-owned, mode `0600`) and edits over the control socket
+require the signed BoxCop app.
+
+- **Exact host rules** (`example.test`) match only that exact hostname,
+  preserving exact-host semantics.
+- **Explicit wildcard rules** (`*.example.test`) match direct and nested
+  subdomains at DNS label boundaries (`api.example.test`, `a.b.example.test`).
+  **Wildcards do not cover the bare domain** (`example.test`) and never match
+  unrelated hostnames ending in similar text (`notexample.test`,
+  `bad-example.test`). Add both `example.test` and `*.example.test` if you want
+  to block the bare domain as well as its subdomains.
+- Both the rule editor and the filter share `NetworkHostRule.parse`, rejecting
+  malformed patterns (URLs, ports, IP addresses, non-ASCII text, bare `*` /
+  `*.com`, mid-host `*`, or empty labels) with an actionable error message.
+- Custom rules use the same on/off switch as threat blocking, so pausing BoxCop
+  switches outbound control to observe-only mode until resumed.
 
 Threat blocking defaults on when this extension runs. The authenticated local
 control socket lets root or the configuring user switch to logging-only mode;
@@ -76,9 +98,10 @@ Test mappings are removed afterward; no live malicious host or payload is contac
 
 ## Recorded data
 
-Each event has a UUID, timestamp, outgoing direction and `observed_allowed` or
-`blocked_threat_domain` decision. Blocked records include the matched hostname,
-list source/revision and reason.
+Each event has a UUID, timestamp, outgoing direction and `observed_allowed`,
+`blocked_threat_domain` or `blocked_user_rule` decision. Blocked records include
+the matched hostname, list source/revision (plus the matching rule pattern for
+custom rules) and reason.
 Exported timestamps currently use Foundation seconds since 2001-01-01 UTC.
 It describes a newly attempted flow, not a confirmed connection or transfer.
 

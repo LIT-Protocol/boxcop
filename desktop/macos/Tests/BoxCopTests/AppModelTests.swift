@@ -108,12 +108,16 @@ final class AppModelTests: XCTestCase {
 
     @MainActor func testNetworkClientAcceptsOnlyKnownCommands() {
         for command in ["network-activity", "network-activity-export", "network-threat-blocking-on", "network-threat-blocking-off",
+                        "network-rule-add example.test", "network-rule-add *.example.test",
+                        "network-rule-remove example.test", "network-rule-remove *.example.test",
                         "credential-protection-status", "credential-protection-on", "credential-protection-off",
                         "credential-allow " + UUID().uuidString,
                         "network-workflow start", "network-workflow " + UUID().uuidString] {
             XCTAssertTrue(NetworkServiceClient.allowed(command), command)
         }
         for command in ["status", "pause", "network-review", "network-decide x", "credential-allow not-a-uuid",
+                        "network-rule-add ", "network-rule-add *", "network-rule-add *.com", "network-rule-add a.*.example.test",
+                        "network-rule-remove https://example.test",
                         "network-workflow ../x", "network-activity\nstatus", ""] {
             XCTAssertFalse(NetworkServiceClient.allowed(command), command)
         }

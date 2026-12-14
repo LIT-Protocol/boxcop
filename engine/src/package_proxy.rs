@@ -1520,7 +1520,7 @@ where
     let mut guard = store.write().unwrap_or_else(|e| e.into_inner());
     match result {
         Ok(ConditionalDownload::NotModified { etag }) => {
-            if guard.policy.is_some() && guard.path.is_file() {
+            if guard.disk_matches_verified() {
                 guard.error = None;
                 if let Some(new_etag) = etag {
                     guard.record_etag(url_str, Some(&new_etag));
@@ -1584,6 +1584,7 @@ mod tests {
     use crate::package_intelligence::{report, sign, SCHEMA};
     use crate::package_transport::download_conditional_loopback_for_test;
     use ed25519_dalek::SigningKey;
+    use sha2::Digest;
     use std::collections::VecDeque;
     use tempfile::TempDir;
 
@@ -1943,5 +1944,71 @@ mod tests {
         // Production entry points still strictly require HTTPS.
         assert!(refresh(&store, &fixture.url).is_err());
         assert!(download_conditional(&fixture.url, MAX_BYTES, None).is_err());
+    }
+
+    #[test]
+    fn etag_is_not_reused_when_disk_cache_diverges_or_sidecar_is_tampered() {
+        let dir = TempDir::new().unwrap();
+        let key = SigningKey::from_bytes(&[13u8; 32]);
+        let public = key.verifying_key().to_bytes().to_vec();
+        let feed_v1 = signed_feed(&key, 1, "evil-one", "1.0.0");
+        let feed_v2 = signed_feed(&key, 2, "evil-two", "2.0.0");
+        let url = "https://example.invalid/policy.json";
+        let policy_path = dir.path().join("policy.json");
+        let sidecar = dir.path().join("policy.json.etag");
+
+        let store = RwLock::new(PolicyStore::open(&policy_path, public.clone()).unwrap());
+        refresh_conditional_with(&store, url, |_, inm| {
+            assert_eq!(inm, None);
+            Ok(ConditionalDownload::Modified(DownloadResponse {
+                body: feed_v1.clone(),
+                headers: HashMap::from([("etag".to_string(), "\"v1\"".to_string())]),
+            }))
+        })
+        .unwrap();
+        assert_eq!(store.read().unwrap().etag_for_url(url), Some("\"v1\""));
+
+        // Another valid signed policy replaces the file on disk: the in-memory ETag no
+        // longer describes the cache, so the next request must be unconditional and a
+        // 304 must not be accepted as confirming the cache.
+        std::fs::write(&policy_path, &feed_v2).unwrap();
+        assert_eq!(store.read().unwrap().etag_for_url(url), None);
+        refresh_conditional_with(&store, url, |_, inm| {
+            assert_eq!(inm, None);
+            Ok(ConditionalDownload::NotModified { etag: None })
+        })
+        .unwrap();
+        assert!(store.read().unwrap().error.is_some());
+        assert!(!sidecar.exists());
+
+        // Sidecar binding: a sidecar for a different policy digest, an injected header
+        // value, or an oversized file is ignored on open.
+        std::fs::write(&policy_path, &feed_v1).unwrap();
+        let v1_sha = hex::encode(Sha256::digest(&feed_v1));
+        let write_sidecar = |etag: &str, sha: &str| {
+            std::fs::write(
+                &sidecar,
+                serde_json::to_vec(&json!({"url": url, "etag": etag, "policy_sha256": sha}))
+                    .unwrap(),
+            )
+            .unwrap();
+        };
+        let reopen = || PolicyStore::open(&policy_path, public.clone()).unwrap();
+
+        write_sidecar("\"v1\"", &v1_sha);
+        assert_eq!(reopen().etag_for_url(url), Some("\"v1\""));
+        assert_eq!(
+            reopen().etag_for_url("https://example.invalid/other.json"),
+            None
+        );
+
+        write_sidecar("\"v1\"", &hex::encode(Sha256::digest(&feed_v2)));
+        assert_eq!(reopen().etag_for_url(url), None);
+
+        write_sidecar("\"v1\"\r\nX-Injected: 1", &v1_sha);
+        assert_eq!(reopen().etag_for_url(url), None);
+
+        std::fs::write(&sidecar, vec![b' '; 8192]).unwrap();
+        assert_eq!(reopen().etag_for_url(url), None);
     }
 }

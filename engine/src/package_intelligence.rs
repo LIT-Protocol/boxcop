@@ -1881,8 +1881,28 @@ impl PolicyStore {
         }
     }
 
+    /// SHA-256 of the cached policy file as it is on disk now, if it is readable and in bounds.
+    fn disk_sha256(&self) -> Option<[u8; 32]> {
+        let file = File::open(&self.path).ok()?;
+        let mut data = Vec::new();
+        file.take((MAX_BYTES + 1) as u64)
+            .read_to_end(&mut data)
+            .ok()?;
+        if data.len() > MAX_BYTES {
+            return None;
+        }
+        Some(Sha256::digest(&data).into())
+    }
+
+    /// Whether the on-disk cache holds exactly the verified policy this store is serving.
+    pub fn disk_matches_verified(&self) -> bool {
+        self.policy.is_some()
+            && self.signed_sha256.is_some()
+            && self.disk_sha256() == self.signed_sha256
+    }
+
     pub fn etag_for_url(&self, url: &str) -> Option<&str> {
-        if self.policy.is_none() || !self.path.is_file() {
+        if !self.disk_matches_verified() {
             return None;
         }
         let sha = self.signed_sha256?;

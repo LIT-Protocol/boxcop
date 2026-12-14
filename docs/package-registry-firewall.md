@@ -255,6 +255,15 @@ command line leaves user configuration (`~/.config/pip/pip.conf`,
 `~/.config/uv/uv.toml`) and project files (`pyproject.toml`, `uv.lock`)
 untouched.
 
+The walkthrough also tells each tool to ignore existing configuration for the
+duration of the command: `pip --isolated` skips `PIP_*` environment variables
+and user config, and `uv pip --no-config` skips `uv.toml` and `pyproject.toml`.
+Without this, an `extra-index-url` in your config would quietly add
+`https://pypi.org/simple/` back as a second index, and packages could be fetched
+without passing through BoxCop. `--no-config` does not ignore environment
+variables, so also check that `UV_INDEX`, `UV_EXTRA_INDEX_URL` and
+`UV_INDEX_URL` are unset (`env | grep '^UV_'`) before running the `uv` steps.
+
 First confirm BoxCop is running with **Install gate** turned on, and note the
 current `blocked_requests` count:
 
@@ -279,13 +288,13 @@ python3 -m venv "$SMOKE_DIR/venv-pip"
 
 # 1. Blocked test package (must fail; never hits PyPI)
 "$SMOKE_DIR/venv-pip/bin/python" -m pip install \
-  --no-cache-dir \
+  --isolated --no-cache-dir \
   --index-url http://127.0.0.1:8794/pypi/simple/ \
   boxcop-test-malware
 
 # 2. Fresh allowed package (--no-cache-dir + -v proves the request hit BoxCop)
 "$SMOKE_DIR/venv-pip/bin/python" -m pip install \
-  --no-cache-dir -v \
+  --isolated --no-cache-dir -v \
   --index-url http://127.0.0.1:8794/pypi/simple/ \
   six==1.16.0
 ```
@@ -312,6 +321,7 @@ uv venv "$SMOKE_DIR/venv-uv"
 
 # 1. Blocked test package (must fail; never hits PyPI)
 uv pip install \
+  --no-config \
   --python "$SMOKE_DIR/venv-uv/bin/python" \
   --no-cache \
   --default-index http://127.0.0.1:8794/pypi/simple/ \
@@ -319,6 +329,7 @@ uv pip install \
 
 # 2. Fresh allowed package (--no-cache + -v proves the request hit BoxCop)
 uv pip install \
+  --no-config \
   --python "$SMOKE_DIR/venv-uv/bin/python" \
   --no-cache -v \
   --default-index http://127.0.0.1:8794/pypi/simple/ \

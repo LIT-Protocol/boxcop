@@ -1545,6 +1545,16 @@ fn handle_connection(
     }
 }
 
+fn is_scoped_npm_target(target: &str) -> bool {
+    let decoded = percent_decode_str(target).decode_utf8_lossy();
+    let stripped = decoded
+        .strip_prefix("/npm/")
+        .or_else(|| decoded.strip_prefix("/pnpm/"))
+        .or_else(|| decoded.strip_prefix('/'))
+        .unwrap_or(&decoded);
+    stripped.starts_with('@')
+}
+
 fn handle_request(
     req: &HttpRequest,
     stream: &mut TcpStream,
@@ -1553,7 +1563,16 @@ fn handle_request(
     slots: &Arc<Semaphore>,
 ) {
     if !matches!(req.method.as_str(), "GET" | "HEAD") {
-        let _ = write_http_response(stream, 501, None, &[("Content-Length", "0")], Some(b""));
+        respond_json(
+            stream,
+            false,
+            501,
+            &json!({
+                "error": "BoxCop's local registry proxy is read-only. Pass --registry=https://registry.npmjs.org/ or set publishConfig.registry for write requests."
+            }),
+            "application/json",
+            Some("BoxCop local registry proxy is read-only"),
+        );
         return;
     }
     let is_head = req.method == "HEAD";
@@ -1562,8 +1581,6 @@ fn handle_request(
     if req.header("Host") != Some(expected_host.as_str())
         || req.header_count("Host") != 1
         || req.header("Origin").is_some()
-        || req.header("Authorization").is_some()
-        || req.header("Cookie").is_some()
         || req.header("Transfer-Encoding").is_some()
         || !content_length_ok
     {
@@ -1574,6 +1591,28 @@ fn handle_request(
             &json!({"error": "Only credential-free local registry requests are supported"}),
             "application/json",
             None,
+        );
+        return;
+    }
+    if req.header("Authorization").is_some() || req.header("Cookie").is_some() {
+        let (message, reason) = if req.header("Authorization").is_some() {
+            (
+                "BoxCop's local registry proxy does not accept credentials. Scope auth tokens to their registry host in .npmrc (for example //registry.example/:_authToken=...) or bypass the proxy for authenticated requests.",
+                Some("Credentials not accepted by BoxCop local proxy"),
+            )
+        } else {
+            (
+                "Only credential-free local registry requests are supported",
+                None,
+            )
+        };
+        respond_json(
+            stream,
+            is_head,
+            400,
+            &json!({"error": message}),
+            "application/json",
+            reason,
         );
         return;
     }
@@ -1756,13 +1795,21 @@ fn handle_request(
                 );
             }
             FirewallError::Upstream(UpstreamError::Status(404)) => {
+                let (message, reason) = if is_scoped_npm_target(target) {
+                    (
+                        "Package not found on public registry.npmjs.org. BoxCop's proxy does not forward credentials; configure @scope:registry for a separate private registry, or set registry=https://registry.npmjs.org/ for private npmjs.org packages.",
+                        Some("Not Found on public npmjs.org (BoxCop proxy is unauthenticated)"),
+                    )
+                } else {
+                    ("Package or artifact not found upstream", None)
+                };
                 respond_json(
                     stream,
                     is_head,
                     404,
-                    &json!({"error": "Package or artifact not found upstream"}),
+                    &json!({"error": message}),
                     "application/json",
-                    None,
+                    reason,
                 );
             }
             FirewallError::Upstream(UpstreamError::Status(_)) => {

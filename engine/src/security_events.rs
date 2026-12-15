@@ -5,6 +5,7 @@ use crate::fs_util::parse_timestamp;
 use crate::json_util::compact_ascii;
 use crate::models::policies;
 use crate::package_exceptions::Exceptions;
+use crate::package_proxy::format_release_age;
 use crate::package_scripts::CONTAINMENT_LOG;
 use crate::store::Store;
 use chrono::{DateTime, Utc};
@@ -37,6 +38,7 @@ fn is_install_policy(id: &str) -> bool {
     matches!(
         id,
         "known-malicious-package"
+            | "minimum-release-age"
             | "vulnerable-runtime"
             | "unsupported-runtime"
             | "unresolved-runtime-version"
@@ -306,14 +308,42 @@ pub fn firewall_events(directory: &Path, limit: usize) -> Vec<Value> {
             .get("self_test")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        let reported =
-            row.get("tier").and_then(|v| v.as_str()) == Some("reported") && !is_self_test;
+        let tier = row.get("tier").and_then(|v| v.as_str()).unwrap_or("");
+        let reported = tier == "reported" && !is_self_test;
+        let too_new = tier == "too_new" && !is_self_test;
         let mut title = match version {
             Some(v) => format!("Blocked install of {name} {v}"),
             None => format!("Blocked install of {name}"),
         };
         let reason = if is_self_test {
             "This is the BoxCop test package. It is always blocked so you can check that the install gate works.".to_string()
+        } else if too_new {
+            title.push_str(" (too new)");
+            let age_desc = row
+                .get("min_age_seconds")
+                .and_then(|v| v.as_u64())
+                .map(format_release_age)
+                .unwrap_or_else(|| "configured".to_string());
+            if row
+                .get("missing_publish_time")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                format!(
+                    "npm registry metadata did not include a valid publish time, so BoxCop refused this release while the {age_desc} minimum release age is enabled."
+                )
+            } else if let (Some(published), Some(eligible)) = (
+                row.get("published_at").and_then(|v| v.as_str()),
+                row.get("eligible_at").and_then(|v| v.as_str()),
+            ) {
+                format!(
+                    "Published at {published}, which is newer than your {age_desc} minimum release age. It becomes eligible at {eligible}."
+                )
+            } else {
+                format!(
+                    "This release is newer than your {age_desc} minimum release age. Use an older release or retry after the cooldown."
+                )
+            }
         } else if reported {
             title.push_str(" (reported as malware)");
             if version.is_some() {
@@ -338,6 +368,11 @@ pub fn firewall_events(directory: &Path, limit: usize) -> Vec<Value> {
             }
             _ => false,
         };
+        let policy_id = if too_new {
+            "minimum-release-age"
+        } else {
+            "known-malicious-package"
+        };
         events.push(
             SecurityEvent {
                 id,
@@ -351,7 +386,7 @@ pub fn firewall_events(directory: &Path, limit: usize) -> Vec<Value> {
                 command: None,
                 package: Some(name),
                 host: None,
-                policy_ids: &["known-malicious-package".to_string()],
+                policy_ids: &[policy_id.to_string()],
                 ecosystem,
                 version,
                 allowable,

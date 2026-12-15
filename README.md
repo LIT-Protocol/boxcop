@@ -86,9 +86,10 @@ A local read-only registry proxy (`127.0.0.1:8794`) that checks package requests
 - Blocked versions are marked deprecated (npm/pnpm) or yanked (PyPI) in metadata rather than silently stripped, so version ranges and `latest` resolve to the newest clean version while pinning a blocked version fails loudly with a BoxCop error naming the release.
 - Unconfirmed (`BOXCOP_REPORTED_MALWARE`) blocks can be overridden one exact version at a time from the Events view; confirmed malware cannot.
 - Automatically configures `~/.npmrc` for `npm` and `pnpm`. `pip` (`--index-url`) and `uv` (`--default-index`) can opt in per command against `http://127.0.0.1:8794/pypi/simple/` without modifying user or project config; see the [pip and uv walkthrough](docs/package-registry-firewall.md#using-pip-and-uv-with-the-local-index).
+- Optional, off-by-default **Minimum release age (npm)** cooldown blocks newly published npm versions (and versions missing a valid registry publish time) with `BOXCOP_RELEASE_TOO_NEW` while letting ranges resolve to older eligible versions.
 - The repo also includes a standalone CLI (`boxcop-skill-scan`) for checking agent skill and instruction files offline.
 
-*Limits:* Feed-based only (no minimum release age yet). Direct URLs, git dependencies, private registries, and existing package caches bypass the proxy. Details in [docs/package-registry-firewall.md](docs/package-registry-firewall.md).
+*Limits:* Minimum release age is opt-in and covers npm only (PyPI remains feed-based only). Direct URLs, git dependencies, private registries, and existing package caches bypass the proxy. Details in [docs/package-registry-firewall.md](docs/package-registry-firewall.md).
 
 ### 2. Install-script containment (npm + CLI)
 
@@ -177,7 +178,7 @@ Before launch we wrote up the [threat model](docs/threat-model.md) and ran a ful
 
 - **Default-deny write containment:** Switch the `sandbox-exec` profile from default-allow to a write allowlist (package directory, cache, temp) so contained install scripts cannot write `.git/hooks`, `~/.gitconfig`, or sibling packages in `node_modules`.
 - **Broader automatic containment:** Extend install-script containment beyond npm to pnpm, Yarn, Bun, and Python installers, and add automatic containment for MCP servers and agent-written scripts.
-- **Install gate improvements:** Add a minimum release age (cooldown window for brand-new releases), first-class app routing for `pip`/`uv`/Yarn/Bun/Cargo, and two-source corroboration or top-package safeguards so a single bad upstream record cannot break widely used packages.
+- **Install gate improvements:** Extend opt-in minimum release age to PyPI, add first-class app routing for `pip`/`uv`/Yarn/Bun/Cargo, and two-source corroboration or top-package safeguards so a single bad upstream record cannot break widely used packages.
 - **Stronger Endpoint Security coverage:** Subscribe to `AUTH_CLONE`, `AUTH_RENAME`, `AUTH_LINK`, `AUTH_EXCHANGEDATA`, and `AUTH_COPYFILE` alongside `AUTH_OPEN`; mute uninteresting system paths/processes to eliminate unnecessary ES callback volume; improve temporary exceptions so retried short-lived commands (`git`, `ssh`) do not immediately re-block.
 - **Richer outbound control:** Per-app rules keyed to code-signing identity, out-of-band threat-list updates between app releases, and restricting connection-history reads (which include process arguments) to the signed app.
 - **Expanded machine health:** General OSV vulnerability matching alongside reviewed advisories, embedded Electron/Chromium/Tauri runtime checks, and a local plaintext-secret scanner.

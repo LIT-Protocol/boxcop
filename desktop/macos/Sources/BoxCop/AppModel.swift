@@ -527,6 +527,24 @@ struct NeedsYouItem: Identifiable {
         }
     }
 
+    func setNpmMinReleaseAge(hours: Int) {
+        guard !preview else { return }
+        Task {
+            guard case let .packageProtection(status)? = await request(.packageProtection(.setReleaseAge, npmMinReleaseAgeHours: hours)) else {
+                layerMessages[.installGate] = "The change could not be saved because the engine is not running."
+                return
+            }
+            packageStatus = status
+            if let err = status.exceptionError {
+                layerMessages[.installGate] = err
+            } else {
+                layerMessages[.installGate] = hours == 0
+                    ? "Minimum release age for npm turned off."
+                    : "npm releases newer than \(hours) hours will be blocked."
+            }
+        }
+    }
+
     // MARK: Containment
 
     func allowScriptDestination(package: String, host: String) {

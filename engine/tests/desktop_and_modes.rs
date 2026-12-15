@@ -216,6 +216,22 @@ fn pipe_strict_validation_and_malformed_json_recovery() {
             Some("r1"),
         ),
         (
+            json!({"version": 1, "id": "r1", "op": "package_protection", "action": "set_release_age"}),
+            Some("r1"),
+        ),
+        (
+            json!({"version": 1, "id": "r1", "op": "package_protection", "action": "set_release_age", "npm_min_release_age_hours": -1}),
+            Some("r1"),
+        ),
+        (
+            json!({"version": 1, "id": "r1", "op": "package_protection", "action": "set_release_age", "npm_min_release_age_hours": 8761}),
+            Some("r1"),
+        ),
+        (
+            json!({"version": 1, "id": "r1", "op": "package_protection", "action": "set_release_age", "npm_min_release_age_hours": true}),
+            Some("r1"),
+        ),
+        (
             json!({"version": 1, "id": "r1", "op": "workflow_clear", "remove_model": "true"}),
             Some("r1"),
         ),

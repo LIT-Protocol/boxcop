@@ -9,6 +9,7 @@ use crate::host_agents;
 use crate::json_util::{as_exact_i64, compact_ascii, parse_strict_json};
 use crate::local_package_policy::state_directory as package_state_directory;
 use crate::model_files::remove_model;
+use crate::package_proxy::MAX_NPM_MIN_RELEASE_AGE_HOURS;
 use crate::package_runtime::PackageRuntime;
 use crate::package_scripts::{self, ScriptRuntime};
 use crate::package_service;
@@ -103,10 +104,15 @@ fn validate_request(request: &Value) -> Result<(), String> {
             obj.get("action").and_then(|v| v.as_str()),
             Some("allow" | "revoke")
         );
+    let set_release_age = operation == "package_protection"
+        && obj.get("action").and_then(|v| v.as_str()) == Some("set_release_age");
     if release {
         expected.insert("ecosystem");
         expected.insert("package");
         expected.insert("package_version");
+    }
+    if set_release_age {
+        expected.insert("npm_min_release_age_hours");
     }
     if operation == "workflow_clear" && obj.contains_key("remove_model") {
         expected.insert("remove_model");
@@ -126,8 +132,17 @@ fn validate_request(request: &Value) -> Result<(), String> {
                 .get("action")
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| "Invalid package action".to_string())?;
-            if !release && !matches!(action, "status" | "enable" | "disable") {
+            if !release && !set_release_age && !matches!(action, "status" | "enable" | "disable") {
                 return Err("Invalid package action".into());
+            }
+            if set_release_age {
+                let hours = obj
+                    .get("npm_min_release_age_hours")
+                    .and_then(as_exact_i64)
+                    .ok_or_else(|| "Invalid minimum release age".to_string())?;
+                if !(0..=i64::from(MAX_NPM_MIN_RELEASE_AGE_HOURS)).contains(&hours) {
+                    return Err("Invalid minimum release age".into());
+                }
             }
             if release {
                 let eco = obj
@@ -220,11 +235,16 @@ fn dispatch(request: &Value, engine: &Engine) -> Result<Value, String> {
     match operation {
         "package_protection" => {
             let rt = ensure_package_runtime(engine);
-            let res = rt.command(
+            let age_hours = request
+                .get("npm_min_release_age_hours")
+                .and_then(as_exact_i64)
+                .and_then(|h| u32::try_from(h).ok());
+            let res = rt.command_with_age(
                 request["action"].as_str().unwrap_or(""),
                 request.get("ecosystem").and_then(|v| v.as_str()),
                 request.get("package").and_then(|v| v.as_str()),
                 request.get("package_version").and_then(|v| v.as_str()),
+                age_hours,
             );
             Ok(json!({"packageProtection": res}))
         }

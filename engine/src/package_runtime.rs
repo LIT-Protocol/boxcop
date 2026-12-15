@@ -8,7 +8,9 @@ use crate::package_channel::{
 };
 use crate::package_exceptions::{normalize_release, ExceptionError, Exceptions};
 use crate::package_intelligence::PolicyStore;
-use crate::package_proxy::{is_self_test, refresh, Firewall, RegistryServer, UpstreamClient};
+use crate::package_proxy::{
+    is_self_test, refresh, Firewall, RegistryServer, ReleaseAgeSettings, UpstreamClient,
+};
 use crate::package_routing;
 use crate::security_events::FIREWALL_LOG;
 use base64::Engine as _;
@@ -39,6 +41,7 @@ pub struct PackageRuntime {
     pub channel: Option<Value>,
     pub port: u16,
     pub exceptions: Arc<Exceptions>,
+    pub release_age: Arc<ReleaseAgeSettings>,
     upstream: Option<Arc<dyn UpstreamClient>>,
     refresh_hook: Option<RefreshHook>,
     state: Mutex<RuntimeState>,
@@ -70,12 +73,14 @@ impl PackageRuntime {
             "Feed not configured in this build".to_string()
         };
         let exceptions = Arc::new(Exceptions::new(&directory));
+        let release_age = Arc::new(ReleaseAgeSettings::in_directory(&directory));
         Self {
             home,
             directory,
             channel: ch,
             port,
             exceptions,
+            release_age,
             upstream: None,
             refresh_hook: None,
             state: Mutex::new(RuntimeState {
@@ -144,6 +149,7 @@ impl PackageRuntime {
             "update_error": policy.get("update_error").cloned().unwrap_or(Value::Null),
             "exceptions": exceptions,
             "exception_error": exception_error,
+            "npm_min_release_age_hours": self.release_age.min_age_hours(),
         })
     }
 
@@ -209,6 +215,24 @@ impl PackageRuntime {
         package: Option<&str>,
         version: Option<&str>,
     ) -> Value {
+        self.command_with_age(operation, ecosystem, package, version, None)
+    }
+
+    pub fn command_with_age(
+        self: &Arc<Self>,
+        operation: &str,
+        ecosystem: Option<&str>,
+        package: Option<&str>,
+        version: Option<&str>,
+        npm_min_release_age_hours: Option<u32>,
+    ) -> Value {
+        if operation == "set_release_age" {
+            let err = match npm_min_release_age_hours {
+                Some(hours) => self.release_age.set_npm_min_age_hours(hours).err(),
+                None => Some("Invalid minimum release age.".to_string()),
+            };
+            return self.status(err);
+        }
         if matches!(operation, "allow" | "revoke") {
             let err = self.apply_exception(operation, ecosystem, package, version);
             return self.status(err);
@@ -323,13 +347,16 @@ impl PackageRuntime {
         if secret.len() != 32 {
             return Err("Invalid package artifact key".into());
         }
-        let firewall = Arc::new(Firewall::new(
-            store.clone(),
-            secret,
-            self.upstream.clone(),
-            Some(EventLog::new(self.directory.join(FIREWALL_LOG))),
-            Some(self.exceptions.clone()),
-        ));
+        let firewall = Arc::new(
+            Firewall::new(
+                store.clone(),
+                secret,
+                self.upstream.clone(),
+                Some(EventLog::new(self.directory.join(FIREWALL_LOG))),
+                Some(self.exceptions.clone()),
+            )
+            .with_release_age_settings(self.release_age.clone()),
+        );
         let server = match RegistryServer::start(firewall, self.port) {
             Ok(srv) => Arc::new(srv),
             Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {

@@ -26,6 +26,7 @@ The signed list has two tiers. The proxy refuses both with HTTP 403.
 | --- | --- | --- | --- |
 | Confirmed malware | A source asserts the release is malicious and the feed marks it to block. | `BOXCOP_KNOWN_MALWARE` | No |
 | Reported as malware, not yet confirmed | A source has reported the release, and nobody has confirmed the report. | `BOXCOP_REPORTED_MALWARE` | Yes, one exact release at a time |
+| Newer than minimum release age *(opt-in, npm only)* | The release is inside your configured cooldown window or lacks a valid registry publish timestamp. | `BOXCOP_RELEASE_TOO_NEW` | Use an older release, wait for the cooldown, or turn the setting off |
 
 Most of the feed is in the second tier, and most of that tier comes from OpenSSF.
 OpenSSF's records include security research packages and borderline reports, so
@@ -40,6 +41,47 @@ Exceptions are listed under Protections, where each can be removed; the release 
 blocked again from the next request. Confirmed malware and the test package below
 cannot be allowed, and an exception stops working if the feed later confirms the
 release.
+
+### Minimum release age for npm (opt-in)
+
+A newly published malicious npm release can reach developers before any malware
+feed lists it. Under **Protections → Install gate**, you can opt into a
+**Minimum release age (npm)** cooldown (for example, 24 hours, 3 days, or 7
+days). The setting is **off by default** and persists privately in
+`~/Library/Application Support/BoxCop/package-protection/release-age.json`,
+taking effect immediately without restarting the proxy.
+
+When enabled:
+
+- BoxCop fetches full npm registry metadata (`Accept: application/json`) to read
+  the packument's `"time"` table for both metadata and tarball requests. When
+  the setting is off, BoxCop keeps requesting npm's compact install metadata.
+- **Cutoff rule:** A release is eligible once `now - published_at >= min_age`
+  (a release **exactly at the cutoff** is allowed; anything strictly newer is
+  blocked with `BOXCOP_RELEASE_TOO_NEW`).
+- **Ranges and tags:** Releases inside the cooldown stay in metadata marked
+  deprecated with `/refused/BOXCOP_RELEASE_TOO_NEW/...` tarball links, and
+  `dist-tags` such as `latest` move back to the newest eligible older release.
+  Semver ranges (such as `^1.0.0`) install the highest eligible older release,
+  while an exact pin inside the cooldown fails with HTTP 403
+  `BOXCOP_RELEASE_TOO_NEW` showing both the publish time and the time the
+  release becomes eligible. Direct tarball URLs (including lockfiles) are
+  re-verified against full metadata and also return HTTP 403 inside the
+  cooldown.
+- **Missing or invalid publish times:** BoxCop fails closed and refuses
+  releases whose `"time"` entry is missing or unparseable while minimum release
+  age is enabled (rather than silently bypassing the cooldown). Other versions
+  of the same package with valid older publish times remain installable.
+- **Signed-feed precedence:** Confirmed (`BOXCOP_KNOWN_MALWARE`) and reported
+  (`BOXCOP_REPORTED_MALWARE`) malware blocks always take precedence over
+  minimum release age, even for brand-new releases.
+- **Settings file failures:** A missing settings file means off. A file that
+  is not a private (`0600`) regular file owned by you, is a symlink, or does not
+  parse is ignored, so the setting reads as off and the app shows **Off**. A
+  transient read error keeps the last setting that was read rather than turning
+  the cooldown off.
+- `/status` reports `"release_age_policy": null` when off, or the active npm
+  cooldown settings when on. PyPI is not affected by this setting.
 
 ### How a block looks in the terminal
 

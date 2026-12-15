@@ -61,6 +61,31 @@ final class PackageProtectionProtocolTests: XCTestCase {
         // The protocol number is still strictly an integer.
         XCTAssertThrowsError(try WireCodec.decode(Data(#"{"version":"1","id":"p1","ok":true,"result":{"stopped":true}}"#.utf8)))
     }
+    func testSetReleaseAgeCommandAndStatusField() throws {
+        let req = try WireCodec.encode(id: "a1", command: .packageProtection(.setReleaseAge, npmMinReleaseAgeHours: 72))
+        let value = try XCTUnwrap(JSONSerialization.jsonObject(with: req) as? [String: Any])
+        XCTAssertEqual(Set(value.keys), ["version", "id", "op", "action", "npm_min_release_age_hours"])
+        XCTAssertEqual(value["action"] as? String, "set_release_age")
+        XCTAssertEqual(value["npm_min_release_age_hours"] as? Int, 72)
+
+        XCTAssertThrowsError(try WireCodec.encode(id: "a2", command: .packageProtection(.setReleaseAge)))
+        XCTAssertThrowsError(try WireCodec.encode(id: "a3", command: .packageProtection(.setReleaseAge, npmMinReleaseAgeHours: -1)))
+        XCTAssertThrowsError(try WireCodec.encode(id: "a4", command: .packageProtection(.setReleaseAge, npmMinReleaseAgeHours: 8761)))
+        XCTAssertThrowsError(try WireCodec.encode(id: "a5", command: .packageProtection(.status, npmMinReleaseAgeHours: 24)))
+
+        let reply = #"{"version":1,"id":"a1","ok":true,"result":{"packageProtection":{"configured":true,"routed":true,"active":true,"busy":false,"stale":false,"summary":"On","generated_at":"2026-12-10T00:00:00Z","update_error":null,"npm_min_release_age_hours":72}}}"#
+        guard case let .packageProtection(status) = try WireCodec.decode(Data(reply.utf8)).result else {
+            return XCTFail("Wrong response")
+        }
+        XCTAssertEqual(status.npmMinReleaseAgeHours, 72)
+
+        // Older engines omitting npm_min_release_age_hours default to 0 (off).
+        let legacy = #"{"version":1,"id":"a1","ok":true,"result":{"packageProtection":{"configured":true,"routed":true,"active":true,"busy":false,"stale":false,"summary":"On","generated_at":"2026-12-10T00:00:00Z","update_error":null}}}"#
+        guard case let .packageProtection(oldStatus) = try WireCodec.decode(Data(legacy.utf8)).result else {
+            return XCTFail("Wrong response")
+        }
+        XCTAssertEqual(oldStatus.npmMinReleaseAgeHours, 0)
+    }
     func testExplicitPackageListenerCanCoexistWithPipeEngine() throws {
         let reply = #"{"version":1,"id":"p1","ok":true,"result":{"ready":true,"protocol":1,"engine":"rules","network_listener":true,"package_registry_listener":true}}"#
         XCTAssertNotNil(try WireCodec.decode(Data(reply.utf8)).result)

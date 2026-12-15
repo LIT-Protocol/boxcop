@@ -1,6 +1,9 @@
 import Foundation
 
-public enum PackageProtectionAction: String, Sendable { case status, enable, disable, allow, revoke }
+public enum PackageProtectionAction: String, Sendable {
+    case status, enable, disable, allow, revoke
+    case setReleaseAge = "set_release_age"
+}
 /// One exact release of one package. The install gate allows or blocks releases, never whole packages.
 public struct PackageRelease: Decodable, Sendable, Hashable {
     public static let ecosystems: Set<String> = ["npm", "PyPI"]
@@ -52,9 +55,12 @@ public struct PackageProtectionStatus: Decodable, Sendable {
     public let exceptions: [PackageException]
     /// Why the last `allow` or `revoke` was refused, in the engine's words. Nil when it was accepted.
     public let exceptionError: String?
+    /// Opt-in minimum release age for npm releases in hours (`0` means disabled).
+    public let npmMinReleaseAgeHours: Int
     enum CodingKeys: String, CodingKey {
         case configured, routed, active, busy, stale, summary, exceptions
         case generatedAt = "generated_at", updateError = "update_error", exceptionError = "exception_error"
+        case npmMinReleaseAgeHours = "npm_min_release_age_hours"
     }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -70,6 +76,8 @@ public struct PackageProtectionStatus: Decodable, Sendable {
         exceptions = Array((rows ?? []).compactMap(\.value).prefix(200))
         let refusal = (try? c.decodeIfPresent(String.self, forKey: .exceptionError))?.trimmingCharacters(in: .whitespacesAndNewlines)
         exceptionError = refusal.flatMap { $0.isEmpty ? nil : String($0.prefix(300)) }
+        let rawHours = (try? c.decodeIfPresent(Int.self, forKey: .npmMinReleaseAgeHours)) ?? 0
+        npmMinReleaseAgeHours = (0...8760).contains(rawHours) ? rawHours : 0
     }
 }
 
@@ -179,8 +187,8 @@ private struct LossySecurityEvent: Decodable {
 }
 
 public enum EngineCommand: Sendable, CustomStringConvertible {
-    /// `allow` and `revoke` name one exact release; the other actions take none.
-    case packageProtection(PackageProtectionAction, release: PackageRelease? = nil)
+    /// `allow` and `revoke` name one exact release; `setReleaseAge` carries `npmMinReleaseAgeHours`; the other actions take neither.
+    case packageProtection(PackageProtectionAction, release: PackageRelease? = nil, npmMinReleaseAgeHours: Int? = nil)
     case scriptProtection(ScriptProtectionAction, package: String = "", host: String = "")
     case approveCommand(String), status, securityEvents(Int), shutdown, workflowContext(WorkflowContext)
     /// Forgets the reviewer's context. With `removeModel` it also deletes the downloaded model, which the engine does only while the runtime is stopped.
@@ -207,13 +215,20 @@ private struct Request: Encodable {
         try c.encode(1, forKey: WireKey("version")); try c.encode(id, forKey: WireKey("id"))
         try c.encode(command.operation, forKey: WireKey("op"))
         switch command {
-        case let .packageProtection(action, release):
+        case let .packageProtection(action, release, npmMinReleaseAgeHours):
             try c.encode(action.rawValue, forKey: WireKey("action"))
             let names = action == .allow || action == .revoke
-            guard names == (release != nil), release?.isValid != false else { throw EngineFailure.invalidRequest }
+            let setsAge = action == .setReleaseAge
+            guard names == (release != nil), release?.isValid != false, setsAge == (npmMinReleaseAgeHours != nil) else {
+                throw EngineFailure.invalidRequest
+            }
             if let release {
                 try c.encode(release.ecosystem, forKey: WireKey("ecosystem")); try c.encode(release.package, forKey: WireKey("package"))
                 try c.encode(release.version, forKey: WireKey(PackageRelease.versionKey))
+            }
+            if let hours = npmMinReleaseAgeHours {
+                guard (0...8760).contains(hours) else { throw EngineFailure.invalidRequest }
+                try c.encode(hours, forKey: WireKey("npm_min_release_age_hours"))
             }
         case let .workflowClear(removeModel):
             if removeModel { try c.encode(true, forKey: WireKey("remove_model")) }

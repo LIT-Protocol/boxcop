@@ -32,9 +32,11 @@ appears on Overview under "Needs you".
 Optional **Credential protection (experimental beta)** is off by default and can
 be enabled under **Protections** in signed release builds (it is not included in
 onboarding, Overview, Events, or `BoxCop --status`). It uses Apple's Endpoint
-Security framework (`AUTH_OPEN`) to deny four recognized signed agent binaries
-and their descendants from reading common local credential files, and requires
-Full Disk Access for **BoxCop Network Filter** plus an agent restart.
+Security framework (`AUTH_OPEN`, `AUTH_CLONE`, `AUTH_RENAME`, `AUTH_LINK`,
+`AUTH_COPYFILE`, and `AUTH_EXCHANGEDATA`) to deny four recognized signed agent
+binaries and their descendants from reading, copying, cloning, linking, or
+renaming common local credential files, and requires Full Disk Access for
+**BoxCop Network Filter** plus an agent restart.
 
 Some layers need something from you or from macOS:
 
@@ -43,7 +45,7 @@ Some layers need something from you or from macOS:
 | Install gate | Starts a local registry check and routes npm and pnpm through it by adding a marked block to `~/.npmrc` | Nothing |
 | Containment | Routes npm install scripts through BoxCop's sandbox wrapper, with another marked line in `~/.npmrc` | Nothing |
 | Outbound control | Installs a network extension that records new connections and blocks listed hosts | Approve the extension in System Settings, then allow the network filter. Signed builds only. |
-| Credential protection *(experimental, off by default)* | Uses Endpoint Security (`AUTH_OPEN`) in the same extension to deny reads of SSH/AWS/gcloud/registry credentials by four recognized signed agents | Enable under **Protections**, grant Full Disk Access to **BoxCop Network Filter**, and restart agents. Signed builds only; see [credential-protection.md](credential-protection.md) for current limits. |
+| Credential protection *(experimental, off by default)* | Uses Endpoint Security (`AUTH_OPEN` plus `AUTH_CLONE`/`AUTH_RENAME`/`AUTH_LINK`/`AUTH_COPYFILE`/`AUTH_EXCHANGEDATA`) in the same extension to deny reads and file copies/links/renames of SSH/AWS/gcloud/registry credentials by four recognized signed agents | Enable under **Protections**, grant Full Disk Access to **BoxCop Network Filter**, and restart agents. Signed builds only; see [credential-protection.md](credential-protection.md) for current limits. |
 | Machine health | Scans installed software for reviewed findings | Nothing |
 
 You can change any of this later under Protections.
@@ -166,8 +168,9 @@ BoxCop reduces risk. It does not make an agent safe to trust with everything.
 - Containment is automatic only for npm install scripts.
 - Outbound control blocks by hostname reputation. It does not inspect what is
   sent.
-- Credential protection hooks `AUTH_OPEN` only and does not cover environment
-  variables, Keychain/`ssh-agent` APIs, or inherited file descriptors.
+- Credential protection does not cover environment variables, Keychain/`ssh-agent`
+  APIs, or inherited file descriptors; the newly added copy/link/rename events
+  still await signed VM acceptance alongside `AUTH_OPEN`.
 
 Each layer's limits are listed in [layers.md](layers.md), and the full boundary
 analysis is in [threat-model.md](threat-model.md).

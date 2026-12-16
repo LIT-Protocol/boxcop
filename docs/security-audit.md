@@ -84,11 +84,14 @@ These are not fixed. Most are design limits that need more than a patch.
 
 ### High
 
-- **Credential protection watches opens only.** The Endpoint Security client
-  subscribes to `AUTH_OPEN`. Cloning or renaming a protected file and reading
-  the copy, or asking a process outside the agent's tree to read it, is not
-  seen. Needs `AUTH_CLONE`, `AUTH_RENAME`, `AUTH_LINK`, `AUTH_EXCHANGEDATA` and
-  `AUTH_COPYFILE`. Not yet reproduced on a live system.
+- **Credential protection copy/link coverage is awaiting live VM acceptance.**
+  The Endpoint Security client now subscribes to `AUTH_CLONE`, `AUTH_RENAME`
+  (both source and `existing_file` to cover `RENAME_SWAP`), `AUTH_LINK`,
+  `AUTH_COPYFILE`, and `AUTH_EXCHANGEDATA` alongside `AUTH_OPEN`, plus
+  protected ancestor directories on those whole-entry operations. Covered by
+  synthetic-fixture unit tests (`swift test`), not yet verified on a live signed
+  VM. Asking an untracked process outside the agent's tree to read a credential,
+  or reading via inherited FDs/env vars/Keychain, remains outside this boundary.
 - **The bundled threat list matches exact hostnames only.** A listed domain in
   the bundled threat list does not cover its subdomains (custom user outbound
   rules now support explicit `*.domain` wildcards for subdomains only), and

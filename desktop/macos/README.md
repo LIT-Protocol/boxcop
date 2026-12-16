@@ -8,7 +8,7 @@ The Swift package for the BoxCop app. The product is described in the
 | Target | Kind | Contents |
 | --- | --- | --- |
 | `BoxCopCore` | Library | Engine client and pipe protocol, layer status rules, event feed, network activity models and journals, journal encryption, credential policy and tracker, hook supervisor. No UI. |
-| `BoxCopEndpointSecurity` | Library | Endpoint Security (`AUTH_OPEN`) client and file-identity index for credential protection. |
+| `BoxCopEndpointSecurity` | Library | Endpoint Security (`AUTH_OPEN`, `AUTH_CLONE`, `AUTH_RENAME`, `AUTH_LINK`, `AUTH_COPYFILE`, `AUTH_EXCHANGEDATA`) client and file-identity index for credential protection. |
 | `BoxCop` | Executable | The menu bar app and its windows, the command-line modes, Sparkle updates. |
 | `BoxCopNetworkFilter` | Executable | The combined network + Endpoint Security system extension: records new connections, blocks threat hosts, and enforces credential read protection. |
 | `BoxCopProbe` | Executable | A small command-line client for the engine, used by tests. |

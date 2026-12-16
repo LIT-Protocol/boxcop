@@ -20,9 +20,9 @@ broader ecosystem coverage, then optional team workflows.
    conditional HTTP requests (`ETag`) for feed refreshes, two-source
    corroboration / top-package safeguards, wider skill checks, and local
    discovery of MCP servers.
-3. **Expand Endpoint Security coverage.** Subscribe to `AUTH_CLONE`,
-   `AUTH_RENAME`, `AUTH_LINK`, `AUTH_EXCHANGEDATA`, and `AUTH_COPYFILE`
-   alongside `AUTH_OPEN`; mute uninteresting system paths/processes; add
+3. **Expand Endpoint Security coverage.** Re-run signed VM acceptance for the
+   `AUTH_CLONE`, `AUTH_RENAME`, `AUTH_LINK`, `AUTH_EXCHANGEDATA`, and
+   `AUTH_COPYFILE` handlers added alongside `AUTH_OPEN`; mute uninteresting system paths/processes; add
    execution and persistence protection (`AUTH_EXEC`, shell profiles,
    `LaunchAgents`); improve temporary exceptions so retried short-lived commands
    (`git`, `ssh`) do not immediately re-block; validate live interactive

@@ -187,10 +187,11 @@ whose patterns are shared with outbound secret detection.
 
 **What it does.** Optionally blocks four recognized signed AI coding agent
 binaries (Claude Desktop, Claude Code, Codex CLI, and Cursor) and their tracked
-descendants from reading common local credential files.
+descendants from reading, copying, cloning, linking, renaming, or exchanging common local credential files.
 
 **How.** Built into the same Developer ID signed system extension using Apple's
-Endpoint Security framework (`ES_EVENT_TYPE_AUTH_OPEN`). Agent identity is
+Endpoint Security framework (`AUTH_OPEN`, `AUTH_CLONE`, `AUTH_RENAME`,
+`AUTH_LINK`, `AUTH_COPYFILE`, and `AUTH_EXCHANGEDATA`). Agent identity is
 matched against kernel-supplied Team ID and signing identifier (never paths or
 process names), and tracked across `fork`/`exec`/`exit` via full audit tokens.
 A metadata-only file-identity index catches existing symlinks and hard links by
@@ -207,9 +208,9 @@ incarnation and file.
 
 **Limits.** Off by default under Protections (not in onboarding, Overview,
 Events, or `BoxCop --status`); requires the signed release build, Full Disk
-Access for **BoxCop Network Filter**, and an agent restart. Hooks `AUTH_OPEN`
-only (does not intercept `clonefile`/`rename`/`link`/`copyfile`, environment
-variables, Keychain or `ssh-agent` APIs, or inherited file descriptors). Uses
+Access for **BoxCop Network Filter**, and an agent restart. Does not intercept
+environment variables, Keychain or `ssh-agent` APIs, or inherited file
+descriptors. Uses
 an unmuted serial ES callback across system file opens, temporary 5-minute
 exceptions do not carry across retried short-lived commands (`git`, `ssh`),
 blocking `~/.npmrc` can conflict with agent-run npm commands, and signed VM

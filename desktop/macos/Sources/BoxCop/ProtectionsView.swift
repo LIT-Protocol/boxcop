@@ -472,16 +472,18 @@ private struct CredentialProtectionDetails: View {
                 Button("Open Full Disk Access") { network.openFullDiskAccess() }.buttonStyle(.quiet)
             }
             if let status = network.credentials {
-                Text("\(status.blocked) reads blocked this session · \(status.unresolved) unresolved paths · \(status.responseFailures) response failures")
+                Text("\(status.blocked) accesses blocked this session · \(status.unresolved) unresolved paths · \(status.responseFailures) response failures")
                     .font(.system(size: 11.5)).foregroundStyle(Palette.quiet)
                 ForEach(Array(status.events.reversed().prefix(5))) { event in
                     HStack {
-                        Text("Blocked \(URL(fileURLWithPath: event.process).lastPathComponent) from reading \(event.credential).")
+                        Text("Blocked \(URL(fileURLWithPath: event.process).lastPathComponent) from \(event.actionVerb) \(event.credential).")
                             .font(.system(size: 12))
                         Spacer()
-                        Button("Allow for 5 minutes") { network.allowCredentialRead(event.id) }
-                            .buttonStyle(.quiet).disabled(network.busy || paused)
-                            .help("Allows only this process incarnation and this file, not its children or other agents.")
+                        if event.canAllowTemporarily {
+                            Button("Allow for 5 minutes") { network.allowCredentialRead(event.id) }
+                                .buttonStyle(.quiet).disabled(network.busy || paused)
+                                .help("Allows only this process incarnation to read this file, not its children, other agents, or copy/rename operations.")
+                        }
                     }
                 }
             }

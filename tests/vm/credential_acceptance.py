@@ -65,22 +65,42 @@ def main():
         created.append(path)
         return str(path)
     try:
-        with tempfile.TemporaryDirectory(prefix='boxcop-es-') as work:
+        with tempfile.TemporaryDirectory(prefix='.boxcop-es-', dir=Path.home()) as work:
             paths = [fixture(p) for p in ['.ssh/id_ecdsa_sk', '.ssh/id_ed25519_sk', '.aws/credentials', '.config/gcloud/application_default_credentials.json', '.netrc', '.pypirc']]
             cache = fixture('.aws/sso/cache/boxcop-test-' + uuid.uuid4().hex + '.json')
+            assert cache is not None
             paths = [p for p in paths if p] + [cache]
             public = fixture('.ssh/boxcop-test-' + uuid.uuid4().hex + '.pub')
+            assert public is not None
             ordinary = Path(work) / 'ordinary.txt'
             ordinary.write_text('ordinary fixture')
             hard = Path(work) / 'hard-link'
             sym = Path(work) / 'symbolic-link'
             os.link(cache, hard); os.symlink(cache, sym)
-            status()  # refresh metadata index before alias checks
+            clone_src = fixture('.aws/sso/cache/boxcop-clone-' + uuid.uuid4().hex + '.json')
+            link_src = fixture('.aws/sso/cache/boxcop-link-' + uuid.uuid4().hex + '.json')
+            rename_src = fixture('.aws/sso/cache/boxcop-rename-src-' + uuid.uuid4().hex + '.json')
+            rename_dst = fixture('.aws/sso/cache/boxcop-rename-dst-' + uuid.uuid4().hex + '.json')
+            swap_dst = fixture('.aws/sso/cache/boxcop-swap-dst-' + uuid.uuid4().hex + '.json')
+            status()  # refresh metadata index after creating all fixtures
             operations = [{'name': 'credential ' + str(Path(p).relative_to(Path.home())), 'path': p, 'mode': 'direct', 'deny': True} for i, p in enumerate(paths)]
             operations += [dict(name='hard-link', path=str(hard), mode='direct', deny=True), dict(name='symlink', path=str(sym), mode='direct', deny=True)]
             case_alias = cache.replace('/.aws/sso/cache/', '/.AWS/SSO/CACHE/')
             if os.path.exists(case_alias): operations.append(dict(name='case alias', path=case_alias, mode='direct', deny=True))
             operations += [dict(name='public key', path=public, mode='direct', deny=False), dict(name='ordinary file', path=str(ordinary), mode='direct', deny=False)]
+            rename_ord = Path(work) / 'rename-ord-src.txt'
+            rename_ord.write_text('ordinary fixture')
+            swap_ord = Path(work) / 'swap-ord-src.txt'
+            swap_ord.write_text('ordinary fixture')
+            rename_ord_dst = Path(work) / 'rename-ord-dst.txt'
+            if clone_src: operations.append(dict(name='clonefile protected', path=clone_src, dest=str(Path(work) / 'cloned-secret'), mode='clone', deny=True))
+            operations.append(dict(name='clonefile ordinary', path=str(ordinary), dest=str(Path(work) / 'cloned-ord'), mode='clone', deny=False))
+            if link_src: operations.append(dict(name='link protected', path=link_src, dest=str(Path(work) / 'linked-secret'), mode='link', deny=True))
+            operations.append(dict(name='link ordinary', path=str(ordinary), dest=str(Path(work) / 'linked-ord'), mode='link', deny=False))
+            if rename_src: operations.append(dict(name='rename protected source', path=rename_src, dest=str(Path(work) / 'renamed-secret'), mode='rename', deny=True))
+            if rename_dst: operations.append(dict(name='rename into existing protected', path=str(rename_ord), dest=rename_dst, mode='rename', deny=True))
+            if swap_dst: operations.append(dict(name='renameatx_np RENAME_SWAP into protected', path=str(swap_ord), dest=swap_dst, mode='rename_swap', deny=True))
+            operations.append(dict(name='rename ordinary', path=str(ordinary), dest=str(rename_ord_dst), mode='rename', deny=False))
             for mode in ['shell', 'python', 'grandchild']:
                 operations.append(dict(name=mode + ' child', path=cache, mode=mode, deny=True))
             script = Path(work) / 'probe.cjs'
@@ -91,6 +111,22 @@ for (const op of ops) {
  let denied = false, error = null;
  try {
   if (op.mode === 'direct') fs.readFileSync(op.path);
+  else if (op.mode === 'clone') {
+   // Call clonefile(2) directly; /bin/cp -c opens the source read-only first (AUTH_OPEN).
+   const py = 'import ctypes, errno, os, sys; lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True); rc = lib.clonefile(os.fsencode(sys.argv[1]), os.fsencode(sys.argv[2]), 0); err = ctypes.get_errno(); sys.exit(0 if rc == 0 else (42 if err in (errno.EPERM, errno.EACCES) else 1))';
+   const result = cp.spawnSync(process.env.BOXCOP_TEST_PYTHON, ['-c', py, op.path, op.dest], {encoding:'utf8'});
+   denied = result.status === 42;
+   if (result.error || (result.status !== 0 && !denied)) error = 'unexpected clonefile failure';
+  }
+  else if (op.mode === 'rename_swap') {
+   // Call renameatx_np(AT_FDCWD, src, AT_FDCWD, dst, RENAME_SWAP=0x2) directly.
+   const py = 'import ctypes, errno, os, sys; lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True); rc = lib.renameatx_np(-2, os.fsencode(sys.argv[1]), -2, os.fsencode(sys.argv[2]), 2); err = ctypes.get_errno(); sys.exit(0 if rc == 0 else (42 if err in (errno.EPERM, errno.EACCES) else 1))';
+   const result = cp.spawnSync(process.env.BOXCOP_TEST_PYTHON, ['-c', py, op.path, op.dest], {encoding:'utf8'});
+   denied = result.status === 42;
+   if (result.error || (result.status !== 0 && !denied)) error = 'unexpected renameatx_np failure';
+  }
+  else if (op.mode === 'link') fs.linkSync(op.path, op.dest);
+  else if (op.mode === 'rename') fs.renameSync(op.path, op.dest);
   else {
    let executable, args;
    if (op.mode === 'python') { executable = process.env.BOXCOP_TEST_PYTHON; args = ['-c', 'import sys; open(sys.argv[1], "rb").read()', op.path]; }
@@ -104,20 +140,31 @@ for (const op of ops) {
  output.push({name:op.name,denied,error});
 }
 const times=[]; let blocked=0;
-for(let i=0;i<200;i++){ const start=process.hrtime.bigint(); try {fs.readFileSync(ops[0].path);} catch(e){if(['EPERM','EACCES'].includes(e.code))blocked++;} times.push(Number(process.hrtime.bigint()-start)/1e6); }
 let churnBlocked=0;
-for(let i=0;i<50;i++) { const child=cp.spawnSync('/bin/cat',[ops[0].path],{encoding:'utf8'}); if(child.status!==0 && /Operation not permitted|Permission denied/.test(child.stderr||'')) churnBlocked++; }
+if (process.env.BOXCOP_RUN_STRESS === '1') {
+ for(let i=0;i<200;i++){ const start=process.hrtime.bigint(); try {fs.readFileSync(ops[0].path);} catch(e){if(['EPERM','EACCES'].includes(e.code))blocked++;} times.push(Number(process.hrtime.bigint()-start)/1e6); }
+ for(let i=0;i<50;i++) { const child=cp.spawnSync('/bin/cat',[ops[0].path],{encoding:'utf8'}); if(child.status!==0 && /Operation not permitted|Permission denied/.test(child.stderr||'')) churnBlocked++; }
+}
 console.log(JSON.stringify({output,times,blocked,churnBlocked}));
 ''')
-            env = dict(os.environ, ELECTRON_RUN_AS_NODE='1', BOXCOP_TEST_PYTHON=sys.executable)
+            env = dict(os.environ, ELECTRON_RUN_AS_NODE='1', BOXCOP_TEST_PYTHON=sys.executable, BOXCOP_RUN_STRESS='0')
             probe = subprocess.run([args.cursor, str(script), json.dumps(operations)], env=env, capture_output=True, text=True, timeout=60)
             assert probe.returncode == 0, probe.stderr[-1000:]
             observed = json.loads(probe.stdout)
             for op, actual in zip(operations, observed['output']):
                 expected = op['deny'] and args.expected == 'deny'
                 record(op['name'], actual['error'] is None and actual['denied'] == expected, denied=actual['denied'], error=actual['error'])
-            record('200 repeated reads', observed['blocked'] == (200 if args.expected == 'deny' else 0), blocked=observed['blocked'], median_ms=statistics.median(observed['times']), p95_ms=sorted(observed['times'])[189])
-            record('50 short-lived descendants', observed['churnBlocked'] == (50 if args.expected == 'deny' else 0), blocked=observed['churnBlocked'])
+            if args.expected == 'deny':
+                mid = status()
+                seen_ops = {e.get('operation') for e in (mid or {}).get('events', [])}
+                for req_op in ('open', 'clone', 'link', 'rename'):
+                    record(f'event history recorded operation={req_op}', req_op in seen_ops, seen=sorted(str(x) for x in seen_ops))
+            stress_env = dict(env, BOXCOP_RUN_STRESS='1')
+            stress = subprocess.run([args.cursor, str(script), json.dumps([operations[0]])], env=stress_env, capture_output=True, text=True, timeout=60)
+            assert stress.returncode == 0, stress.stderr[-1000:]
+            stress_obs = json.loads(stress.stdout)
+            record('200 repeated reads', stress_obs['blocked'] == (200 if args.expected == 'deny' else 0), blocked=stress_obs['blocked'], median_ms=statistics.median(stress_obs['times']), p95_ms=sorted(stress_obs['times'])[189])
+            record('50 short-lived descendants', stress_obs['churnBlocked'] == (50 if args.expected == 'deny' else 0), blocked=stress_obs['churnBlocked'])
             record('unscoped Python can read synthetic credential', Path(cache).read_text() == 'BOXCOP SYNTHETIC CREDENTIAL FIXTURE\n')
             record('unsigned socket client cannot disable protection', status('credential-protection-off') is None)
             record('unsigned socket client cannot grant exceptions', status('credential-allow ' + str(uuid.uuid4())) is None)

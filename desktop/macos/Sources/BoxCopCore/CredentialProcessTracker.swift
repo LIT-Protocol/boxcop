@@ -37,8 +37,24 @@ public struct CredentialBlockEvent: Codable, Identifiable, Sendable {
     public let date: Date
     public let process: String
     public let credential: String
-    public init(process: String, credential: String) {
-        id = UUID(); date = Date(); self.process = process; self.credential = credential
+    public let operation: String?
+    public let allowable: Bool?
+    public init(process: String, credential: String, operation: String? = nil, allowable: Bool? = nil) {
+        id = UUID(); date = Date(); self.process = process; self.credential = credential; self.operation = operation; self.allowable = allowable
+    }
+    public var canAllowTemporarily: Bool {
+        allowable ?? (operation == nil || operation == "open")
+    }
+    public var actionVerb: String {
+        switch operation {
+        case nil, "open": return "reading"
+        case "clone": return "cloning"
+        case "rename": return "renaming"
+        case "link": return "linking"
+        case "copyfile": return "copying"
+        case "exchangedata": return "exchanging"
+        default: return "accessing"
+        }
     }
 }
 

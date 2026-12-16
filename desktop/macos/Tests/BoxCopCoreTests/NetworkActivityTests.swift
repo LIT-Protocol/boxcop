@@ -7,6 +7,12 @@ final class NetworkActivityTests: XCTestCase {
               hostname: nil, hostnameSource: "unavailable", url: nil, transport: "tcp",
               socketFamily: 2, socketType: 1, socketProtocol: 6, flowType: "socket")
     }
+    private func blockedEvent(_ host: String = "blocked.example", at timestamp: Date = Date(), address: String = "192.0.2.9") -> NetworkActivityEvent {
+        let threat = NetworkThreatMatch(hostname: host, source: "Threat list", revision: "r1", reason: "listed")
+        return .init(timestamp: timestamp, remoteAddress: address, remotePort: "443", localAddress: nil, localPort: nil,
+                     hostname: host, hostnameSource: "flow_remote_hostname", url: nil, transport: "tcp",
+                     socketFamily: 2, socketType: 1, socketProtocol: 6, flowType: "socket", threat: threat)
+    }
     private func directory() throws -> URL {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
@@ -91,5 +97,158 @@ final class NetworkActivityTests: XCTestCase {
         let first = event(); try journal.append(first)
         XCTAssertThrowsError(try journal.append(event(String(repeating: "x", count: 3000))))
         XCTAssertEqual(try journal.events().map(\.id), [first.id])
+    }
+    func testBlockedStorePersistsIgnoresAllowedAndSurvivesRawJournalRotation() throws {
+        let dir = try directory()
+        let readOnlyCipher = JournalEncryption(purpose: "network", keyProvider: { create in
+            XCTAssertFalse(create); throw JournalEncryption.Failure.unavailable
+        })
+        let emptyStore = try NetworkBlockedEventStore(directory: dir, encryption: readOnlyCipher)
+        XCTAssertNil(try emptyStore.load())
+        XCTAssertFalse(try emptyStore.append(event()))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: dir.appendingPathComponent(NetworkBlockedEventStore.filename).path))
+
+        let cipher = try journalTestCipher(purpose: "network")
+        let store = try NetworkBlockedEventStore(directory: dir, encryption: cipher)
+        let journal = try NetworkActivityJournal(directory: dir, limit: 2048, encryption: try journalTestCipher(purpose: "network"))
+        let first = blockedEvent("blocked-secret.example")
+        XCTAssertTrue(try store.append(first))
+        XCTAssertFalse(try store.append(first))
+        try journal.append(first)
+        for _ in 0..<25 { try journal.append(event()) }
+        XCTAssertFalse(try journal.events().contains { $0.id == first.id })
+
+        let file = dir.appendingPathComponent(NetworkBlockedEventStore.filename)
+        let attrs = try FileManager.default.attributesOfItem(atPath: file.path)
+        XCTAssertEqual((attrs[.posixPermissions] as? NSNumber)?.intValue, 0o600)
+        XCTAssertFalse(try String(contentsOf: file).contains("blocked-secret.example"))
+
+        // Appending on a fresh instance without calling load() first must keep existing history.
+        let second = blockedEvent("second.example")
+        let reopened = try NetworkBlockedEventStore(directory: dir, encryption: try journalTestCipher(purpose: "network"))
+        XCTAssertTrue(try reopened.append(second))
+        let restored = try XCTUnwrap(NetworkBlockedEventStore(directory: dir, encryption: try journalTestCipher(purpose: "network")).load())
+        XCTAssertEqual(restored.map(\.id), [first.id, second.id])
+
+        // Removing the file between appends recreates it with the retained entries intact.
+        try FileManager.default.removeItem(at: file)
+        let third = blockedEvent("third.example")
+        XCTAssertTrue(try reopened.append(third))
+        let recreated = try XCTUnwrap(NetworkBlockedEventStore(directory: dir, encryption: try journalTestCipher(purpose: "network")).load())
+        XCTAssertEqual(recreated.map(\.id), [first.id, second.id, third.id])
+    }
+    func testBlockedStoreBoundsByCountBytesAndCompacts() throws {
+        let dir = try directory()
+        let store = try NetworkBlockedEventStore(directory: dir, capacity: 5, encryption: try journalTestCipher(purpose: "network"))
+        var ids: [UUID] = []
+        for i in 0..<18 {
+            let item = blockedEvent("host-\(i).example")
+            ids.append(item.id)
+            XCTAssertTrue(try store.append(item))
+        }
+        let reloaded = try XCTUnwrap(NetworkBlockedEventStore(directory: dir, capacity: 5, encryption: try journalTestCipher(purpose: "network")).load())
+        XCTAssertEqual(reloaded.map(\.id), Array(ids.suffix(5)))
+        let file = dir.appendingPathComponent(NetworkBlockedEventStore.filename)
+        let lineCount = try Data(contentsOf: file).split(separator: 10).count
+        XCTAssertLessThanOrEqual(lineCount, 10)
+        XCTAssertEqual((try FileManager.default.attributesOfItem(atPath: file.path)[.posixPermissions] as? NSNumber)?.intValue, 0o600)
+
+        let byteDir = try directory()
+        let bounded = try NetworkBlockedEventStore(directory: byteDir, capacity: 50, maxBytes: 2048, encryption: try journalTestCipher(purpose: "network"))
+        var lastID = UUID()
+        for i in 0..<10 {
+            let item = blockedEvent("byte-\(i).example")
+            lastID = item.id
+            try bounded.append(item)
+        }
+        let byteFile = byteDir.appendingPathComponent(NetworkBlockedEventStore.filename)
+        XCTAssertLessThanOrEqual((try FileManager.default.attributesOfItem(atPath: byteFile.path)[.size] as! NSNumber).intValue, 4096)
+        let retained = try XCTUnwrap(NetworkBlockedEventStore(directory: byteDir, capacity: 50, maxBytes: 2048, encryption: try journalTestCipher(purpose: "network")).load())
+        XCTAssertEqual(bounded.retainedIDs, Set(retained.map(\.id)))
+        XCTAssertEqual(retained.last?.id, lastID)
+        XCTAssertLessThan(retained.count, 10)
+        XCTAssertThrowsError(try bounded.append(blockedEvent("big.example", address: String(repeating: "x", count: 3000))))
+        let afterOversized = try XCTUnwrap(NetworkBlockedEventStore(directory: byteDir, capacity: 50, maxBytes: 2048, encryption: try journalTestCipher(purpose: "network")).load())
+        XCTAssertEqual(afterOversized.map(\.id), retained.map(\.id))
+    }
+    func testBlockedStoreHandlesTornTailAndRejectsUnsafeOrCorruptFiles() throws {
+        let dir = try directory(), file = dir.appendingPathComponent(NetworkBlockedEventStore.filename)
+        let first = blockedEvent("first.example"), second = blockedEvent("second.example")
+        try NetworkBlockedEventStore(directory: dir, encryption: journalTestCipher(purpose: "network")).append(first)
+        let handle = try FileHandle(forWritingTo: file)
+        try handle.seekToEnd(); try handle.write(contentsOf: JournalEncryption.prefix + Data("dG9ybg".utf8)); try handle.close()
+        let restarted = try NetworkBlockedEventStore(directory: dir, encryption: journalTestCipher(purpose: "network"))
+        XCTAssertEqual(try XCTUnwrap(restarted.load()).map(\.id), [first.id])
+        try restarted.append(second)
+        XCTAssertEqual(try Data(contentsOf: file).last, 10)
+        XCTAssertEqual(try XCTUnwrap(NetworkBlockedEventStore(directory: dir, encryption: journalTestCipher(purpose: "network")).load()).map(\.id), [first.id, second.id])
+
+        // Wrong key, wrong purpose, and plaintext records must all fail closed.
+        XCTAssertThrowsError(try NetworkBlockedEventStore(directory: dir, encryption: journalTestCipher(purpose: "network", byte: 9)).load())
+        XCTAssertThrowsError(try NetworkBlockedEventStore(directory: dir, encryption: journalTestCipher(purpose: "other")).load())
+        var plaintext = try JSONEncoder().encode(first); plaintext.append(10)
+        try plaintext.write(to: file)
+        XCTAssertThrowsError(try NetworkBlockedEventStore(directory: dir, encryption: journalTestCipher(purpose: "network")).load())
+
+        // Group-readable file and hardlinks are rejected.
+        try FileManager.default.removeItem(at: file)
+        try NetworkBlockedEventStore(directory: dir, encryption: journalTestCipher(purpose: "network")).append(first)
+        try FileManager.default.setAttributes([.posixPermissions: 0o640], ofItemAtPath: file.path)
+        XCTAssertThrowsError(try NetworkBlockedEventStore(directory: dir, encryption: journalTestCipher(purpose: "network")).load())
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+        let alias = dir.appendingPathComponent("alias.jsonl")
+        try FileManager.default.linkItem(at: file, to: alias)
+        XCTAssertThrowsError(try NetworkBlockedEventStore(directory: dir, encryption: journalTestCipher(purpose: "network")).load())
+
+        // Symlinks and world/group-accessible directories are rejected without touching targets.
+        let linkDir = try directory(), victim = linkDir.appendingPathComponent("victim")
+        try Data("unchanged".utf8).write(to: victim)
+        try FileManager.default.createSymbolicLink(at: linkDir.appendingPathComponent(NetworkBlockedEventStore.filename), withDestinationURL: victim)
+        let linkStore = try NetworkBlockedEventStore(directory: linkDir, encryption: journalTestCipher(purpose: "network"))
+        XCTAssertThrowsError(try linkStore.load())
+        XCTAssertThrowsError(try linkStore.append(first))
+        XCTAssertEqual(try String(contentsOf: victim), "unchanged")
+        let publicDir = try directory()
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: publicDir.path)
+        XCTAssertThrowsError(try NetworkBlockedEventStore(directory: publicDir, encryption: journalTestCipher(purpose: "network")))
+    }
+    func testBlockedStoreMergeAndJournalExport() throws {
+        let base = Date(timeIntervalSince1970: 1_800_000_000)
+        let b1 = blockedEvent("one.example", at: base.addingTimeInterval(1))
+        let b2 = blockedEvent("two.example", at: base.addingTimeInterval(2))
+        let b3 = blockedEvent("three.example", at: base.addingTimeInterval(3))
+        let b4 = blockedEvent("four.example", at: base.addingTimeInterval(4))
+        XCTAssertEqual(NetworkBlockedEventStore.merge(stored: [], recovered: [event()]).events.count, 0)
+        XCTAssertFalse(NetworkBlockedEventStore.merge(stored: [], recovered: [event()]).changed)
+        let unchanged = NetworkBlockedEventStore.merge(stored: [b1, b2], recovered: [b2])
+        XCTAssertEqual(unchanged.events.map(\.id), [b1.id, b2.id])
+        XCTAssertFalse(unchanged.changed)
+        let recovered = NetworkBlockedEventStore.merge(stored: [b1, b3], recovered: [b2, event()])
+        XCTAssertEqual(recovered.events.map(\.id), [b1.id, b2.id, b3.id])
+        XCTAssertTrue(recovered.changed)
+        let expired = NetworkBlockedEventStore.merge(stored: [b2, b3, b4], recovered: [b1], capacity: 3)
+        XCTAssertEqual(expired.events.map(\.id), [b2.id, b3.id, b4.id])
+        XCTAssertFalse(expired.changed)
+
+        // Legacy snapshots without `blockedEvents` still decode and expose blocked flows in `events`.
+        let legacyJSON = #"{"mode":"observe_all","events":[\#(String(decoding: try JSONEncoder().encode(b1), as: UTF8.self)),\#(String(decoding: try JSONEncoder().encode(event()), as: UTF8.self))],"observed":2,"dropped":0,"writeFailures":0,"startedAt":0,"retentionBytes":1024}"#
+        let legacy = try JSONDecoder().decode(NetworkActivitySnapshot.self, from: Data(legacyJSON.utf8))
+        XCTAssertNil(legacy.blockedEvents)
+        XCTAssertEqual(legacy.allBlockedEvents.map(\.id), [b1.id])
+
+        // Snapshots with `blockedEvents` deduplicate overlaps and ignore allowed entries.
+        let snapshot = NetworkActivitySnapshot(events: [event(), b2], observed: 200, dropped: 0, writeFailures: 0,
+                                               lastFlow: base, startedAt: base, retentionBytes: 1024, blocked: 2,
+                                               blockedEvents: [b2, b1, event()])
+        XCTAssertEqual(snapshot.allBlockedEvents.map(\.id), [b2.id, b1.id])
+
+        // `JournalExport` with purpose `network` exports `blocked-connections.jsonl` alongside `connections.jsonl`.
+        let root = try directory(), src = root.appendingPathComponent("src"), out = root.appendingPathComponent("out")
+        try FileManager.default.createDirectory(at: src, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try NetworkActivityJournal(directory: src, encryption: journalTestCipher(purpose: "network")).append(event())
+        try NetworkBlockedEventStore(directory: src, encryption: journalTestCipher(purpose: "network")).append(blockedEvent("export-me.example"))
+        try JournalExport.run(purpose: "network", source: src, destination: out, encryption: try journalTestCipher(purpose: "network"))
+        let exported = try String(contentsOf: out.appendingPathComponent(NetworkBlockedEventStore.filename))
+        XCTAssertTrue(exported.contains("export-me.example"))
     }
 }

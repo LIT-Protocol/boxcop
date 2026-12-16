@@ -89,10 +89,22 @@ public struct NetworkActivitySnapshot: Codable, Sendable {
     public let blocked: UInt64?
     public var userRules: [String]?
     public var userRulesError: String?
-    public init(events: [NetworkActivityEvent], observed: UInt64, dropped: UInt64, writeFailures: UInt64, lastFlow: Date?, startedAt: Date, retentionBytes: Int, threatProtection: NetworkThreatStatus? = nil, blocked: UInt64 = 0, userRules: [String]? = nil, userRulesError: String? = nil) {
+    public var blockedEvents: [NetworkActivityEvent]?
+    public var blockedEventsError: String?
+    public init(events: [NetworkActivityEvent], observed: UInt64, dropped: UInt64, writeFailures: UInt64, lastFlow: Date?, startedAt: Date, retentionBytes: Int, threatProtection: NetworkThreatStatus? = nil, blocked: UInt64 = 0, userRules: [String]? = nil, userRulesError: String? = nil, blockedEvents: [NetworkActivityEvent]? = nil, blockedEventsError: String? = nil) {
         mode = "observe_all"; self.events = events; self.observed = observed; self.dropped = dropped; self.writeFailures = writeFailures
         self.lastFlow = lastFlow; self.startedAt = startedAt; self.retentionBytes = retentionBytes
         self.threatProtection = threatProtection; self.blocked = blocked
         self.userRules = userRules; self.userRulesError = userRulesError
+        self.blockedEvents = blockedEvents; self.blockedEventsError = blockedEventsError
+    }
+    /// Blocked flows from the dedicated log when present, plus any in the recent window for older extensions.
+    public var allBlockedEvents: [NetworkActivityEvent] {
+        var seen = Set<UUID>()
+        var result: [NetworkActivityEvent] = []
+        for event in (blockedEvents ?? []) + events where event.threat != nil {
+            if seen.insert(event.id).inserted { result.append(event) }
+        }
+        return result
     }
 }

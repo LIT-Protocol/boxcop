@@ -201,7 +201,7 @@ struct NeedsYouItem: Identifiable {
         }
     }
     var events: [FeedEvent] {
-        EventFeed.merge(security: securityEvents, network: network.snapshot?.events ?? [],
+        EventFeed.merge(security: securityEvents, network: network.blockedEvents,
                         findings: wants(.machineHealth) ? findingItems : [], explanations: triageEnabled ? explanations : [:])
     }
     var credentialAttentionNeeded: Bool {
@@ -762,18 +762,21 @@ struct NeedsYouItem: Identifiable {
         }
         announcedEvents = seen.union(events.map(\.id))
     }
-    private func announceNetworkBlocks() {
-        let blocked = (network.snapshot?.events ?? []).filter { $0.threat != nil }
-        guard let seen = announcedNetworkBlocks else {
-            if network.snapshot != nil { announcedNetworkBlocks = Set(blocked.map(\.id.uuidString)) }
-            return
-        }
+    nonisolated static func nextNetworkBlockNotifications(blocked: [NetworkActivityEvent], seen: Set<String>?) -> (rows: [FeedEvent], seen: Set<String>) {
+        guard let seen else { return ([], Set(blocked.map(\.id.uuidString))) }
         // Retries to one host arrive in bursts; one notification per host per poll is enough.
         var hosts = Set<String>()
+        var rows: [FeedEvent] = []
         for event in blocked.reversed() where !seen.contains(event.id.uuidString) {
-            if let row = FeedEvent(network: event), hosts.insert(event.threat?.hostname ?? "").inserted { notify(row) }
+            if let row = FeedEvent(network: event), hosts.insert(event.threat?.hostname ?? "").inserted { rows.append(row) }
         }
-        announcedNetworkBlocks = seen.union(blocked.map(\.id.uuidString))
+        return (rows, seen.union(blocked.map(\.id.uuidString)))
+    }
+    private func announceNetworkBlocks() {
+        guard let snapshot = network.snapshot else { return }
+        let update = Self.nextNetworkBlockNotifications(blocked: snapshot.allBlockedEvents, seen: announcedNetworkBlocks)
+        announcedNetworkBlocks = update.seen
+        for row in update.rows { notify(row) }
     }
     private func notifyFindings(_ report: SoftwareInventoryReport) async {
         // Stable metadata only: check times and ordering must not cause repeat notifications.

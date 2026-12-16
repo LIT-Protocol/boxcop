@@ -282,10 +282,12 @@ private struct TrafficLights: View {
         return summary
     }
     static func snapshot(_ now: Date, reachable: Bool) -> NetworkActivitySnapshot {
-        var snapshot = NetworkActivitySnapshot(events: [blockedConnection(now)], observed: 2140, dropped: 0, writeFailures: 0, lastFlow: now.addingTimeInterval(-4),
+        let blocked = blockedConnection(now)
+        var snapshot = NetworkActivitySnapshot(events: [blocked], observed: 2140, dropped: 0, writeFailures: 0, lastFlow: now.addingTimeInterval(-4),
                                                startedAt: now.addingTimeInterval(-86_400), retentionBytes: 8 * 1024 * 1024,
                                                threatProtection: NetworkThreatStatus(enabled: true, domainCount: 187_113, source: "HaGeZi Threat Intelligence Feeds Mini",
-                                                                                     revision: "cb6dfce", publishedAt: "2026-11-09T15:10:00Z", error: nil), blocked: 1)
+                                                                                     revision: "cb6dfce", publishedAt: "2026-11-09T15:10:00Z", error: nil), blocked: 1,
+                                               blockedEvents: [blocked])
         snapshot.summary = summary(now)
         return snapshot
     }

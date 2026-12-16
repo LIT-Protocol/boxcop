@@ -8,7 +8,15 @@ import UniformTypeIdentifiers
 @MainActor final class NetworkConnectionsModel: ObservableObject {
     @Published private(set) var credentialProtectionWanted = UserDefaults.standard.bool(forKey: "boxcop.credentials.wanted")
     @Published var credentials: CredentialProtectionStatus?
-    @Published var snapshot: NetworkActivitySnapshot?
+    @Published var snapshot: NetworkActivitySnapshot? {
+        didSet {
+            // Keep the last read blocked events across transient poll failures without masking `setupReady`.
+            guard let snapshot else { return }
+            let next = snapshot.allBlockedEvents
+            if blockedEvents.map(\.id) != next.map(\.id) { blockedEvents = next }
+        }
+    }
+    @Published private(set) var blockedEvents: [NetworkActivityEvent] = []
     @Published var result = ""
     @Published var busy = false
     @Published var provisioningStatus = ""

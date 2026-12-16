@@ -309,7 +309,7 @@ def outbound(password):
         record('outbound_control', 'threat-list-host-blocked', names['listed'] not in delivered and fetched['listed']['rc'] != 0, fetched=fetched['listed'], delivered=delivered,
                note='the listed name was pointed at a receiver inside the guest; no real threat host was contacted')
         snap = network_snapshot()
-        events = snap.get('events') or []
+        events = snap['blockedEvents'] if isinstance(snap.get('blockedEvents'), list) else (snap.get('events') or [])
         hits = [e for e in events if any(n in json.dumps(e) for n in (names['test_rule'], names['listed']))]
         blocked = [e for e in hits if 'block' in json.dumps(e).lower()]
         record('outbound_control', 'blocks-recorded-with-process', bool(blocked), matching_events=len(hits), sample=blocked[:1])

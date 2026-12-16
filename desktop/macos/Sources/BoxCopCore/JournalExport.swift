@@ -20,7 +20,7 @@ public enum JournalExport {
         if isDirectory {
             files = try FileManager.default.contentsOfDirectory(at: source, includingPropertiesForKeys: nil).filter {
                 if purpose == "workflow" { return WorkflowJournal.isSegment($0.lastPathComponent) }
-                if purpose == "network" { return ["connections.jsonl", "connections.previous.jsonl"].contains($0.lastPathComponent) }
+                if purpose == "network" { return ["blocked-connections.jsonl", "connections.jsonl", "connections.previous.jsonl"].contains($0.lastPathComponent) }
                 return $0.lastPathComponent == "network-summary.json"
             }.sorted { $0.lastPathComponent < $1.lastPathComponent }
         } else { files = [source] }

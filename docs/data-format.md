@@ -163,8 +163,11 @@ Unix socket `/var/run/local.boxcop.network.sock`.
 
 Blocked-event logs (`blocks.json`, `blocked-connections.json`) are bounded to the
 newest 200 entries. A repeat of the same block raises a counter instead of adding
-an entry. Logging is best effort: a failed log write never changes a block
-decision.
+an entry. The network extension keeps a separate encrypted
+`blocked-connections.jsonl` under `/Library/Application Support/BoxCopNetwork.noindex/`
+bounded to the newest 200 blocked flows (4 MiB retained ciphertext cap), recording
+each attempted block individually so normal traffic cannot evict it from Events.
+Logging is best effort: a failed log write never changes a block decision.
 
 ## Schemas named in the code
 

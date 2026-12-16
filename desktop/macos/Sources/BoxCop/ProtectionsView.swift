@@ -279,6 +279,9 @@ private struct OutboundDetails: View {
                     Text("Some history is missing: \(snapshot.dropped) records were dropped and \(snapshot.writeFailures) could not be saved since the extension started.")
                         .font(.system(size: 11.5)).foregroundStyle(Palette.amber)
                 }
+                if let blockedError = snapshot.blockedEventsError, !blockedError.isEmpty {
+                    Text(blockedError).font(.system(size: 11.5)).foregroundStyle(Palette.amber).fixedSize(horizontal: false, vertical: true)
+                }
             }
             if !network.result.isEmpty { Text(network.result).font(.system(size: 12)).foregroundStyle(Palette.quiet) }
         }

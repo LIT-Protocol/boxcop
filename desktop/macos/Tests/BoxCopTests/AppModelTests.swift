@@ -163,4 +163,47 @@ final class AppModelTests: XCTestCase {
         model.network.credentials = status
         XCTAssertTrue(model.needsYou.contains { $0.id == "credentials" })
     }
+
+    @MainActor func testBlockedNetworkEventsSurviveEvictionAndTransientPollFailure() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        func makeBlocked(_ host: String, offset: TimeInterval) -> NetworkActivityEvent {
+            NetworkActivityEvent(timestamp: now.addingTimeInterval(offset), remoteAddress: "192.0.2.9", remotePort: "443",
+                                 localAddress: nil, localPort: nil, hostname: host, hostnameSource: "flow_remote_hostname",
+                                 url: nil, transport: "tcp", socketFamily: 2, socketType: 1, socketProtocol: 6, flowType: "socket",
+                                 threat: NetworkThreatMatch(hostname: host, source: "Threat list", revision: "r1", reason: "listed"))
+        }
+        let allowed = NetworkActivityEvent(timestamp: now, remoteAddress: "192.0.2.1", remotePort: "443",
+                                           localAddress: nil, localPort: nil, hostname: "allowed.example", hostnameSource: "flow_remote_hostname",
+                                           url: nil, transport: "tcp", socketFamily: 2, socketType: 1, socketProtocol: 6, flowType: "socket")
+        let evicted = makeBlocked("rpc-blocked.example", offset: -120)
+        let defaults = UserDefaults(suiteName: UUID().uuidString)!
+        let model = AppModel(defaults: defaults, preview: true)
+        model.network.snapshot = NetworkActivitySnapshot(events: [allowed], observed: 500, dropped: 0, writeFailures: 0,
+                                                         lastFlow: now, startedAt: now.addingTimeInterval(-3600),
+                                                         retentionBytes: 8 * 1024 * 1024, blocked: 1, blockedEvents: [evicted])
+        XCTAssertTrue(model.events.contains { $0.id == "network:" + evicted.id.uuidString })
+        XCTAssertEqual(model.events.filter { $0.layer == .outboundControl }.count, 1)
+
+        // A failed poll drops reachability (`setupReady`) without blanking out already-read blocked events.
+        model.network.snapshot = nil
+        XCTAssertFalse(model.network.setupReady)
+        XCTAssertTrue(model.events.contains { $0.id == "network:" + evicted.id.uuidString })
+
+        // An older extension without `blockedEvents` still populates events from `snapshot.events`.
+        let legacy = makeBlocked("legacy.example", offset: -10)
+        model.network.snapshot = NetworkActivitySnapshot(events: [allowed, legacy], observed: 10, dropped: 0, writeFailures: 0,
+                                                         lastFlow: now, startedAt: now.addingTimeInterval(-60),
+                                                         retentionBytes: 8 * 1024 * 1024, blocked: 1)
+        XCTAssertEqual(model.events.filter { $0.layer == .outboundControl }.map(\.id), ["network:" + legacy.id.uuidString])
+
+        // First poll seeds seen history without notifying; subsequent polls notify once per host in chronological order.
+        let initial = AppModel.nextNetworkBlockNotifications(blocked: [legacy, evicted], seen: nil)
+        XCTAssertTrue(initial.rows.isEmpty)
+        let freshA = makeBlocked("burst.example", offset: 1)
+        let freshADup = makeBlocked("burst.example", offset: 2)
+        let freshB = makeBlocked("other.example", offset: 3)
+        let next = AppModel.nextNetworkBlockNotifications(blocked: [freshB, freshADup, freshA, legacy, evicted], seen: initial.seen)
+        XCTAssertEqual(next.rows.map(\.id), ["network:" + freshA.id.uuidString, "network:" + freshB.id.uuidString])
+        XCTAssertTrue(AppModel.nextNetworkBlockNotifications(blocked: [freshB, freshADup, freshA, legacy, evicted], seen: next.seen).rows.isEmpty)
+    }
 }

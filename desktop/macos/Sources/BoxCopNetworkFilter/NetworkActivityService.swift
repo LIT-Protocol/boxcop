@@ -11,13 +11,17 @@ final class NetworkActivityService: @unchecked Sendable {
     private let queue = DispatchQueue(label: "boxcop.network.activity-control")
     private let writer = DispatchQueue(label: "boxcop.network.activity-writer", qos: .utility)
     private let slots = DispatchSemaphore(value: 256)
+    private let blockedSlots = DispatchSemaphore(value: 64)
     private let ownerUID: uid_t
     private let journal: NetworkActivityJournal
+    private var blockedStore: NetworkBlockedEventStore?
+    private var blockedEventsError: String?
     private var summary = NetworkActivitySummary()
     private var summaryStore: NetworkSummaryStore?
     private var summaryError: String?
     private var checkpointPending = false
     private var recent: [NetworkActivityEvent] = []
+    private var recentBlocked: [NetworkActivityEvent] = []
     private var observed: UInt64 = 0
     private var dropped: UInt64 = 0
     private var failures: UInt64 = 0
@@ -70,7 +74,30 @@ final class NetworkActivityService: @unchecked Sendable {
         }
         lockFD = acquiredLockFD
         initialized = true
-        recent = Array(try journal.events().suffix(100))
+        let retained = try journal.events()
+        recent = Array(retained.suffix(100))
+        let retainedBlocked = retained.filter { $0.threat != nil }
+        do {
+            let store = try NetworkBlockedEventStore(directory: Self.root)
+            let stored = try store.load()
+            let merged = NetworkBlockedEventStore.merge(stored: stored ?? [], recovered: retainedBlocked)
+            recentBlocked = merged.events
+            blockedStore = store
+            if merged.changed {
+                do {
+                    try store.save(merged.events)
+                    recentBlocked.removeAll { !store.retainedIDs.contains($0.id) }
+                } catch {
+                    failures &+= 1
+                    blockedEventsError = "Blocked events could not be saved. They may be lost on restart."
+                }
+            }
+        } catch {
+            // Leave an unreadable file untouched so evidence is preserved and the extension keeps running.
+            blockedStore = nil
+            recentBlocked = Array(retainedBlocked.suffix(NetworkBlockedEventStore.defaultCapacity))
+            blockedEventsError = "Previous blocked events could not be loaded. Blocked history starts with retained connections and may be lost on restart."
+        }
         do {
             summaryStore = try NetworkSummaryStore(directory: Self.root)
             summary = try summaryStore?.load() ?? NetworkActivitySummary()
@@ -95,22 +122,36 @@ final class NetworkActivityService: @unchecked Sendable {
     }
 
     func observe(_ event: NetworkActivityEvent, processToken: Data?, appToken: Data?) {
+        let isBlocked = event.threat != nil
         lock.withLock {
             observed &+= 1
-            if event.threat != nil { blocked &+= 1 }
+            if isBlocked { blocked &+= 1 }
             lastFlow = event.timestamp
         }
-        guard slots.wait(timeout: .now()) == .success else {
+        let semaphore = isBlocked ? blockedSlots : slots
+        guard semaphore.wait(timeout: .now()) == .success else {
             lock.withLock { dropped &+= 1 }
             return
         }
         writer.async { [self] in
-            defer { slots.signal() }
+            defer { semaphore.signal() }
             var enriched = event
             enriched.process = NetworkProcessInspection.inspect(processToken)
             enriched.responsibleApp = appToken == processToken ? enriched.process : NetworkProcessInspection.inspect(appToken)
             do { try journal.append(enriched) }
             catch { lock.withLock { failures &+= 1 } }
+            var retainedBlockedIDs: Set<UUID>?
+            if isBlocked, let blockedStore {
+                do {
+                    try blockedStore.append(enriched)
+                    retainedBlockedIDs = blockedStore.retainedIDs
+                } catch {
+                    lock.withLock {
+                        failures &+= 1
+                        blockedEventsError = "Blocked events could not be saved. They may be lost on restart."
+                    }
+                }
+            }
             summary.record(enriched)
             if !checkpointPending {
                 checkpointPending = true
@@ -125,6 +166,14 @@ final class NetworkActivityService: @unchecked Sendable {
             lock.withLock {
                 recent.append(enriched)
                 if recent.count > 100 { recent.removeFirst(recent.count - 100) }
+                if isBlocked && !recentBlocked.contains(where: { $0.id == enriched.id }) {
+                    recentBlocked.append(enriched)
+                    if let retainedBlockedIDs {
+                        recentBlocked.removeAll { !retainedBlockedIDs.contains($0.id) }
+                    } else if recentBlocked.count > NetworkBlockedEventStore.defaultCapacity {
+                        recentBlocked.removeFirst(recentBlocked.count - NetworkBlockedEventStore.defaultCapacity)
+                    }
+                }
             }
         }
     }
@@ -237,7 +286,8 @@ final class NetworkActivityService: @unchecked Sendable {
                 NetworkActivitySnapshot(events: recent.reversed(), observed: observed, dropped: dropped,
                     writeFailures: failures, lastFlow: lastFlow, startedAt: startedAt, retentionBytes: journal.limit * 2,
                     threatProtection: threatProtection.status(), blocked: blocked,
-                    userRules: threatProtection.userRulePatterns(), userRulesError: threatProtection.userRulesError())
+                    userRules: threatProtection.userRulePatterns(), userRulesError: threatProtection.userRulesError(),
+                    blockedEvents: recentBlocked.reversed(), blockedEventsError: blockedEventsError)
             }
             report.summary = currentSummary
             report.summaryError = currentSummaryError

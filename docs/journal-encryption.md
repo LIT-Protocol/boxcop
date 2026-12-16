@@ -61,7 +61,9 @@ particularly if using a different executable/signature from the original writer.
   "$HOME/Desktop/workflow-export"
 ```
 
-Supported purposes are `workflow`, `network` and `network-summary`. Source can be
+Supported purposes are `workflow`, `network` (including `connections.jsonl`,
+`connections.previous.jsonl`, and `blocked-connections.jsonl`) and
+`network-summary`. Source can be
 a journal directory or a single file. Workflow exports include `health.json`, so
 loss and eviction counts are kept. Exports authenticate all selected records
 before writing plaintext, use directories 0700/files 0600, and refuse to overwrite

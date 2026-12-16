@@ -5,6 +5,7 @@ use boxcop_engine::containment::{
     self, main_args, parse_host, run_profile, run_profile_with_writes, RunGuard, RunOptions,
 };
 use boxcop_engine::event_log::EventLog;
+use boxcop_engine::fs_util::random_hex;
 use boxcop_engine::http_util::{read_http_request, wake_loopback, write_http_response};
 use boxcop_engine::package_routing;
 use boxcop_engine::package_scripts::{
@@ -15,6 +16,7 @@ use boxcop_engine::package_scripts::{
     ScriptRuntime, BEGIN, CONTAINMENT_LOG, PORT, REGISTRY_PORT,
 };
 use boxcop_engine::security_events::containment_events;
+use rand::{rngs::SysRng, TryRng};
 use rustix::process::{kill_process, Pid, Signal};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
@@ -30,6 +32,14 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
+
+fn random_key() -> [u8; 32] {
+    let mut key = [0u8; 32];
+    SysRng
+        .try_fill_bytes(&mut key)
+        .expect("operating system randomness unavailable");
+    key
+}
 
 struct TestReceiver {
     port: u16,
@@ -1223,19 +1233,20 @@ fn containment_proxy_discovery_identity_auth_decoy_and_restart() {
     assert!(!verify_script_endpoint_on(&state, 0));
     assert_eq!(rt.status()["blocked"], json!([]));
 
-    let nonce = "0123456789abcdef0123456789abcdef";
+    let nonce_owned = random_hex(16);
+    let nonce = nonce_owned.as_str();
     let (probed_port, proof1) = probe_control_socket(&state, nonce).unwrap();
     assert_eq!(probed_port, port1);
     assert!(verify_proxy_identity(port1, nonce, &proof1));
     // Wrong nonce or wrong proof fails.
-    assert!(!verify_proxy_identity(
-        port1,
-        "fedcba9876543210fedcba9876543210",
-        &proof1
-    ));
+    let mut other_nonce = random_hex(16);
+    while other_nonce == nonce {
+        other_nonce = random_hex(16);
+    }
+    assert!(!verify_proxy_identity(port1, &other_nonce, &proof1));
     assert!(!verify_proxy_identity(port1, nonce, &"0".repeat(64)));
     // Port binding prevents cross-port relay: same key on a different port yields a different proof.
-    let key = [0x42u8; 32];
+    let key = random_key();
     let p_a = compute_identity_proof(&key, 10001, nonce);
     let p_b = compute_identity_proof(&key, 10002, nonce);
     assert_ne!(p_a, p_b);
@@ -1444,9 +1455,12 @@ fn containment_proxy_discovery_identity_auth_decoy_and_restart() {
     assert!(log_text.contains("denied.example"), "{log_text}");
     assert!(!log_text.contains(&run_token));
     assert!(!log_text.contains(&proof1));
-    let dbg_id = format!("{:?}", ProxyIdentity::from_parts(port1, [0xab; 32]));
+    let secret_key = random_key();
+    let secret_hex = hex::encode(secret_key);
+    let dbg_id = format!("{:?}", ProxyIdentity::from_parts(port1, secret_key));
     assert!(dbg_id.contains("<redacted>"));
-    assert!(!dbg_id.contains("abab"));
+    assert!(!dbg_id.contains(&secret_hex[..8]));
+    assert!(!dbg_id.contains(&format!("{secret_key:?}")));
 
     // Decoy listener spoofing the old static banner or mismatched proof is rejected.
     let decoy = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1477,7 +1491,7 @@ fn containment_proxy_discovery_identity_auth_decoy_and_restart() {
     assert!(ControlServer::start(
         Arc::new(Guard::new(&bad_dir, false, vec![80, 443], None)),
         bad_dir.join("control.sock"),
-        ProxyIdentity::from_parts(12345, [0x11; 32]),
+        ProxyIdentity::from_parts(12345, random_key()),
         None,
     )
     .is_err());
@@ -1645,7 +1659,7 @@ fn wrapper_verifies_proxy_identity_rejects_decoy_and_recovers_after_restart() {
     let ctrl = ControlServer::start(
         ctrl_guard,
         state.join("control.sock"),
-        ProxyIdentity::from_parts(decoy_port, [0x99; 32]),
+        ProxyIdentity::from_parts(decoy_port, random_key()),
         None,
     )
     .unwrap();
@@ -1687,7 +1701,7 @@ fn wrapper_verifies_proxy_identity_rejects_decoy_and_recovers_after_restart() {
     let big_ctrl = ControlServer::start(
         Arc::new(Guard::new(&state, true, vec![receiver.port], None)),
         state.join("control.sock"),
-        ProxyIdentity::from_parts(big_p, [0x77; 32]),
+        ProxyIdentity::from_parts(big_p, random_key()),
         None,
     )
     .unwrap();
@@ -1722,7 +1736,8 @@ fn control_server_locking_shutdown_framing_and_runguard_auth() {
         .tempdir_in("/tmp")
         .unwrap();
     let root = fs::canonicalize(root_guard.path()).unwrap();
-    let nonce = "abcdef0123456789abcdef0123456789";
+    let nonce_owned = random_hex(16);
+    let nonce = nonce_owned.as_str();
 
     // Symlinked parent directory is rejected by ControlServer::start.
     let real_parent = root.join("real-parent");
@@ -1733,7 +1748,7 @@ fn control_server_locking_shutdown_framing_and_runguard_auth() {
     assert!(ControlServer::start(
         Arc::new(Guard::new(&real_parent, false, vec![443], None)),
         sym_parent.join("control.sock"),
-        ProxyIdentity::from_parts(12345, [0x22; 32]),
+        ProxyIdentity::from_parts(12345, random_key()),
         None,
     )
     .is_err());
@@ -1747,7 +1762,7 @@ fn control_server_locking_shutdown_framing_and_runguard_auth() {
     assert!(ControlServer::start(
         Arc::new(Guard::new(&reg_dir, false, vec![443], None)),
         reg_file.clone(),
-        ProxyIdentity::from_parts(12345, [0x22; 32]),
+        ProxyIdentity::from_parts(12345, random_key()),
         None,
     )
     .is_err());
@@ -1758,12 +1773,12 @@ fn control_server_locking_shutdown_framing_and_runguard_auth() {
     fs::create_dir(&state).unwrap();
     fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
     let guard1 = Arc::new(Guard::new(&state, true, vec![443], None));
-    let id1 = ProxyIdentity::from_parts(23456, [0x33; 32]);
+    let id1 = ProxyIdentity::from_parts(23456, random_key());
     let ctrl1 = ControlServer::start(guard1, state.join("control.sock"), id1, None).unwrap();
     let overlap_err = ControlServer::start(
         Arc::new(Guard::new(&state, true, vec![443], None)),
         state.join("control.sock"),
-        ProxyIdentity::from_parts(34567, [0x44; 32]),
+        ProxyIdentity::from_parts(34567, random_key()),
         None,
     )
     .err()
@@ -1792,7 +1807,7 @@ fn control_server_locking_shutdown_framing_and_runguard_auth() {
     let ctrl_del = ControlServer::start(
         Arc::new(Guard::new(&state, true, vec![443], None)),
         sock_path.clone(),
-        ProxyIdentity::from_parts(23457, [0x55; 32]),
+        ProxyIdentity::from_parts(23457, random_key()),
         None,
     )
     .unwrap();

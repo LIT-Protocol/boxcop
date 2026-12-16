@@ -119,7 +119,7 @@ struct NeedsYouItem: Identifiable {
     private var knownFixes = Set<String>()
     private var announcedEvents: Set<String>?
     private var announcedScriptBlocks: Set<String>?
-    private var announcedNetworkBlocks: Set<String>?
+    private var announcedNetworkBlocks: NetworkBlockNotificationState?
     private let scriptNotice = InterventionNotice()
     private let settingsHelper = SystemSettingsHelper()
     private lazy var reviewer = WorkflowReviewClient()
@@ -762,20 +762,48 @@ struct NeedsYouItem: Identifiable {
         }
         announcedEvents = seen.union(events.map(\.id))
     }
-    nonisolated static func nextNetworkBlockNotifications(blocked: [NetworkActivityEvent], seen: Set<String>?) -> (rows: [FeedEvent], seen: Set<String>) {
-        guard let seen else { return ([], Set(blocked.map(\.id.uuidString))) }
+    struct NetworkBlockNotificationState: Equatable, Sendable {
+        var seen: Set<String>
+        var seenDedicatedLog: Bool
+        var legacyWatermark: Date?
+    }
+    nonisolated static func nextNetworkBlockNotifications(
+        snapshot: NetworkActivitySnapshot,
+        state: NetworkBlockNotificationState?
+    ) -> (rows: [FeedEvent], state: NetworkBlockNotificationState) {
+        let blocked = snapshot.allBlockedEvents
+        let hasDedicatedLog = snapshot.blockedEvents != nil
+        let snapshotWatermark = ([snapshot.lastFlow] + snapshot.events.map { Optional($0.timestamp) }).compactMap { $0 }.max() ?? snapshot.startedAt
+        let allIDs = Set(blocked.map(\.id.uuidString))
+        guard var next = state else {
+            return ([], NetworkBlockNotificationState(seen: allIDs, seenDedicatedLog: hasDedicatedLog, legacyWatermark: hasDedicatedLog ? nil : snapshotWatermark))
+        }
+        let cutoff: Date?
+        if hasDedicatedLog && !next.seenDedicatedLog {
+            // Upgrading from a legacy extension exposes older backfilled blocks; notify only blocks newer than the last legacy poll.
+            cutoff = next.legacyWatermark
+            next.seenDedicatedLog = true
+            next.legacyWatermark = nil
+        } else {
+            cutoff = nil
+            if !hasDedicatedLog {
+                next.legacyWatermark = next.legacyWatermark.map { max($0, snapshotWatermark) } ?? snapshotWatermark
+            }
+        }
         // Retries to one host arrive in bursts; one notification per host per poll is enough.
         var hosts = Set<String>()
         var rows: [FeedEvent] = []
-        for event in blocked.reversed() where !seen.contains(event.id.uuidString) {
+        for event in blocked.reversed() where !next.seen.contains(event.id.uuidString) {
+            if let cutoff, event.timestamp <= cutoff { continue }
             if let row = FeedEvent(network: event), hosts.insert(event.threat?.hostname ?? "").inserted { rows.append(row) }
         }
-        return (rows, seen.union(blocked.map(\.id.uuidString)))
+        next.seen.formUnion(allIDs)
+        return (rows, next)
     }
     private func announceNetworkBlocks() {
         guard let snapshot = network.snapshot else { return }
-        let update = Self.nextNetworkBlockNotifications(blocked: snapshot.allBlockedEvents, seen: announcedNetworkBlocks)
-        announcedNetworkBlocks = update.seen
+        let update = Self.nextNetworkBlockNotifications(snapshot: snapshot, state: announcedNetworkBlocks)
+        announcedNetworkBlocks = update.state
         for row in update.rows { notify(row) }
     }
     private func notifyFindings(_ report: SoftwareInventoryReport) async {

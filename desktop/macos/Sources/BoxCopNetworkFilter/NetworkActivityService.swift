@@ -14,7 +14,7 @@ final class NetworkActivityService: @unchecked Sendable {
     private let blockedSlots = DispatchSemaphore(value: 64)
     private let ownerUID: uid_t
     private let journal: NetworkActivityJournal
-    private var blockedStore: NetworkBlockedEventStore?
+    private let blockedHistory: NetworkBlockedEventHistory
     private var blockedEventsError: String?
     private var summary = NetworkActivitySummary()
     private var summaryStore: NetworkSummaryStore?
@@ -76,28 +76,9 @@ final class NetworkActivityService: @unchecked Sendable {
         initialized = true
         let retained = try journal.events()
         recent = Array(retained.suffix(100))
-        let retainedBlocked = retained.filter { $0.threat != nil }
-        do {
-            let store = try NetworkBlockedEventStore(directory: Self.root)
-            let stored = try store.load()
-            let merged = NetworkBlockedEventStore.merge(stored: stored ?? [], recovered: retainedBlocked)
-            recentBlocked = merged.events
-            blockedStore = store
-            if merged.changed {
-                do {
-                    try store.save(merged.events)
-                    recentBlocked.removeAll { !store.retainedIDs.contains($0.id) }
-                } catch {
-                    failures &+= 1
-                    blockedEventsError = "Blocked events could not be saved. They may be lost on restart."
-                }
-            }
-        } catch {
-            // Leave an unreadable file untouched so evidence is preserved and the extension keeps running.
-            blockedStore = nil
-            recentBlocked = Array(retainedBlocked.suffix(NetworkBlockedEventStore.defaultCapacity))
-            blockedEventsError = "Previous blocked events could not be loaded. Blocked history starts with retained connections and may be lost on restart."
-        }
+        blockedHistory = NetworkBlockedEventHistory(directory: Self.root, recovered: retained)
+        recentBlocked = blockedHistory.events
+        blockedEventsError = blockedHistory.error
         do {
             summaryStore = try NetworkSummaryStore(directory: Self.root)
             summary = try summaryStore?.load() ?? NetworkActivitySummary()
@@ -140,17 +121,10 @@ final class NetworkActivityService: @unchecked Sendable {
             enriched.responsibleApp = appToken == processToken ? enriched.process : NetworkProcessInspection.inspect(appToken)
             do { try journal.append(enriched) }
             catch { lock.withLock { failures &+= 1 } }
-            var retainedBlockedIDs: Set<UUID>?
-            if isBlocked, let blockedStore {
-                do {
-                    try blockedStore.append(enriched)
-                    retainedBlockedIDs = blockedStore.retainedIDs
-                } catch {
-                    lock.withLock {
-                        failures &+= 1
-                        blockedEventsError = "Blocked events could not be saved. They may be lost on restart."
-                    }
-                }
+            var blockedSnapshot: ([NetworkActivityEvent], String?)?
+            if isBlocked {
+                blockedHistory.record(enriched)
+                blockedSnapshot = (blockedHistory.events, blockedHistory.error)
             }
             summary.record(enriched)
             if !checkpointPending {
@@ -166,13 +140,9 @@ final class NetworkActivityService: @unchecked Sendable {
             lock.withLock {
                 recent.append(enriched)
                 if recent.count > 100 { recent.removeFirst(recent.count - 100) }
-                if isBlocked && !recentBlocked.contains(where: { $0.id == enriched.id }) {
-                    recentBlocked.append(enriched)
-                    if let retainedBlockedIDs {
-                        recentBlocked.removeAll { !retainedBlockedIDs.contains($0.id) }
-                    } else if recentBlocked.count > NetworkBlockedEventStore.defaultCapacity {
-                        recentBlocked.removeFirst(recentBlocked.count - NetworkBlockedEventStore.defaultCapacity)
-                    }
+                if let blockedSnapshot {
+                    recentBlocked = blockedSnapshot.0
+                    blockedEventsError = blockedSnapshot.1
                 }
             }
         }

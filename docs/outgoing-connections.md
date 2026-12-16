@@ -139,10 +139,11 @@ and 4 MiB of retained ciphertext, compacted atomically at twice the limit) so
 ordinary allowed traffic and raw-journal rotation do not evict them from Events
 or across restarts. History survives app closure and extension restart. If
 `blocked-connections.jsonl` cannot be loaded or saved, threat blocking and the
-extension keep running, an unreadable file is left untouched, new blocks stay in
-memory for the session, and the app reports the error under Protections. On
-startup, any blocked flows still present in the retained connection journal and
-missing from `blocked-connections.jsonl` are merged back in. This is a bounded local history,
+extension keep running, an unreadable file is left untouched, unsaved blocks
+stay in memory for the session and are retried on the next block, and the app
+reports the error under Protections without counting it against raw
+connection-journal write failures. On startup, any blocked flows still present
+in the retained connection journal and missing from `blocked-connections.jsonl` are merged back in. This is a bounded local history,
 not a tamper-proof audit trail or a guarantee of crash durability.
 
 Under Protections, outbound control lists today's connections by app, with the

@@ -76,6 +76,7 @@ public final class NetworkBlockedEventStore {
     public var retainedIDs: Set<UUID> { ids }
     private let directory: URL
     private let encryption: JournalEncryption
+    private let replace: (URL, Data) throws -> Void
     private var file: URL { directory.appendingPathComponent(Self.filename) }
     private var entries: [(id: UUID, line: Data)] = []
     private var retainedBytes = 0
@@ -86,11 +87,18 @@ public final class NetworkBlockedEventStore {
     private var fileBytes = 0
     private var torn = false
 
-    public init(directory: URL, capacity: Int = defaultCapacity, maxBytes: Int = defaultMaxBytes, encryption: JournalEncryption? = nil) throws {
+    public convenience init(directory: URL, capacity: Int = defaultCapacity, maxBytes: Int = defaultMaxBytes, encryption: JournalEncryption? = nil) throws {
+        try self.init(directory: directory, capacity: capacity, maxBytes: maxBytes, encryption: encryption, replace: JournalEncryption.replacePrivate)
+    }
+
+    // Test injection stays internal: production always uses `JournalEncryption.replacePrivate`.
+    init(directory: URL, capacity: Int = defaultCapacity, maxBytes: Int = defaultMaxBytes, encryption: JournalEncryption? = nil,
+         replace: @escaping (URL, Data) throws -> Void) throws {
         self.directory = directory
         self.capacity = max(1, capacity)
         self.maxBytes = max(1024, maxBytes)
         self.encryption = encryption ?? JournalEncryption(purpose: "network")
+        self.replace = replace
         var info = stat()
         guard lstat(directory.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR,
               info.st_uid == geteuid(), info.st_mode & 0o077 == 0 else {
@@ -170,13 +178,14 @@ public final class NetworkBlockedEventStore {
 
     /// Atomically replaces the store with the given blocked events (oldest first), bounded by capacity and maxBytes.
     public func save(_ events: [NetworkActivityEvent]) throws {
+        if !loaded { _ = try load() }
         let existing = Dictionary(uniqueKeysWithValues: entries)
         let encoder = JSONEncoder()
         var nextEntries: [(id: UUID, line: Data)] = []
-        var nextIDs = Set<UUID>()
+        var seen = Set<UUID>()
         var nextBytes = 0
         for event in events where event.threat != nil {
-            guard nextIDs.insert(event.id).inserted else { continue }
+            guard seen.insert(event.id).inserted else { continue }
             let line: Data
             if let cached = existing[event.id] {
                 line = cached
@@ -190,14 +199,12 @@ public final class NetworkBlockedEventStore {
             nextBytes += line.count
         }
         while nextEntries.count > capacity || (!nextEntries.isEmpty && nextBytes > maxBytes) {
-            let removed = nextEntries.removeFirst()
-            nextBytes -= removed.line.count
-            nextIDs.remove(removed.id)
+            nextBytes -= nextEntries.removeFirst().line.count
         }
         try rewrite(nextEntries, totalBytes: nextBytes)
         entries = nextEntries
         retainedBytes = nextBytes
-        ids = nextIDs
+        ids = Set(nextEntries.map(\.id))
         loaded = true
     }
 
@@ -218,10 +225,21 @@ public final class NetworkBlockedEventStore {
         return (result, result.map(\.id) != trimmedBase.map(\.id))
     }
 
+    private func invalidateCache() {
+        entries = []; retainedBytes = 0; ids = []
+        loaded = false; fileExists = false; fileLines = 0; fileBytes = 0; torn = false
+    }
+
     private func rewrite(_ nextEntries: [(id: UUID, line: Data)], totalBytes: Int) throws {
         var payload = Data(capacity: totalBytes)
         for entry in nextEntries { payload.append(entry.line) }
-        try JournalEncryption.replacePrivate(file, data: payload)
+        do {
+            try replace(file, payload)
+        } catch {
+            // Replacement may have succeeded in rename before parent fsync failed; reload before mutating again.
+            invalidateCache()
+            throw error
+        }
         fileExists = true
         fileLines = nextEntries.count
         fileBytes = payload.count
@@ -244,5 +262,85 @@ public final class NetworkBlockedEventStore {
         do { try FileHandle(fileDescriptor: fd, closeOnDealloc: false).write(contentsOf: line) }
         catch { torn = true; throw error }
         return true
+    }
+}
+
+/// Serial caller only. Coordinates in-memory blocked network events with `NetworkBlockedEventStore`
+/// so transient save failures retain unsaved events for the session and retry flushing the full list.
+public final class NetworkBlockedEventHistory {
+    public static let loadErrorMessage = "Previous blocked events could not be loaded. Blocked history starts with retained connections and may be lost on restart."
+    public static let saveErrorMessage = "Blocked events could not be saved. They may be lost on restart."
+
+    public let capacity: Int
+    public private(set) var events: [NetworkActivityEvent]
+    public private(set) var error: String?
+    private let store: NetworkBlockedEventStore?
+    private var needsSync = false
+
+    public convenience init(directory: URL, recovered: [NetworkActivityEvent],
+                            capacity: Int = NetworkBlockedEventStore.defaultCapacity,
+                            maxBytes: Int = NetworkBlockedEventStore.defaultMaxBytes,
+                            encryption: JournalEncryption? = nil) {
+        self.init(capacity: capacity, recovered: recovered) {
+            try NetworkBlockedEventStore(directory: directory, capacity: capacity, maxBytes: maxBytes, encryption: encryption)
+        }
+    }
+
+    init(capacity: Int = NetworkBlockedEventStore.defaultCapacity, recovered: [NetworkActivityEvent],
+         makeStore: () throws -> NetworkBlockedEventStore) {
+        self.capacity = max(1, capacity)
+        do {
+            let opened = try makeStore()
+            let stored = try opened.load()
+            let merged = NetworkBlockedEventStore.merge(stored: stored ?? [], recovered: recovered, capacity: opened.capacity)
+            var current = merged.events
+            store = opened
+            if merged.changed {
+                do {
+                    try opened.save(current)
+                    current.removeAll { !opened.retainedIDs.contains($0.id) }
+                } catch {
+                    needsSync = true
+                    self.error = Self.saveErrorMessage
+                }
+            }
+            events = current
+        } catch {
+            // Leave an unreadable file untouched so evidence is preserved and the extension keeps running.
+            store = nil
+            events = NetworkBlockedEventStore.merge(stored: [], recovered: recovered, capacity: self.capacity).events
+            self.error = Self.loadErrorMessage
+        }
+    }
+
+    public func record(_ event: NetworkActivityEvent) {
+        guard event.threat != nil else { return }
+        if !events.contains(where: { $0.id == event.id }) {
+            events.append(event)
+            if events.count > capacity {
+                events.removeFirst(events.count - capacity)
+            }
+        }
+        guard let store else { return }
+        do {
+            if needsSync {
+                try store.save(events)
+                needsSync = false
+                let droppedNew = !store.retainedIDs.contains(event.id)
+                events.removeAll { !store.retainedIDs.contains($0.id) }
+                error = droppedNew ? Self.saveErrorMessage : nil
+            } else {
+                let added = try store.append(event)
+                events.removeAll { !store.retainedIDs.contains($0.id) }
+                if added { error = nil }
+            }
+        } catch {
+            if (error as? CocoaError)?.code == .fileWriteOutOfSpace {
+                events.removeAll { $0.id == event.id }
+            } else {
+                needsSync = true
+            }
+            self.error = Self.saveErrorMessage
+        }
     }
 }

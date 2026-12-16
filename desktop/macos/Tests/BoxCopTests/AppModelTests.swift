@@ -197,13 +197,55 @@ final class AppModelTests: XCTestCase {
         XCTAssertEqual(model.events.filter { $0.layer == .outboundControl }.map(\.id), ["network:" + legacy.id.uuidString])
 
         // First poll seeds seen history without notifying; subsequent polls notify once per host in chronological order.
-        let initial = AppModel.nextNetworkBlockNotifications(blocked: [legacy, evicted], seen: nil)
+        func makeSnapshot(events: [NetworkActivityEvent], blockedEvents: [NetworkActivityEvent]?, lastFlow: Date?) -> NetworkActivitySnapshot {
+            NetworkActivitySnapshot(events: events, observed: 500, dropped: 0, writeFailures: 0,
+                                    lastFlow: lastFlow, startedAt: now.addingTimeInterval(-3600),
+                                    retentionBytes: 8 * 1024 * 1024, blocked: 1, blockedEvents: blockedEvents)
+        }
+        let initial = AppModel.nextNetworkBlockNotifications(
+            snapshot: makeSnapshot(events: [allowed], blockedEvents: [legacy, evicted], lastFlow: now), state: nil)
         XCTAssertTrue(initial.rows.isEmpty)
+        XCTAssertTrue(initial.state.seenDedicatedLog)
         let freshA = makeBlocked("burst.example", offset: 1)
         let freshADup = makeBlocked("burst.example", offset: 2)
         let freshB = makeBlocked("other.example", offset: 3)
-        let next = AppModel.nextNetworkBlockNotifications(blocked: [freshB, freshADup, freshA, legacy, evicted], seen: initial.seen)
+        let next = AppModel.nextNetworkBlockNotifications(
+            snapshot: makeSnapshot(events: [allowed], blockedEvents: [freshB, freshADup, freshA, legacy, evicted], lastFlow: now.addingTimeInterval(3)),
+            state: initial.state)
         XCTAssertEqual(next.rows.map(\.id), ["network:" + freshA.id.uuidString, "network:" + freshB.id.uuidString])
-        XCTAssertTrue(AppModel.nextNetworkBlockNotifications(blocked: [freshB, freshADup, freshA, legacy, evicted], seen: next.seen).rows.isEmpty)
+        XCTAssertTrue(AppModel.nextNetworkBlockNotifications(
+            snapshot: makeSnapshot(events: [allowed], blockedEvents: [freshB, freshADup, freshA, legacy, evicted], lastFlow: now.addingTimeInterval(4)),
+            state: next.state).rows.isEmpty)
+
+        // Upgrading from a legacy extension (`blockedEvents == nil`) suppresses backfilled history at or before
+        // the last legacy poll watermark while still notifying for newer blocks (even for the same hostname).
+        let legacyPoll1 = AppModel.nextNetworkBlockNotifications(
+            snapshot: makeSnapshot(events: [allowed], blockedEvents: nil, lastFlow: now.addingTimeInterval(10)), state: nil)
+        XCTAssertTrue(legacyPoll1.rows.isEmpty)
+        XCTAssertFalse(legacyPoll1.state.seenDedicatedLog)
+        let liveLegacy = makeBlocked("live-legacy.example", offset: 14)
+        let legacyPoll2 = AppModel.nextNetworkBlockNotifications(
+            snapshot: makeSnapshot(events: [liveLegacy, allowed], blockedEvents: nil, lastFlow: now.addingTimeInterval(15)),
+            state: legacyPoll1.state)
+        XCTAssertEqual(legacyPoll2.rows.map(\.id), ["network:" + liveLegacy.id.uuidString])
+
+        let oldBefore = makeBlocked("ancient.example", offset: -500)
+        let oldSameHost = makeBlocked("repeat.example", offset: -200)
+        let oldAtWatermark = makeBlocked("edge.example", offset: 15)
+        let newOther = makeBlocked("post-upgrade.example", offset: 17)
+        let newSameHost = makeBlocked("repeat.example", offset: 18)
+        let upgraded = AppModel.nextNetworkBlockNotifications(
+            snapshot: makeSnapshot(events: [allowed],
+                                   blockedEvents: [newSameHost, newOther, oldAtWatermark, liveLegacy, oldSameHost, oldBefore],
+                                   lastFlow: now.addingTimeInterval(19)),
+            state: legacyPoll2.state)
+        XCTAssertEqual(upgraded.rows.map(\.id), ["network:" + newOther.id.uuidString, "network:" + newSameHost.id.uuidString])
+        XCTAssertTrue(upgraded.state.seenDedicatedLog)
+        XCTAssertNil(upgraded.state.legacyWatermark)
+        XCTAssertTrue(AppModel.nextNetworkBlockNotifications(
+            snapshot: makeSnapshot(events: [allowed],
+                                   blockedEvents: [newSameHost, newOther, oldAtWatermark, liveLegacy, oldSameHost, oldBefore],
+                                   lastFlow: now.addingTimeInterval(20)),
+            state: upgraded.state).rows.isEmpty)
     }
 }

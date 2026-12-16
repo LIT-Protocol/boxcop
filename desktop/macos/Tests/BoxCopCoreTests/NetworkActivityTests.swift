@@ -251,4 +251,99 @@ final class NetworkActivityTests: XCTestCase {
         let exported = try String(contentsOf: out.appendingPathComponent(NetworkBlockedEventStore.filename))
         XCTAssertTrue(exported.contains("export-me.example"))
     }
+    func testBlockedStoreSaveExcludesOversizedFromRetainedIDs() throws {
+        let dir = try directory()
+        let store = try NetworkBlockedEventStore(directory: dir, capacity: 10, maxBytes: 2048, encryption: try journalTestCipher(purpose: "network"))
+        let small = blockedEvent("small.example")
+        let oversized = blockedEvent("oversized.example", address: String(repeating: "x", count: 3000))
+        try store.save([small, oversized])
+        XCTAssertEqual(store.retainedIDs, Set([small.id]))
+        let reloaded = try XCTUnwrap(NetworkBlockedEventStore(directory: dir, capacity: 10, maxBytes: 2048, encryption: try journalTestCipher(purpose: "network")).load())
+        XCTAssertEqual(reloaded.map(\.id), [small.id])
+        XCTAssertThrowsError(try store.append(oversized))
+    }
+    func testBlockedStoreInvalidatesCacheAfterPostRenameFailure() throws {
+        let dir = try directory(), file = dir.appendingPathComponent(NetworkBlockedEventStore.filename)
+        var replaceCalls = 0
+        var failAfterRenameOnCall: Int?
+        let store = try NetworkBlockedEventStore(directory: dir, capacity: 3, encryption: try journalTestCipher(purpose: "network")) { url, data in
+            replaceCalls += 1
+            try JournalEncryption.replacePrivate(url, data: data)
+            if replaceCalls == failAfterRenameOnCall {
+                throw CocoaError(.fileWriteUnknown)
+            }
+        }
+        let events = (0..<8).map { blockedEvent("post-rename-\($0).example") }
+        // Call 1 creates the file (`events[0]`), then 5 incremental appends reach `capacity * 2 == 6` lines.
+        for item in events.prefix(6) { try store.append(item) }
+        XCTAssertEqual(replaceCalls, 1)
+        // Appending `events[6]` compacts to `[4, 5, 6]`, renames it into place, then simulates parent-fsync failure.
+        failAfterRenameOnCall = 2
+        XCTAssertThrowsError(try store.append(events[6]))
+        XCTAssertTrue(store.retainedIDs.isEmpty)
+        XCTAssertEqual(try Data(contentsOf: file).split(separator: 10).count, 3)
+
+        // The next append must reload `[4, 5, 6]` from disk instead of reusing stale pre-compaction cache state.
+        failAfterRenameOnCall = nil
+        try store.append(events[7])
+        XCTAssertEqual(replaceCalls, 2)
+        XCTAssertEqual(try Data(contentsOf: file).split(separator: 10).count, 4)
+        let reloaded = try XCTUnwrap(NetworkBlockedEventStore(directory: dir, capacity: 3, encryption: try journalTestCipher(purpose: "network")).load())
+        XCTAssertEqual(reloaded.map(\.id), [events[5].id, events[6].id, events[7].id])
+        XCTAssertEqual(store.retainedIDs, Set(reloaded.map(\.id)))
+    }
+    func testBlockedHistoryRetainsUnsavedEventsAcrossBackfillAndAppendFailures() throws {
+        // 1. Startup backfill save fails (before writing), then a later block flushes the full list.
+        let dir1 = try directory()
+        let base = Date(timeIntervalSince1970: 1_800_000_000)
+        let b1 = blockedEvent("b1.example", at: base.addingTimeInterval(1))
+        let b2 = blockedEvent("b2.example", at: base.addingTimeInterval(2))
+        let b3 = blockedEvent("b3.example", at: base.addingTimeInterval(3))
+        var shouldFailReplace = true
+        let history1 = NetworkBlockedEventHistory(recovered: [b1, b2]) {
+            try NetworkBlockedEventStore(directory: dir1, encryption: try journalTestCipher(purpose: "network")) { url, data in
+                if shouldFailReplace { throw CocoaError(.fileWriteUnknown) }
+                try JournalEncryption.replacePrivate(url, data: data)
+            }
+        }
+        XCTAssertEqual(history1.events.map(\.id), [b1.id, b2.id])
+        XCTAssertEqual(history1.error, NetworkBlockedEventHistory.saveErrorMessage)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: dir1.appendingPathComponent(NetworkBlockedEventStore.filename).path))
+
+        shouldFailReplace = false
+        history1.record(b3)
+        XCTAssertEqual(history1.events.map(\.id), [b1.id, b2.id, b3.id])
+        XCTAssertNil(history1.error)
+        let restored1 = try XCTUnwrap(NetworkBlockedEventStore(directory: dir1, encryption: try journalTestCipher(purpose: "network")).load())
+        XCTAssertEqual(restored1.map(\.id), [b1.id, b2.id, b3.id])
+
+        // 2. Transient append failure keeps the unsaved row in memory and flushes it on the next block.
+        let dir2 = try directory(), file2 = dir2.appendingPathComponent(NetworkBlockedEventStore.filename)
+        let history2 = NetworkBlockedEventHistory(directory: dir2, recovered: [], encryption: try journalTestCipher(purpose: "network"))
+        history2.record(b1)
+        XCTAssertNil(history2.error)
+        try FileManager.default.setAttributes([.posixPermissions: 0o640], ofItemAtPath: file2.path)
+        history2.record(b2)
+        XCTAssertEqual(history2.events.map(\.id), [b1.id, b2.id])
+        XCTAssertEqual(history2.error, NetworkBlockedEventHistory.saveErrorMessage)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file2.path)
+        history2.record(b3)
+        XCTAssertEqual(history2.events.map(\.id), [b1.id, b2.id, b3.id])
+        XCTAssertNil(history2.error)
+        let restored2 = try XCTUnwrap(NetworkBlockedEventStore(directory: dir2, encryption: try journalTestCipher(purpose: "network")).load())
+        XCTAssertEqual(restored2.map(\.id), [b1.id, b2.id, b3.id])
+
+        // 3. Unreadable file on startup stays untouched while session history keeps working in memory.
+        let dir3 = try directory(), file3 = dir3.appendingPathComponent(NetworkBlockedEventStore.filename)
+        let corrupt = Data("not-encrypted\n".utf8)
+        try corrupt.write(to: file3)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file3.path)
+        let history3 = NetworkBlockedEventHistory(directory: dir3, recovered: [b1], encryption: try journalTestCipher(purpose: "network"))
+        XCTAssertEqual(history3.events.map(\.id), [b1.id])
+        XCTAssertEqual(history3.error, NetworkBlockedEventHistory.loadErrorMessage)
+        history3.record(b2)
+        XCTAssertEqual(history3.events.map(\.id), [b1.id, b2.id])
+        XCTAssertEqual(history3.error, NetworkBlockedEventHistory.loadErrorMessage)
+        XCTAssertEqual(try Data(contentsOf: file3), corrupt)
+    }
 }

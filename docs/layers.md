@@ -213,8 +213,9 @@ and file, so a retried `git`, `ssh` or `gh` is covered.
 **Limits.** Off by default under Protections (not in onboarding, Overview,
 Events, or `BoxCop --status`); requires the signed release build, Full Disk
 Access for **BoxCop Network Filter**, and an agent restart. The
-rename/link/clone/copyfile/exchangedata hooks and the wider credential list are
-unit-tested and compiled but not yet validated against a live signed extension.
+rename, link, clone and exchangedata hooks and the wider credential list were
+validated in the lab VM in December 2026 with a synthetic Cursor probe; the
+copyfile hook is unit-tested only.
 Does not cover environment variables, Keychain or `ssh-agent` APIs, inherited
 file descriptors, or `~/.npmrc` (left readable so npm keeps BoxCop's routing).
 Uses an unmuted serial ES callback across system file opens, and signed VM

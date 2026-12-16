@@ -119,8 +119,9 @@ BoxCop does **not** claim to stop:
    passes the install gate, though its npm install scripts are still contained
    by Layer 2.
 5. **Credential access outside file authorization events.** Credential
-   protection hooks open, rename, link, clone, copyfile and exchangedata (the
-   last five are not yet validated against a live signed extension). It does not
+   protection hooks open, rename, link, clone, copyfile and exchangedata (rename,
+   link, clone and exchangedata were validated against a live signed extension
+   in December 2026; copyfile could not be produced). It does not
    intercept already-open inherited file descriptors, `~/.npmrc`,
    environment variables (`AWS_SECRET_ACCESS_KEY`, `GITHUB_TOKEN`), `ssh-agent`
    sockets, or macOS Keychain APIs. See [credential-protection.md](credential-protection.md).

@@ -82,8 +82,8 @@ Each fix has a regression test unless noted.
 
 A follow-up review in mid-December 2026 found two interactions between layers
 and closed several of the open findings below. Each fix has unit or integration
-tests; the Endpoint Security changes have not yet run in a live signed
-extension.
+tests. The Endpoint Security changes then ran in a signed extension in the lab
+VM on 2026-12-16 (see [credential-protection.md](credential-protection.md)).
 
 | Severity | Finding | Fix |
 | --- | --- | --- |

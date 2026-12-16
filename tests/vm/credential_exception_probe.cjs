@@ -14,12 +14,12 @@ const target = path.join(cache, `boxcop-exception-${id}.json`);
 const other = path.join(cache, `boxcop-other-${id}.json`);
 for (const file of [target,other]) fs.writeFileSync(file, 'SYNTHETIC BOXCop fixture\n', {flag:'wx',mode:0o600});
 const start = process.hrtime.bigint();
-let firstAllowed = null, deniedBefore = false, expired = false, childDenied = null, otherDenied = null;
+let firstAllowed = null, deniedBefore = false, expired = false, childDenied = null, otherDenied = null, sameExecutableAllowed = null;
 function reads(file) {try { fs.readFileSync(file); return true; } catch(e) { if(['EACCES','EPERM'].includes(e.code)) return false; throw e; }}
 function finish() {
  clearInterval(timer);
- const result = {deniedBefore, firstAllowedSeconds:firstAllowed, expired, childDenied, otherDenied,
-   passed:deniedBefore && firstAllowed !== null && expired && childDenied === true && otherDenied === true};
+ const result = {deniedBefore, firstAllowedSeconds:firstAllowed, expired, childDenied, otherDenied, sameExecutableAllowed,
+   passed:deniedBefore && firstAllowed !== null && expired && childDenied === true && otherDenied === true && sameExecutableAllowed === true};
  fs.writeFileSync(path.join(directory,'result.json'), JSON.stringify(result,null,2));
  for(const file of [target,other]) fs.unlinkSync(file);
 }
@@ -32,6 +32,9 @@ const timer = setInterval(() => {
   const child = cp.spawnSync('/bin/cat',[target],{encoding:'utf8'});
   childDenied = child.status !== 0 && /Operation not permitted|Permission denied/.test(child.stderr);
   otherDenied = !reads(other);
+  // The exception is for the executable, so a second process of it may read the same file.
+  const twin = cp.spawnSync(process.execPath, ['-e', 'require("fs").readFileSync(process.argv[1])', target], {encoding:'utf8', env:Object.assign({}, process.env, {ELECTRON_RUN_AS_NODE:'1'})});
+  sameExecutableAllowed = twin.status === 0;
  }
  if(firstAllowed !== null && !allowed && elapsed-firstAllowed >= 298) expired = true;
  fs.appendFileSync(path.join(directory,'samples.jsonl'),JSON.stringify({elapsed,allowed})+'\n');

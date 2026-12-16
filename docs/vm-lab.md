@@ -266,3 +266,26 @@ runtime from this build in a temporary folder:
 Still not shown: the app displaying a model explanation on an event with a real
 model (the mapping is unit-tested only), smart triage running inside the 8 GB guest,
 and Claude Code or Codex driven live.
+
+### Third run: containment and credential changes
+
+Recorded on 2026-12-16 in the same VM with the signed and notarized build of commit
+`e256ca7` (build 1797453628), installed over 1.1.1. The extension was replaced
+without a new approval. The report is
+[evidence/vm-acceptance-2026-12-16.json](evidence/vm-acceptance-2026-12-16.json):
+26 checks passed and 5 failed. **The guest had no internet access during this run**
+(the host did not forward its traffic), and the five failures are exactly the checks
+that need the real npm registry, PyPI or example.com. They are unverified in this
+run, not product failures.
+
+| Change | What was checked | Result |
+| --- | --- | --- |
+| Install scripts write only to an allowlist | A dependency's postinstall wrote inside its own folder and could not create a file in the home folder, or edit `~/.zshrc` or `~/.npmrc`. | Pass |
+| Install scripts cannot read credentials or tokens | The same script could not read a fake key in `~/.ssh`, did not see `NPM_TOKEN`, and kept an ordinary variable. | Pass |
+| Nested npm keeps BoxCop's registry | `npm config get registry` inside the script, without npm's exported value, returned the BoxCop address. | Pass |
+| `--contain` removes tokens | A contained command could not write `~/.zshrc`, read the fake key, reach example.com or see `NPM_TOKEN`. | Pass |
+| Threat list matches subdomains | With names pointed at a receiver in the guest, a listed host and a subdomain of it were both blocked; an unlisted name got through. 125,923 hosts loaded. | Pass |
+| Install gate against the real registry, PyPI download, allowlisted host | Needs internet. | Not verified |
+
+The credential protection run from the same build is in
+[credential-protection.md](credential-protection.md).

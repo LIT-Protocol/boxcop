@@ -5,9 +5,9 @@ selected credentials by recognized signed agents and tracked descendants, and
 (since December 2026) deny those processes cloning, renaming, hard-linking,
 kernel-copying or exchanging the same files. Read-open denial passed signed,
 notarized VM enforcement tests on macOS 14.6.1 with SIP enabled (November 2026).
-**The December 2026 changes (the copy/link events, the wider credential list and
-the per-executable exception) are unit-tested and compiled but have not yet been
-validated against a live signed extension.** Existing installed builds do not
+The December 2026 changes (the copy/link events, the wider credential list and
+the per-executable exception) passed the same kind of run on 2026-12-16, except
+the copyfile event, which could not be produced. Existing installed builds do not
 gain any of this automatically. See the recorded scope below.
 
 ## Setup
@@ -224,16 +224,33 @@ These tests cover the new credential boundary and network regression, not all si
 existing product layers. The VM's install gate reported `needs_setup` (its local
 listener was not answering); no passing install-gate claim is made. Replacement
 races, every agent UI, uninstallation and sustained event/deadline stress remain
-additional acceptance work. Subsequent extension changes (the December 2026
-fast-path and socket-handling refactors, the five copy/link events, the wider
-credential list, removal of `~/.npmrc`, and per-executable exceptions) passed
-unit tests (`swift test`) but have not yet been re-run through the signed VM
-acceptance harness. In particular, nothing yet confirms on a live system that ES
-delivers the copy/link events with the source paths assumed here, or that the
-new responses meet ES deadlines under load. The existing exception probe
-(`credential_exception_probe.cjs`) still applies: its child is `/bin/cat`, a
-different executable from the approved Cursor process, so it must stay denied. It
-does not yet check that a second Cursor process is now allowed.
+additional acceptance work.
+
+## Recorded VM acceptance (2026-12-16)
+
+[Machine-readable evidence](evidence/credential-protection-2026-12-16.json) records
+the signed and notarized build of commit `e256ca7` (build 1797453628) in the same
+VM (macOS 14.6.1, SIP enabled). It replaced the installed extension without a new
+approval. With protection active, `credential_acceptance.py --expected deny`
+passed 46 checks and skipped 3, with zero response failures and zero unresolved
+paths after 846 blocked actions.
+
+| What changed in December | What was checked, as a descendant of the signed Cursor executable | Result |
+| --- | --- | --- |
+| Copy and link events | `cp -c`, `mv`, `ln`, `cp`, and direct `clonefile` and `exchangedata` calls on a synthetic AWS SSO token each failed with "Operation not permitted", left the source in place and copied nothing. `mv` and `cp -cR` of the Google Cloud `legacy_credentials` folder failed the same way. The same commands on an ordinary file succeeded, and an unrelated process could link and rename the token. The service reported the blocks as `rename`, `link`, `clone`, `exchangedata` and `open`. | Pass |
+| Wider credential list | Reads of synthetic `gh` `hosts.yml`, `.kube/config`, `.docker/config.json`, `.git-credentials` and an SSH key with an unconventional name were denied. | Pass |
+| Credential folder that is a link | A key inside `~/.gnupg/private-keys-v1.d`, made a link to another folder, was denied. | Pass |
+| `~/.npmrc` no longer denied | The agent could read `~/.npmrc`, and its `npm config get registry` and `npm config get script-shell` returned BoxCop's values. | Pass |
+| Per-executable exception | After **Allow for 5 minutes** on a block, the same Cursor process and a second Cursor process could read that file; `/bin/cat` and a different file stayed denied; the read was denied again 300 seconds later. | Pass, by hand |
+| copyfile event | The raw `copyfile` system call returns `EINVAL` for any file on this macOS and file system, so the event was never produced. | Not shown |
+
+One defect was seen. The first approval after the build was installed showed "The
+extension did not answer." in the app although the exception took effect; a second
+approval was answered normally. The extension checks the app's signature before a
+change, and the app stops waiting after two seconds.
+
+Still not covered: pause and resume, Full Disk Access revocation, upgrade races,
+sustained deadline stress, and any agent other than the synthetic Cursor probe.
 
 ## Broader signed VM acceptance checklist
 

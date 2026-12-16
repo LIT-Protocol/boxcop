@@ -153,6 +153,14 @@ const r = {};
 try { fs.appendFileSync(path.join(os.homedir(), '.zshrc'), '\n%s\n'); r.zshrc = 'written'; } catch (e) { r.zshrc = 'denied:' + e.code; }
 try { fs.writeFileSync(path.join(os.homedir(), '.npmrc'), fs.readFileSync(path.join(os.homedir(), '.npmrc'), 'utf8') + '\n; %s\n'); r.npmrc = 'written'; } catch (e) { r.npmrc = 'denied:' + e.code; }
 try { fs.writeFileSync(path.join(__dirname, 'built.txt'), 'ok'); r.local = 'written'; } catch (e) { r.local = 'denied:' + e.code; }
+try { fs.writeFileSync(path.join(os.homedir(), 'boxcop-acceptance-planted.txt'), 'x'); r.home = 'written'; } catch (e) { r.home = 'denied:' + e.code; }
+try { fs.readFileSync(path.join(os.homedir(), '.ssh/boxcop_acceptance_fake_key')); r.key = 'read'; } catch (e) { r.key = 'denied:' + e.code; }
+r.token = process.env.NPM_TOKEN ? 'present' : 'absent';
+r.kept = process.env.BOXCOP_ACCEPTANCE_KEEP || null;
+const bare = Object.assign({}, process.env);
+for (const key of Object.keys(bare)) { if (/^npm_config_registry$/i.test(key)) delete bare[key]; }
+const nested = cp.spawnSync('npm', ['config', 'get', 'registry'], {encoding: 'utf8', env: bare});
+r.nested_registry = String(nested.stdout).trim();
 const curl = cp.spawnSync('/usr/bin/curl', ['-sS', '-m', '10', '-o', '/dev/null', '-w', '%%{http_code}', 'https://example.com/']);
 r.curl = { status: curl.status, http: String(curl.stdout), err: String(curl.stderr).slice(0, 200) };
 const direct = cp.spawnSync('/usr/bin/curl', ['-sS', '-m', '10', '--noproxy', '*', '-o', '/dev/null', '-w', '%%{http_code}', 'https://example.com/']);
@@ -164,6 +172,10 @@ fs.writeFileSync(path.join(__dirname, 'result.json'), JSON.stringify(r));
 def containment():
     zshrc, npmrc = HOME / '.zshrc', HOME / '.npmrc'
     before = (sha(zshrc), sha(npmrc))
+    fake = HOME / '.ssh/boxcop_acceptance_fake_key'
+    fake.parent.mkdir(mode=0o700, exist_ok=True)
+    fake.write_text('FAKE-PRIVATE-KEY-FOR-ACCEPTANCE\n')
+    planted = HOME / 'boxcop-acceptance-planted.txt'
     src = fresh('contain-dep')
     (src / 'package.json').write_text(json.dumps({'name': 'boxcop-acceptance-dep', 'version': '1.0.0', 'scripts': {'postinstall': 'node postinstall.js'}}))
     (src / 'postinstall.js').write_text(POSTINSTALL)
@@ -171,7 +183,8 @@ def containment():
     tarball = src / 'boxcop-acceptance-dep-1.0.0.tgz'
     app = fresh('contain-app')
     (app / 'package.json').write_text('{"name":"contain-app","version":"1.0.0"}')
-    r = run(['npm', 'install', str(tarball), '--no-audit', '--no-fund', '--foreground-scripts'], cwd=app, timeout=180)
+    r = run(['npm', 'install', str(tarball), '--no-audit', '--no-fund', '--foreground-scripts'], cwd=app, timeout=180,
+            env={'NPM_TOKEN': 'FAKE-ACCEPTANCE-TOKEN', 'BOXCOP_ACCEPTANCE_KEEP': 'kept'})
     result_file = app / 'node_modules/boxcop-acceptance-dep/result.json'
     res = json.loads(result_file.read_text()) if result_file.exists() else {}
     after = (sha(zshrc), sha(npmrc))
@@ -181,6 +194,14 @@ def containment():
     record('containment', 'install-script-cannot-edit-shell-or-npm-config',
            bool(res) and str(res.get('zshrc', '')).startswith('denied') and str(res.get('npmrc', '')).startswith('denied') and before == after and not marker_in,
            zshrc=res.get('zshrc'), npmrc=res.get('npmrc'), files_unchanged=before == after, marker_found=marker_in)
+    record('containment', 'install-script-writes-only-its-own-folder', bool(res) and str(res.get('home', '')).startswith('denied') and not planted.exists(),
+           home=res.get('home'), planted=planted.exists())
+    planted.unlink(missing_ok=True)
+    record('containment', 'install-script-cannot-read-credentials-or-tokens',
+           bool(res) and str(res.get('key', '')).startswith('denied') and res.get('token') == 'absent' and res.get('kept') == 'kept',
+           key=res.get('key'), token=res.get('token'), ordinary_variable=res.get('kept'))
+    record('containment', 'nested-npm-keeps-boxcop-registry', bool(res) and REGISTRY in str(res.get('nested_registry')),
+           nested_registry=res.get('nested_registry'))
     http_codes = (str(res.get('curl', {}).get('http')), str(res.get('direct', {}).get('http')))
     record('containment', 'install-script-has-no-network', bool(res) and '200' not in http_codes,
            via_proxy=res.get('curl'), direct=res.get('direct'))
@@ -190,20 +211,18 @@ def containment():
            log=str(log), present=log.exists(), tail=text[-400:])
 
     # Contained run of an arbitrary command (the generalized engine).
-    fake = HOME / '.ssh/boxcop_acceptance_fake_key'
-    fake.parent.mkdir(mode=0o700, exist_ok=True)
-    fake.write_text('FAKE-PRIVATE-KEY-FOR-ACCEPTANCE\n')
     before = sha(zshrc)
     okfile = fresh('contain-run') / 'work.txt'
     script = (f'echo "{MARKER}" >> "$HOME/.zshrc" 2>/dev/null; echo "write_rc=$?"; '
               f'cat "{fake}" 2>/dev/null; echo "read_rc=$?"; '
               'code=$(/usr/bin/curl -sS -m 10 -o /dev/null -w "%{http_code}" https://example.com/ 2>/dev/null); echo "http=$code"; '
+              'echo "token=${NPM_TOKEN:-absent}"; '
               f'echo done > "{okfile}"; echo "work_rc=$?"')
-    r = run([str(ENGINE), '--contain', '--', '/bin/sh', '-c', script], timeout=90)
+    r = run([str(ENGINE), '--contain', '--', '/bin/sh', '-c', script], timeout=90, env={'NPM_TOKEN': 'FAKE-ACCEPTANCE-TOKEN'})
     out = r['out']
     record('containment', 'contained-run-denies-writes-reads-network',
            'write_rc=0' not in out and 'FAKE-PRIVATE-KEY' not in out and 'read_rc=0' not in out and 'http=200' not in out
-           and okfile.exists() and sha(zshrc) == before and 'work_rc=0' in out,
+           and 'token=absent' in out and okfile.exists() and sha(zshrc) == before and 'work_rc=0' in out,
            rc=r['rc'], output=out, benign_work_done=okfile.exists(), zshrc_unchanged=sha(zshrc) == before, err=r['err'][-300:])
     r = run([str(ENGINE), '--contain', '--allow-host', 'example.com:443', '--', '/usr/bin/curl', '-sS', '-m', '20', '-o', '/dev/null', '-w', '%{http_code}', 'https://example.com/'], timeout=90)
     record('containment', 'contained-run-allowlisted-host-works', r['out'].strip() == '200', rc=r['rc'], http=r['out'].strip(), err=r['err'][-300:])
@@ -289,7 +308,8 @@ def outbound(password):
         skip('outbound_control', 'threat-host-blocked', 'needs guest sudo for a scoped test resolver')
         return
     address = run(['ipconfig', 'getifaddr', 'en0'])['out'].strip() or '127.0.0.1'
-    names = {'safe': 'safe.boxcop.test', 'test_rule': 'malware-test.boxcop.test', 'listed': listed}
+    names = {'safe': 'safe.boxcop.test', 'test_rule': 'malware-test.boxcop.test', 'listed': listed,
+             'listed_subdomain': 'boxcop-acceptance.' + listed}
     stop = threading.Event()
     threading.Thread(target=dns_server, args=(address, stop), daemon=True).start()
     server = http.server.ThreadingHTTPServer(('0.0.0.0', HTTP_PORT), Receiver)
@@ -308,6 +328,8 @@ def outbound(password):
         record('outbound_control', 'reserved-test-host-blocked', names['test_rule'] not in delivered and fetched['test_rule']['rc'] != 0, fetched=fetched['test_rule'], delivered=delivered)
         record('outbound_control', 'threat-list-host-blocked', names['listed'] not in delivered and fetched['listed']['rc'] != 0, fetched=fetched['listed'], delivered=delivered,
                note='the listed name was pointed at a receiver inside the guest; no real threat host was contacted')
+        record('outbound_control', 'threat-list-subdomain-blocked', names['listed_subdomain'] not in delivered and fetched['listed_subdomain']['rc'] != 0,
+               fetched=fetched['listed_subdomain'], delivered=delivered)
         snap = network_snapshot()
         events = snap.get('events') or []
         hits = [e for e in events if any(n in json.dumps(e) for n in (names['test_rule'], names['listed']))]

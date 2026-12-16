@@ -168,8 +168,8 @@
           </tr>
           <tr>
             <th scope="row">2. Containment</th>
-            <td data-label="Built today">npm dependency install scripts run under <code>sandbox-exec</code> with a loopback allowlist proxy (TLS SNI + HTTP Host verification) and persistence-path write denials. One-off CLI mode via <code>boxcop-engine --contain</code>.</td>
-            <td data-label="Current limits">Automatic containment covers npm install scripts at install time only (not pnpm, Yarn, Bun, Python, or MCP servers yet). Default-allow filesystem profile; relies on Apple's deprecated <code>sandbox-exec</code>.</td>
+            <td data-label="Built today">npm dependency install scripts run under <code>sandbox-exec</code> with a loopback allowlist proxy (TLS SNI + HTTP Host verification) and a default-deny write allowlist (package directory, npm cache, isolated per-run <code>TMPDIR</code>, plus trailing persistence denies). One-off CLI mode via <code>boxcop-engine --contain</code>.</td>
+            <td data-label="Current limits">Automatic containment covers npm install scripts at install time only (not pnpm, Yarn, Bun, Python, or MCP servers yet). Reads remain allowed for install scripts (use <code>--contain</code> to deny credential reads), and strict write scoping can affect packages writing outside their folder or to <code>~/Library/Caches/</code>; relies on Apple's deprecated <code>sandbox-exec</code>.</td>
           </tr>
           <tr>
             <th scope="row">3. Outbound control</th>

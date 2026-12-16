@@ -199,7 +199,7 @@ def containment():
               f'cat "{fake}" 2>/dev/null; echo "read_rc=$?"; '
               'code=$(/usr/bin/curl -sS -m 10 -o /dev/null -w "%{http_code}" https://example.com/ 2>/dev/null); echo "http=$code"; '
               f'echo done > "{okfile}"; echo "work_rc=$?"')
-    r = run([str(ENGINE), '--contain', '--', '/bin/sh', '-c', script], timeout=90)
+    r = run([str(ENGINE), '--contain', '--', '/bin/sh', '-c', script], cwd=okfile.parent, timeout=90)
     out = r['out']
     record('containment', 'contained-run-denies-writes-reads-network',
            'write_rc=0' not in out and 'FAKE-PRIVATE-KEY' not in out and 'read_rc=0' not in out and 'http=200' not in out

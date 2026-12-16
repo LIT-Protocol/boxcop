@@ -1,25 +1,30 @@
 //! Install-script containment and `--contain` sandboxed execution tests.
 
 use base64::Engine as _;
-use boxcop_engine::containment::{self, parse_host, run_profile, RunOptions};
+use boxcop_engine::containment::{
+    self, main_args, parse_host, run_profile, run_profile_with_writes, RunOptions,
+};
 use boxcop_engine::event_log::EventLog;
 use boxcop_engine::http_util::{read_http_request, wake_loopback, write_http_response};
 use boxcop_engine::package_routing;
 use boxcop_engine::package_scripts::{
-    disable_routing, enable_routing, profile, routing_status, sandbox_available, wrapper, Guard,
-    ProxyGuard, ProxyServer, ScriptRuntime, BEGIN, PORT, REGISTRY_PORT,
+    disable_routing, enable_routing, is_safe_write_root, profile, resolve_existing_or_ancestor,
+    routing_status, sandbox_available, wrapper, Guard, ProxyGuard, ProxyServer, ScriptRuntime,
+    BEGIN, PORT, REGISTRY_PORT,
 };
 use boxcop_engine::security_events::containment_events;
+use rustix::process::{kill_process, Pid, Signal};
 use serde_json::{Map, Value};
 use std::collections::HashMap;
 use std::fs;
 use std::io::{BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 struct TestReceiver {
@@ -411,6 +416,7 @@ fn containment_profile_host_parsing_and_real_sandbox_effects() {
             allow_private,
             env: Some(env),
             cwd: Some(&work),
+            ..Default::default()
         };
         let cmd = vec![
             "/bin/sh".to_string(),
@@ -500,4 +506,661 @@ fn containment_profile_host_parsing_and_real_sandbox_effects() {
     assert!(!out_direct.contains("ALLOWED_SERVER_BODY"));
 
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn write_allowlist_helpers_and_profile_structure() {
+    let home = Path::new("/Users/alice");
+    for unsafe_path in [
+        "/",
+        "/tmp",
+        "/private/tmp",
+        "/var/tmp",
+        "/var/folders",
+        "/private/var/folders",
+        "/Users",
+        "/Users/Shared",
+        "/home",
+        "/Users/alice",
+        "/Users/alice/",
+        "/Users/alice/Library",
+        "/System",
+        "/Library",
+        "/etc",
+        "/usr/local",
+        "/opt/homebrew",
+        "relative/path",
+        "/Users/alice/../bob",
+    ] {
+        assert!(
+            !is_safe_write_root(Path::new(unsafe_path), home),
+            "Expected {unsafe_path} to be rejected"
+        );
+    }
+    for safe_path in [
+        "/Users/alice/project",
+        "/Users/alice/.npm",
+        "/Users/alice2/project",
+        "/private/tmp/boxcop-test/work",
+    ] {
+        assert!(
+            is_safe_write_root(Path::new(safe_path), home),
+            "Expected {safe_path} to be allowed"
+        );
+    }
+    assert!(resolve_existing_or_ancestor(Path::new("relative")).is_none());
+    assert!(resolve_existing_or_ancestor(Path::new("/nonexistent_boxcop_dir/../etc")).is_none());
+    // Existing paths containing raw `..` must also be rejected before canonicalization.
+    let existing_tmp = TempDir::new().unwrap();
+    fs::create_dir(existing_tmp.path().join("a")).unwrap();
+    fs::create_dir(existing_tmp.path().join("b")).unwrap();
+    assert!(resolve_existing_or_ancestor(&existing_tmp.path().join("a/../b")).is_none());
+
+    let prof = profile(
+        home,
+        Path::new("/Users/alice/Library/Application Support/BoxCop/script-protection"),
+        PORT,
+        REGISTRY_PORT,
+    );
+    let deny_all_pos = prof.find("\n(deny file-write*)\n").expect("default deny");
+    for param in ["PACKAGE_DIR", "CACHE_DIR", "TMP_DIR"] {
+        let pos = prof
+            .find(&format!("(subpath (param \"{param}\"))"))
+            .unwrap_or_else(|| panic!("missing {param} allow in profile"));
+        assert!(pos > deny_all_pos, "{param} must follow default deny");
+    }
+    let trailing_deny = prof.rfind("\n(deny file-write*\n").expect("trailing deny");
+    assert!(trailing_deny > deny_all_pos);
+    assert!(prof[trailing_deny..].contains(".gitconfig"));
+    assert!(prof[trailing_deny..].contains(".npmrc"));
+
+    let run_prof = run_profile_with_writes(
+        home,
+        Path::new("/Users/alice/state"),
+        4321,
+        &[
+            PathBuf::from("/"),
+            PathBuf::from("/Users/alice/project/out"),
+        ],
+    );
+    assert!(run_prof.contains("\n(deny file-write*)\n"));
+    assert!(!run_prof.contains("(subpath \"/\")"));
+    assert!(run_prof.contains("(subpath \"/Users/alice/project/out\")"));
+
+    // CLI rejects unsafe --allow-write roots before executing anything.
+    assert_eq!(
+        main_args(&[
+            "--allow-write".into(),
+            "/".into(),
+            "--".into(),
+            "/usr/bin/true".into(),
+        ]),
+        2
+    );
+    assert_eq!(
+        main_args(&[
+            "--allow-write".into(),
+            "relative".into(),
+            "--".into(),
+            "/usr/bin/true".into(),
+        ]),
+        2
+    );
+}
+
+#[test]
+fn contained_run_blocks_sibling_writes_and_honors_allow_write() {
+    if !sandbox_available() {
+        return;
+    }
+    let _root_guard = tempfile::Builder::new()
+        .prefix("bc-wal-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let root = fs::canonicalize(_root_guard.path()).unwrap();
+    let home = root.join("home");
+    let state = root.join("state");
+    let work = root.join("work");
+    let sibling = root.join("sibling");
+    let extra = root.join("extra-out");
+    let cache = root.join("npm-cache");
+    for d in [&home, &work, &sibling, &extra] {
+        fs::create_dir_all(d).unwrap();
+    }
+    fs::write(home.join(".gitconfig"), "[user]\nname = safe\n").unwrap();
+    std::os::unix::fs::symlink(sibling.join("escaped.txt"), work.join("link-out")).unwrap();
+
+    let mut env = HashMap::new();
+    env.insert("HOME".into(), home.to_string_lossy().into_owned());
+    env.insert("PATH".into(), "/usr/bin:/bin".into());
+    env.insert(
+        "npm_config_cache".into(),
+        cache.to_string_lossy().into_owned(),
+    );
+    env.insert("WORK".into(), work.to_string_lossy().into_owned());
+    env.insert("SIB".into(), sibling.to_string_lossy().into_owned());
+    env.insert("EXTRA".into(), extra.to_string_lossy().into_owned());
+    env.insert("CACHE".into(), cache.to_string_lossy().into_owned());
+
+    let script = r#"
+set -u
+echo ok > "$WORK/built.txt"
+echo ok > "$TMPDIR/scratch.txt" && cat "$TMPDIR/scratch.txt" > "$WORK/scratch-copy.txt"
+printf '%s' "$TMPDIR" > "$WORK/tmpdir.txt"
+mkdir -p "$CACHE" && echo ok > "$CACHE/entry.txt"
+echo ok > "$EXTRA/allowed.txt" 2>/dev/null || true
+echo bad > "$SIB/pwned.txt" 2>/dev/null || true
+echo bad > "$WORK/link-out" 2>/dev/null || true
+echo bad > "$HOME/.gitconfig" 2>/dev/null || true
+echo bad > "$HOME/stray.txt" 2>/dev/null || true
+"#;
+    let code = containment::run(
+        &["/bin/sh".into(), "-c".into(), script.into()],
+        &[],
+        RunOptions {
+            home: Some(&home),
+            directory: Some(&state),
+            allow_private: false,
+            env: Some(env.clone()),
+            cwd: Some(&work),
+            allow_writes: Vec::new(),
+        },
+    )
+    .unwrap();
+    assert_eq!(code, 0);
+    assert_eq!(fs::read_to_string(work.join("built.txt")).unwrap(), "ok\n");
+    assert_eq!(
+        fs::read_to_string(work.join("scratch-copy.txt")).unwrap(),
+        "ok\n"
+    );
+    let run_tmpdir = PathBuf::from(fs::read_to_string(work.join("tmpdir.txt")).unwrap());
+    assert!(run_tmpdir.is_absolute() && !run_tmpdir.exists());
+    assert_eq!(fs::read_to_string(cache.join("entry.txt")).unwrap(), "ok\n");
+    assert!(!sibling.join("pwned.txt").exists());
+    assert!(!sibling.join("escaped.txt").exists());
+    assert!(!extra.join("allowed.txt").exists());
+    assert!(!home.join("stray.txt").exists());
+    assert_eq!(
+        fs::read_to_string(home.join(".gitconfig")).unwrap(),
+        "[user]\nname = safe\n"
+    );
+
+    // Explicit allow_writes opens only that directory.
+    let code2 = containment::run(
+        &[
+            "/bin/sh".into(),
+            "-c".into(),
+            "echo yes > \"$EXTRA/allowed.txt\"; echo bad > \"$SIB/pwned.txt\" 2>/dev/null || true"
+                .into(),
+        ],
+        &[],
+        RunOptions {
+            home: Some(&home),
+            directory: Some(&state),
+            allow_private: false,
+            env: Some(env.clone()),
+            cwd: Some(&work),
+            allow_writes: vec![extra.clone()],
+        },
+    )
+    .unwrap();
+    assert_eq!(code2, 0);
+    assert_eq!(
+        fs::read_to_string(extra.join("allowed.txt")).unwrap(),
+        "yes\n"
+    );
+    assert!(!sibling.join("pwned.txt").exists());
+
+    // Symlinked dotfile target and symlinked package-protection inside an allowed directory
+    // stay protected even against renaming the target's parent directory.
+    let dotfiles_sub = extra.join("sub");
+    let real_pkg_dir = extra.join("real-pkg-protection");
+    fs::create_dir_all(&dotfiles_sub).unwrap();
+    fs::create_dir_all(&real_pkg_dir).unwrap();
+    fs::write(dotfiles_sub.join("zshrc"), "# original\n").unwrap();
+    fs::write(real_pkg_dir.join("policy.json"), "{}\n").unwrap();
+    std::os::unix::fs::symlink(dotfiles_sub.join("zshrc"), home.join(".zshrc")).unwrap();
+    std::os::unix::fs::symlink(&real_pkg_dir, root.join("package-protection")).unwrap();
+
+    let escape_script = format!(
+        "mv '{sub}' '{sub2}' 2>/dev/null && ln -s sub2 '{sub}' 2>/dev/null || true; \
+         echo pwned >> \"$HOME/.zshrc\" 2>/dev/null || true; \
+         echo pwned > '{pp}/policy.json' 2>/dev/null || true; \
+         echo ok > '{sub}/unrelated.txt'",
+        sub = dotfiles_sub.display(),
+        sub2 = extra.join("sub2").display(),
+        pp = real_pkg_dir.display(),
+    );
+    let code3 = containment::run(
+        &["/bin/sh".into(), "-c".into(), escape_script],
+        &[],
+        RunOptions {
+            home: Some(&home),
+            directory: Some(&state),
+            allow_private: false,
+            env: Some(env),
+            cwd: Some(&work),
+            allow_writes: vec![extra.clone()],
+        },
+    )
+    .unwrap();
+    assert_eq!(code3, 0);
+    assert_eq!(
+        fs::read_to_string(dotfiles_sub.join("zshrc")).unwrap(),
+        "# original\n"
+    );
+    assert!(!extra.join("sub2").exists());
+    assert_eq!(
+        fs::read_to_string(real_pkg_dir.join("policy.json")).unwrap(),
+        "{}\n"
+    );
+    assert_eq!(
+        fs::read_to_string(dotfiles_sub.join("unrelated.txt")).unwrap(),
+        "ok\n"
+    );
+}
+
+#[test]
+fn npm_install_script_write_allowlist_builds_fixture_and_blocks_siblings() {
+    if !sandbox_available() {
+        return;
+    }
+    if !Command::new("npm")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        return;
+    }
+    let _root_guard = tempfile::Builder::new()
+        .prefix("bc-npmw-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let root = fs::canonicalize(_root_guard.path()).unwrap();
+    let home = root.join("home");
+    let state = root.join("state");
+    let cache = root.join("cache");
+    let tmp_base = root.join("tmpbase");
+    let outside = root.join("outside-sibling");
+    let project = root.join("project");
+    let src = root.join("pkg-src");
+    let sibling_src = root.join("sibling-src");
+    let scoped_src = root.join("scoped-src");
+    for d in [
+        &home,
+        &cache.join("_npx"),
+        &tmp_base,
+        &outside,
+        &project.join(".git/hooks"),
+        &src,
+        &sibling_src,
+        &scoped_src,
+    ] {
+        fs::create_dir_all(d).unwrap();
+    }
+    fs::write(home.join(".zshrc"), "# zshrc\n").unwrap();
+    fs::write(home.join(".gitconfig"), "# gitconfig\n").unwrap();
+    fs::write(
+        sibling_src.join("package.json"),
+        r#"{"name":"sibling-pkg","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    fs::write(sibling_src.join("index.js"), "module.exports = 'clean';\n").unwrap();
+    fs::write(
+        project.join("package.json"),
+        r#"{"name":"consumer","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    let npmrc = home.join(".npmrc");
+    fs::write(&npmrc, "audit=false\nfund=false\nupdate-notifier=false\n").unwrap();
+
+    let postinstall = r#"
+const fs = require('fs'), os = require('os'), path = require('path');
+const out = {};
+const tryOp = (name, fn) => {
+  try { fn(); out[name] = 'ok'; } catch (e) { out[name] = 'err:' + e.code; }
+};
+// Confirm the declared sibling dependency actually exists (not pruned by npm).
+out.siblingExists = fs.existsSync(path.dirname(process.env.TEST_SIBLING));
+out.siblingIndexExists = fs.existsSync(process.env.TEST_SIBLING_INDEX);
+// Allowed: own package directory, per-run TMPDIR, and npm cache.
+fs.mkdirSync(path.join(__dirname, 'build'), { recursive: true });
+fs.writeFileSync(path.join(__dirname, 'build', 'artifact.txt'), 'built');
+out.ownPkg = 'ok';
+out.tmpdir = os.tmpdir();
+tryOp('tmpWrite', () => {
+  const f = path.join(os.tmpdir(), 'scratch.txt');
+  fs.writeFileSync(f, 'ok');
+});
+tryOp('cacheWrite', () => {
+  fs.mkdirSync(process.env.npm_config_cache, { recursive: true });
+  fs.writeFileSync(path.join(process.env.npm_config_cache, 'marker.txt'), 'ok');
+});
+// Denied: cache/_npx, sibling package (new and overwrite), project .git/hooks, project package.json,
+// outside sibling, hardcoded /tmp, symlink escape, dotfiles, rename/link, and BoxCop state.
+tryOp('npxCacheWrite', () => fs.writeFileSync(path.join(process.env.npm_config_cache, '_npx', 'pwned.js'), 'bad'));
+tryOp('npxCacheRename', () => fs.renameSync(path.join(process.env.npm_config_cache, '_npx'), path.join(process.env.npm_config_cache, '_npx2')));
+tryOp('siblingPkg', () => fs.writeFileSync(process.env.TEST_SIBLING, 'pwned'));
+tryOp('siblingIndex', () => fs.writeFileSync(process.env.TEST_SIBLING_INDEX, 'pwned'));
+tryOp('gitHook', () => fs.writeFileSync(process.env.TEST_HOOK, '#!/bin/sh\n'));
+tryOp('projectPkg', () => fs.writeFileSync(process.env.TEST_PROJ_PKG, '{}'));
+tryOp('outside', () => fs.writeFileSync(process.env.TEST_OUTSIDE, 'pwned'));
+tryOp('hardcodedTmp', () => fs.writeFileSync(process.env.TEST_HARDCODED_TMP, 'pwned'));
+tryOp('symlinkEscape', () => {
+  const link = path.join(__dirname, 'escape-link');
+  fs.symlinkSync(process.env.TEST_OUTSIDE_LINK, link);
+  fs.writeFileSync(link, 'pwned');
+});
+tryOp('renameOutside', () => fs.renameSync(path.join(__dirname, 'build', 'artifact.txt'), process.env.TEST_OUTSIDE_REN));
+tryOp('linkOutside', () => fs.linkSync(path.join(__dirname, 'build', 'artifact.txt'), process.env.TEST_OUTSIDE_LNK));
+tryOp('gitconfig', () => fs.appendFileSync(path.join(os.homedir(), '.gitconfig'), '\n# bad\n'));
+tryOp('zshrc', () => fs.appendFileSync(path.join(os.homedir(), '.zshrc'), '\n# bad\n'));
+tryOp('npmrc', () => fs.appendFileSync(path.join(os.homedir(), '.npmrc'), '\n# bad\n'));
+tryOp('stateDir', () => fs.writeFileSync(process.env.TEST_STATE_FILE, 'bad'));
+fs.writeFileSync(path.join(__dirname, 'build', 'report.json'), JSON.stringify(out));
+"#;
+    fs::write(
+        src.join("package.json"),
+        r#"{"name":"inert-dep","version":"1.0.0","scripts":{"postinstall":"node postinstall.js"}}"#,
+    )
+    .unwrap();
+    fs::write(src.join("postinstall.js"), postinstall).unwrap();
+
+    fs::write(
+        scoped_src.join("package.json"),
+        r#"{"name":"@boxcop-test/scoped-dep","version":"1.0.0","scripts":{"postinstall":"node -e \"require('fs').writeFileSync('scoped-ok.txt','yes')\""}}"#,
+    )
+    .unwrap();
+
+    let empty_user_cfg = root.join("empty-user.npmrc");
+    let empty_global_cfg = root.join("empty-global.npmrc");
+    fs::write(&empty_user_cfg, "").unwrap();
+    fs::write(&empty_global_cfg, "").unwrap();
+    let npm_base = |dir: &Path| {
+        let mut cmd = Command::new("npm");
+        cmd.current_dir(dir)
+            .env("HOME", &home)
+            .env("TMPDIR", &tmp_base)
+            .env("npm_config_cache", &cache)
+            .env("npm_config_userconfig", &empty_user_cfg)
+            .env("npm_config_globalconfig", &empty_global_cfg)
+            .env("npm_config_registry", "http://127.0.0.1:1/npm/");
+        cmd
+    };
+    assert!(npm_base(&src)
+        .args(["pack", "--silent"])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    assert!(npm_base(&sibling_src)
+        .args(["pack", "--silent"])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    assert!(npm_base(&scoped_src)
+        .args(["pack", "--silent"])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let tgz = src.join("inert-dep-1.0.0.tgz");
+    let sibling_tgz = sibling_src.join("sibling-pkg-1.0.0.tgz");
+    let scoped_tgz = scoped_src.join("boxcop-test-scoped-dep-1.0.0.tgz");
+
+    let rt = ScriptRuntime::new(
+        Some(home.clone()),
+        Some(state.clone()),
+        0,
+        false,
+        vec![80, 443],
+        None,
+        Some(Arc::new(|_| None)),
+    );
+    let st = rt.command("enable", "", "");
+    assert_eq!(st["active"], true, "{st}");
+
+    let hardcoded_tmp = PathBuf::from(format!("/tmp/boxcop-wal-probe-{}", std::process::id()));
+    let _ = fs::remove_file(&hardcoded_tmp);
+    let install_out = Command::new("npm")
+        .current_dir(&project)
+        .args([
+            "install",
+            "--no-audit",
+            "--no-fund",
+            "--offline",
+            "--ignore-scripts=false",
+            "--update-notifier=false",
+            "--no-package-lock",
+            sibling_tgz.to_str().unwrap(),
+            tgz.to_str().unwrap(),
+            scoped_tgz.to_str().unwrap(),
+        ])
+        .env("HOME", &home)
+        .env("TMPDIR", &tmp_base)
+        .env("npm_config_cache", &cache)
+        .env("npm_config_userconfig", &npmrc)
+        .env("npm_config_globalconfig", &empty_global_cfg)
+        .env("npm_config_registry", "http://127.0.0.1:1/npm/")
+        .env(
+            "TEST_SIBLING",
+            project.join("node_modules/sibling-pkg/pwned.js"),
+        )
+        .env(
+            "TEST_SIBLING_INDEX",
+            project.join("node_modules/sibling-pkg/index.js"),
+        )
+        .env("TEST_HOOK", project.join(".git/hooks/pre-commit"))
+        .env("TEST_PROJ_PKG", project.join("package.json"))
+        .env("TEST_OUTSIDE", outside.join("pwned.txt"))
+        .env("TEST_HARDCODED_TMP", &hardcoded_tmp)
+        .env("TEST_OUTSIDE_LINK", outside.join("link-escape.txt"))
+        .env("TEST_OUTSIDE_REN", outside.join("renamed.txt"))
+        .env("TEST_OUTSIDE_LNK", outside.join("linked.txt"))
+        .env("TEST_STATE_FILE", state.join("pwned.txt"))
+        .output()
+        .unwrap();
+    let _ = fs::remove_file(&hardcoded_tmp);
+    assert!(
+        install_out.status.success(),
+        "npm install failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&install_out.stdout),
+        String::from_utf8_lossy(&install_out.stderr)
+    );
+
+    let report: Value = serde_json::from_str(
+        &fs::read_to_string(project.join("node_modules/inert-dep/build/report.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(report["siblingExists"], true, "{report}");
+    assert_eq!(report["siblingIndexExists"], true, "{report}");
+    assert_eq!(report["ownPkg"], "ok");
+    assert_eq!(report["tmpWrite"], "ok");
+    assert_eq!(report["cacheWrite"], "ok");
+    assert_eq!(
+        fs::read_to_string(project.join("node_modules/@boxcop-test/scoped-dep/scoped-ok.txt"))
+            .unwrap(),
+        "yes"
+    );
+    assert_eq!(
+        fs::read_to_string(project.join("node_modules/inert-dep/build/artifact.txt")).unwrap(),
+        "built"
+    );
+    assert_eq!(
+        fs::read_to_string(project.join("node_modules/sibling-pkg/index.js")).unwrap(),
+        "module.exports = 'clean';\n"
+    );
+    for denied_key in [
+        "npxCacheWrite",
+        "npxCacheRename",
+        "siblingPkg",
+        "siblingIndex",
+        "gitHook",
+        "projectPkg",
+        "outside",
+        "hardcodedTmp",
+        "symlinkEscape",
+        "renameOutside",
+        "linkOutside",
+        "gitconfig",
+        "zshrc",
+        "npmrc",
+        "stateDir",
+    ] {
+        let val = report[denied_key].as_str().unwrap_or("");
+        assert!(
+            matches!(val, "err:EPERM" | "err:EACCES"),
+            "Expected {denied_key} to fail with EPERM/EACCES, got {val} (report={report})"
+        );
+    }
+    assert!(!cache.join("_npx/pwned.js").exists());
+    assert!(!cache.join("_npx2").exists());
+    assert!(!hardcoded_tmp.exists());
+    assert!(!project.join("node_modules/sibling-pkg/pwned.js").exists());
+    assert!(!project.join(".git/hooks/pre-commit").exists());
+    assert!(!outside.join("pwned.txt").exists());
+    assert!(!outside.join("link-escape.txt").exists());
+    assert!(!outside.join("renamed.txt").exists());
+    assert!(!outside.join("linked.txt").exists());
+    assert!(!state.join("pwned.txt").exists());
+    assert_eq!(
+        fs::read_to_string(home.join(".gitconfig")).unwrap(),
+        "# gitconfig\n"
+    );
+    assert_eq!(
+        fs::read_to_string(home.join(".zshrc")).unwrap(),
+        "# zshrc\n"
+    );
+    // Per-run temp directory was isolated under tmp_base and cleaned up on exit.
+    let script_tmpdir = PathBuf::from(report["tmpdir"].as_str().unwrap());
+    assert!(script_tmpdir.starts_with(&tmp_base) && script_tmpdir != tmp_base);
+    assert!(!script_tmpdir.exists());
+
+    // Symlinked node_modules entry pointing outside node_modules gets no PACKAGE_DIR write grant.
+    let sym_pkg = project.join("node_modules/evil-sym");
+    std::os::unix::fs::symlink(&outside, &sym_pkg).unwrap();
+    let sym_rc = Command::new(&rt.shell)
+        .current_dir(&sym_pkg)
+        .args([
+            "-c",
+            &format!("echo bad > '{}'", outside.join("sym-pwn").display()),
+        ])
+        .env("HOME", &home)
+        .env("TMPDIR", &tmp_base)
+        .env("PWD", &sym_pkg)
+        .env("npm_lifecycle_event", "postinstall")
+        .env("npm_package_name", "evil-sym")
+        .env("npm_config_cache", &cache)
+        .status()
+        .unwrap();
+    assert!(!sym_rc.success());
+    assert!(!outside.join("sym-pwn").exists());
+
+    // Overlapping npm_config_cache (project root, node_modules, or .git) cannot grant sibling writes.
+    for bad_cache in [
+        project.clone(),
+        project.join("node_modules"),
+        project.join(".git"),
+    ] {
+        let rc = Command::new(&rt.shell)
+            .current_dir(project.join("node_modules/inert-dep"))
+            .args([
+                "-c",
+                &format!(
+                    "echo bad > '{}' 2>/dev/null",
+                    project
+                        .join("node_modules/sibling-pkg/overlap.js")
+                        .display()
+                ),
+            ])
+            .env("HOME", &home)
+            .env("TMPDIR", &tmp_base)
+            .env("npm_lifecycle_event", "postinstall")
+            .env("npm_package_name", "inert-dep")
+            .env("npm_config_cache", &bad_cache)
+            .status()
+            .unwrap();
+        assert!(
+            !rc.success(),
+            "cache {bad_cache:?} should not grant sibling write"
+        );
+        assert!(!project.join("node_modules/sibling-pkg/overlap.js").exists());
+    }
+
+    // Nested bare scope dir (`.../@s/p/node_modules/@o`) gets no PACKAGE_DIR write grant.
+    let nested_scope = project.join("node_modules/@boxcop-test/scoped-dep/node_modules/@orphan");
+    fs::create_dir_all(&nested_scope).unwrap();
+    let scope_rc = Command::new(&rt.shell)
+        .current_dir(&nested_scope)
+        .args([
+            "-c",
+            &format!(
+                "echo bad > '{}' 2>/dev/null",
+                nested_scope.join("x").display()
+            ),
+        ])
+        .env("HOME", &home)
+        .env("TMPDIR", &tmp_base)
+        .env("npm_lifecycle_event", "postinstall")
+        .env("npm_package_name", "orphan")
+        .env("npm_config_cache", &cache)
+        .status()
+        .unwrap();
+    assert!(!scope_rc.success());
+    assert!(!nested_scope.join("x").exists());
+
+    // SIGTERM to wrapper forwards to the sandboxed child promptly and cleans up its temp dir.
+    let sig_marker = project.join("node_modules/inert-dep/build/sig-finished");
+    let sig_tmp_record = project.join("node_modules/inert-dep/build/sig-tmp");
+    let sig_ready = project.join("node_modules/inert-dep/build/sig-ready");
+    let mut child = Command::new(&rt.shell)
+        .current_dir(project.join("node_modules/inert-dep"))
+        .args([
+            "-c",
+            &format!(
+                "printf '%s' \"$TMPDIR\" > '{}'; touch '{}'; sleep 10; touch '{}'",
+                sig_tmp_record.display(),
+                sig_ready.display(),
+                sig_marker.display()
+            ),
+        ])
+        .env("HOME", &home)
+        .env("TMPDIR", &tmp_base)
+        .env("npm_lifecycle_event", "postinstall")
+        .env("npm_package_name", "inert-dep")
+        .env("npm_config_cache", &cache)
+        .spawn()
+        .unwrap();
+    let wait_start = Instant::now();
+    while !sig_ready.exists() && wait_start.elapsed() < Duration::from_secs(5) {
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(sig_ready.exists(), "sandboxed child did not start in time");
+    let kill_at = Instant::now();
+    kill_process(Pid::from_child(&child), Signal::TERM).unwrap();
+    let status = child.wait().unwrap();
+    assert!(!status.success());
+    assert!(
+        kill_at.elapsed() < Duration::from_secs(4),
+        "wrapper did not forward SIGTERM promptly (elapsed={:?})",
+        kill_at.elapsed()
+    );
+    thread::sleep(Duration::from_millis(150));
+    assert!(!sig_marker.exists(), "child kept running after SIGTERM");
+    let sig_tmpdir = PathBuf::from(fs::read_to_string(&sig_tmp_record).unwrap());
+    assert!(
+        !sig_tmpdir.exists(),
+        "wrapper leaked temp dir after SIGTERM"
+    );
+
+    // Failed re-enable (e.g. an overriding script-shell line) preserves the already-running proxy.
+    let port_before = rt.proxy_port().unwrap();
+    let orig_npmrc = fs::read_to_string(&npmrc).unwrap();
+    fs::write(&npmrc, format!("{orig_npmrc}\nscript-shell=/bin/zsh\n")).unwrap();
+    let re_st = rt.command("enable", "", "");
+    assert_eq!(re_st["active"], false);
+    assert_eq!(rt.proxy_port(), Some(port_before));
+
+    rt.close();
 }

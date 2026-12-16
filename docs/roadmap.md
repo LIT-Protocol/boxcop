@@ -10,9 +10,10 @@ broader ecosystem coverage, then optional team workflows.
 
 ## Steps
 
-1. **Harden containment and generalize it.** Switch the `sandbox-exec` profile
-   from default-allow to a write allowlist (package directory, cache, temp), and
-   extend automatic containment beyond npm install scripts to pnpm, Yarn, Bun,
+1. **Harden containment and generalize it.** Now that both npm install scripts
+   and `--contain` use a default-deny write allowlist (package or working
+   directory, npm cache, isolated per-run temp), add read restrictions for
+   install scripts and extend automatic containment beyond npm install scripts to pnpm, Yarn, Bun,
    Python installers, agent-written scripts, downloaded executables, and MCP
    servers. Use sandbox-runtime and nono as the reference for scope.
 2. **Finish the install gate.** Minimum release age (cooldown window for new

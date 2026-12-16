@@ -1,5 +1,6 @@
 //! Contain dependency install scripts: no network except an allowlisting local proxy.
 
+use crate::containment::{WRITE_DENIED_FILES, WRITE_DENIED_FOLDERS};
 use crate::event_log::EventLog;
 use crate::fs_util::{
     atomic_write, create_private_new, format_iso_utc_secs, home_dir, is_executable,
@@ -258,6 +259,122 @@ pub fn with_resolved(path: String) -> Vec<String> {
     }
 }
 
+pub const UNSAFE_WRITE_ROOTS: &[&str] = &[
+    "/",
+    "/tmp",
+    "/private",
+    "/private/tmp",
+    "/var",
+    "/private/var",
+    "/var/tmp",
+    "/private/var/tmp",
+    "/var/folders",
+    "/private/var/folders",
+    "/Users",
+    "/Users/Shared",
+    "/home",
+    "/System",
+    "/Library",
+    "/Applications",
+    "/etc",
+    "/private/etc",
+    "/usr",
+    "/usr/local",
+    "/bin",
+    "/sbin",
+    "/opt",
+    "/opt/homebrew",
+    "/Volumes",
+];
+
+/// Resolve an absolute path by validating raw components first (rejecting `..`),
+/// canonicalizing its deepest existing ancestor, and appending remaining normal
+/// components.
+pub fn resolve_existing_or_ancestor(path: &Path) -> Option<PathBuf> {
+    if !path.is_absolute() {
+        return None;
+    }
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return None;
+    }
+    let mut tail = Vec::new();
+    let mut cur = path;
+    loop {
+        if let Ok(real) = fs::canonicalize(cur) {
+            let mut out = real;
+            for part in tail.into_iter().rev() {
+                out.push(part);
+            }
+            return Some(out);
+        }
+        let name = cur.file_name()?;
+        if name == "." || name == ".." {
+            return None;
+        }
+        tail.push(name.to_os_string());
+        cur = cur.parent()?;
+    }
+}
+
+/// Whether `resolved` (an already-canonicalized path) is narrow enough to place in a
+/// sandbox `file-write*` allowlist. Rejects `/`, system roots, shared temp roots,
+/// the user's home directory, and any ancestor of the home directory.
+pub fn is_safe_write_root(resolved: &Path, home_real: &Path) -> bool {
+    if !resolved.is_absolute() {
+        return false;
+    }
+    if resolved.components().any(|c| {
+        matches!(
+            c,
+            std::path::Component::ParentDir | std::path::Component::CurDir
+        )
+    }) {
+        return false;
+    }
+    let text = resolved.to_string_lossy();
+    let trimmed = text.trim_end_matches('/');
+    if trimmed.is_empty() || UNSAFE_WRITE_ROOTS.contains(&trimmed) {
+        return false;
+    }
+    if home_real.is_absolute()
+        && (home_real.starts_with(resolved) || resolved == home_real.join("Library"))
+    {
+        return false;
+    }
+    true
+}
+
+/// Whether a path sits at or inside a `node_modules` or `.git` directory.
+pub fn is_inside_project_metadata(path: &Path) -> bool {
+    path.components().any(|c| {
+        matches!(
+            c,
+            std::path::Component::Normal(name) if name == "node_modules" || name == ".git"
+        )
+    })
+}
+
+/// Standard character devices that shells and compilers need write access to.
+pub fn append_device_write_allows(lines: &mut Vec<String>) {
+    lines.push("(allow file-write*".to_string());
+    for dev in [
+        "/dev/null",
+        "/dev/zero",
+        "/dev/random",
+        "/dev/urandom",
+        "/dev/tty",
+        "/dev/dtracehelper",
+    ] {
+        lines.push(format!("  (literal \"{dev}\")"));
+    }
+    lines.push("  (regex #\"^/dev/fd/\")".to_string());
+    lines.push("  (regex #\"^/dev/ttys[0-9]+$\")".to_string());
+    lines.push(")".to_string());
+}
+
 pub fn wrapper(directory: &Path, port: u16, registry_port: u16) -> String {
     let dir_q = sh_quote(&directory.to_string_lossy());
     format!(
@@ -276,6 +393,95 @@ esac\n\
 # A sandbox cannot be nested. Inside an agent's own sandbox (or one of ours),\n\
 # that outer sandbox already applies to this script and all its children.\n\
 {SANDBOX} -p '(version 1)(allow default)' /usr/bin/true 2>/dev/null || exec /bin/sh \"$@\"\n\
+resolve_dir() {{\n\
+  p=$1\n\
+  case \"$p\" in /*) ;; *) return 1;; esac\n\
+  case \"$p/\" in */../*) return 1;; esac\n\
+  tail=''\n\
+  while [ \"$p\" != '/' ] && [ ! -d \"$p\" ]; do\n\
+    base=$(/usr/bin/basename -- \"$p\")\n\
+    case \"$base\" in ''|.|..) return 1;; esac\n\
+    tail=\"/$base$tail\"\n\
+    p=$(/usr/bin/dirname -- \"$p\")\n\
+  done\n\
+  real=$(cd -P -- \"$p\" 2>/dev/null && pwd -P) || return 1\n\
+  real=\"${{real%/}}\"\n\
+  printf '%s\\n' \"${{real}}${{tail}}\"\n\
+}}\n\
+home_real=$(cd -P -- \"${{HOME:-}}\" 2>/dev/null && pwd -P) || home_real=''\n\
+home_real=\"${{home_real%/}}\"\n\
+safe_dir() {{\n\
+  d=$(resolve_dir \"$1\") || return 1\n\
+  d=\"${{d%/}}\"\n\
+  case \"$d\" in\n\
+    ''|/|/tmp|/private|/private/tmp|/var|/private/var|/var/tmp|/private/var/tmp|/var/folders|/private/var/folders|/Users|/Users/Shared|/home|/System|/Library|/Applications|/etc|/private/etc|/usr|/usr/local|/bin|/sbin|/opt|/opt/homebrew|/Volumes) return 1;;\n\
+  esac\n\
+  if [ -n \"$home_real\" ]; then\n\
+    case \"$home_real/\" in \"$d/\"*) return 1;; esac\n\
+    [ \"$d\" = \"$home_real/Library\" ] && return 1\n\
+  fi\n\
+  printf '%s\\n' \"$d\"\n\
+}}\n\
+cache_input=\"${{npm_config_cache:-}}\"\n\
+if [ -z \"$cache_input\" ] && [ -n \"$home_real\" ]; then\n\
+  cache_input=\"$home_real/.npm\"\n\
+fi\n\
+cache_dir=$(safe_dir \"$cache_input\" 2>/dev/null) || cache_dir=''\n\
+if [ -n \"$cache_dir\" ]; then\n\
+  case \"$cache_dir/\" in */node_modules/*|*/.git/*) cache_dir='';; esac\n\
+fi\n\
+pkg_raw=$(pwd -P 2>/dev/null) || pkg_raw=''\n\
+pkg_dir=$(safe_dir \"$pkg_raw\" 2>/dev/null) || pkg_dir=''\n\
+# Ensure a symlinked node_modules entry cannot widen PACKAGE_DIR outside node_modules or npm's cache,\n\
+# and ensure CACHE_DIR cannot overlap an ancestor of a node_modules package (e.g. project root).\n\
+case \"$pkg_dir\" in\n\
+  */node_modules/*)\n\
+    after_nm=\"${{pkg_dir##*/node_modules/}}\"\n\
+    case \"$after_nm\" in\n\
+      ''|@*/) pkg_dir='';;\n\
+      @*/*) ;;\n\
+      @*) pkg_dir='';;\n\
+      *) ;;\n\
+    esac\n\
+    if [ -n \"$pkg_dir\" ] && [ -n \"$cache_dir\" ]; then\n\
+      case \"$pkg_dir/\" in \"$cache_dir/\"*) cache_dir='';; esac\n\
+    fi;;\n\
+  *)\n\
+    if [ -n \"$cache_dir\" ]; then\n\
+      case \"$pkg_dir/\" in \"$cache_dir/\"*) ;; *) pkg_dir='';; esac\n\
+    else\n\
+      pkg_dir=''\n\
+    fi;;\n\
+esac\n\
+base_tmp=\"${{TMPDIR:-$(/usr/bin/getconf DARWIN_USER_TEMP_DIR 2>/dev/null)}}\"\n\
+base_tmp=\"${{base_tmp:-/tmp}}\"\n\
+run_tmp=$(/usr/bin/mktemp -d \"${{base_tmp%/}}/boxcop-script.XXXXXX\" 2>/dev/null) || \\\n\
+  run_tmp=$(/usr/bin/mktemp -d \"/tmp/boxcop-script.XXXXXX\" 2>/dev/null) || run_tmp=''\n\
+tmp_dir=''\n\
+if [ -n \"$run_tmp\" ]; then\n\
+  tmp_dir=$(safe_dir \"$run_tmp\" 2>/dev/null) || tmp_dir=''\n\
+  if [ -n \"$tmp_dir\" ]; then\n\
+    export TMPDIR=\"$tmp_dir\" TMP=\"$tmp_dir\" TEMP=\"$tmp_dir\"\n\
+  fi\n\
+fi\n\
+cleanup() {{\n\
+  if [ -n \"$run_tmp\" ]; then\n\
+    /bin/rm -rf -- \"$run_tmp\"\n\
+    run_tmp=''\n\
+  fi\n\
+}}\n\
+child=''\n\
+sig_rc=''\n\
+on_signal() {{\n\
+  sig_rc=$1\n\
+  if [ -n \"$child\" ]; then\n\
+    /bin/kill -s \"$2\" \"$child\" 2>/dev/null || true\n\
+  fi\n\
+}}\n\
+trap cleanup EXIT\n\
+trap 'on_signal 130 INT' INT\n\
+trap 'on_signal 143 TERM' TERM\n\
+trap 'on_signal 129 HUP' HUP\n\
 token=$(/usr/bin/curl -s -m 2 --unix-socket \"$D/control.sock\" \\\n\
   --data-urlencode \"package=$npm_package_name\" --data-urlencode \"version=$npm_package_version\" \\\n\
   --data-urlencode \"event=$npm_lifecycle_event\" --data-urlencode \"project=${{npm_config_local_prefix:-$INIT_CWD}}\" \\\n\
@@ -285,7 +491,21 @@ proxy=\"http://boxcop:$token@127.0.0.1:{port}\"\n\
 export HTTP_PROXY=\"$proxy\" HTTPS_PROXY=\"$proxy\" http_proxy=\"$proxy\" https_proxy=\"$proxy\"\n\
 export npm_config_proxy=\"$proxy\" npm_config_https_proxy=\"$proxy\" NODE_USE_ENV_PROXY=1\n\
 export NO_PROXY=\"127.0.0.1:{registry_port}\" no_proxy=\"127.0.0.1:{registry_port}\" npm_config_noproxy=\"127.0.0.1:{registry_port}\"\n\
-exec {SANDBOX} -f \"$D/profile.sb\" /bin/sh \"$@\"\n"
+[ -n \"$sig_rc\" ] && exit \"$sig_rc\"\n\
+{SANDBOX} -D \"PACKAGE_DIR=$pkg_dir\" -D \"CACHE_DIR=$cache_dir\" -D \"TMP_DIR=$tmp_dir\" -f \"$D/profile.sb\" /bin/sh \"$@\" &\n\
+child=$!\n\
+while :; do\n\
+  wait \"$child\"\n\
+  rc=$?\n\
+  if [ -n \"$sig_rc\" ]; then\n\
+    /bin/kill -0 \"$child\" 2>/dev/null && continue\n\
+    rc=$sig_rc\n\
+  fi\n\
+  break\n\
+done\n\
+cleanup\n\
+trap - EXIT INT TERM HUP\n\
+exit \"$rc\"\n"
     )
 }
 
@@ -296,23 +516,6 @@ pub fn profile(home: &Path, directory: &Path, port: u16, registry_port: u16) -> 
         .parent()
         .map(|p| p.join("package-protection").to_string_lossy().into_owned())
         .unwrap_or_else(|| "package-protection".to_string());
-    let files = [
-        ".npmrc",
-        ".zshenv",
-        ".zshrc",
-        ".zprofile",
-        ".zlogin",
-        ".bashrc",
-        ".bash_profile",
-        ".bash_login",
-        ".profile",
-    ];
-    let folders = [
-        dir_real,
-        pkg_dir,
-        format!("{home_real}/Library/LaunchAgents"),
-        format!("{home_real}/.config/fish"),
-    ];
     let mut lines = vec![
         "(version 1)".to_string(),
         "(allow default)".to_string(),
@@ -324,14 +527,36 @@ pub fn profile(home: &Path, directory: &Path, port: u16, registry_port: u16) -> 
         // (`open some.app`, `osascript -e 'tell application ...'`), which would get
         // unrestricted network access.
         ESCAPE_DENIALS.to_string(),
-        "(deny file-write*".to_string(),
+        // Default-deny filesystem writes; only standard devices, the active package
+        // directory, npm's cache directory, and this run's isolated temp directory
+        // are writable (supplied via `sandbox-exec -D` by the wrapper).
+        "(deny file-write*)".to_string(),
     ];
-    for name in files {
+    append_device_write_allows(&mut lines);
+    for param in ["PACKAGE_DIR", "CACHE_DIR", "TMP_DIR"] {
+        lines.push(format!(
+            "(if (and (param \"{param}\") (not (string=? (param \"{param}\") \"\"))) (allow file-write* (subpath (param \"{param}\"))))"
+        ));
+    }
+    // Cached npx packages under `<cache>/_npx` execute uncontained on later `npx` runs.
+    lines.push(
+        "(if (and (param \"CACHE_DIR\") (not (string=? (param \"CACHE_DIR\") \"\"))) (deny file-write* (subpath (string-append (param \"CACHE_DIR\") \"/_npx\"))))".to_string(),
+    );
+    // Defense-in-depth trailing deny: even if a misconfigured cache/temp path overlaps
+    // a sensitive location or symlinked dotfile, BoxCop state and persistence paths
+    // remain unwritable.
+    lines.push("(deny file-write*".to_string());
+    for name in WRITE_DENIED_FILES {
         for path in with_resolved(format!("{home_real}/{name}")) {
             lines.push(format!("  (literal {})", sb_quote(&path)));
         }
     }
-    for folder in folders {
+    for name in WRITE_DENIED_FOLDERS {
+        for path in with_resolved(format!("{home_real}/{name}")) {
+            lines.push(format!("  (subpath {})", sb_quote(&path)));
+        }
+    }
+    for folder in [dir_real, pkg_dir] {
         for path in with_resolved(folder) {
             lines.push(format!("  (subpath {})", sb_quote(&path)));
         }
@@ -1666,33 +1891,8 @@ impl ScriptRuntime {
             );
         }
         private_directory(&self.directory).map_err(|e| e.to_string())?;
-        atomic_write(
-            &self.directory.join("profile.sb"),
-            profile(&self.home, &self.directory, self.port, REGISTRY_PORT).as_bytes(),
-        )
-        .map_err(|e| e.to_string())?;
-
-        // Write wrapper executable atomically with 0o755 before renaming into place.
-        let tmp_shell = self
-            .directory
-            .join(format!(".boxcop-script-shell.{}", random_hex(4)));
-        let write_res = (|| -> io::Result<()> {
-            let mut file = create_private_new(&tmp_shell, 0o700)?;
-            file.write_all(wrapper(&self.directory, self.port, REGISTRY_PORT).as_bytes())?;
-            file.flush()?;
-            file.set_permissions(fs::Permissions::from_mode(0o755))?;
-            Ok(())
-        })();
-        if let Err(e) = write_res {
-            let _ = fs::remove_file(&tmp_shell);
-            return Err(e.to_string());
-        }
-        if let Err(e) = fs::rename(&tmp_shell, &self.shell) {
-            let _ = fs::remove_file(&tmp_shell);
-            return Err(e.to_string());
-        }
-
-        if st.proxy.is_none() {
+        let started_here = st.proxy.is_none();
+        if started_here {
             let guard = Arc::new(Guard::new(
                 &self.directory,
                 self.allow_private,
@@ -1728,8 +1928,54 @@ impl ScriptRuntime {
             st.proxy = Some(proxy);
             st.control = Some(control);
         }
+        let actual_port = st.proxy.as_ref().map(|p| p.port).unwrap_or(self.port);
+        let write_files = (|| -> Result<(), String> {
+            let suffix = random_hex(4);
+            let tmp_profile = self.directory.join(format!(".profile.sb.{suffix}"));
+            let tmp_shell = self
+                .directory
+                .join(format!(".boxcop-script-shell.{suffix}"));
+            let stage_res = (|| -> io::Result<()> {
+                let mut pf = create_private_new(&tmp_profile, 0o600)?;
+                pf.write_all(
+                    profile(&self.home, &self.directory, actual_port, REGISTRY_PORT).as_bytes(),
+                )?;
+                pf.flush()?;
+                pf.sync_all()?;
+
+                let mut sf = create_private_new(&tmp_shell, 0o700)?;
+                sf.write_all(wrapper(&self.directory, actual_port, REGISTRY_PORT).as_bytes())?;
+                sf.flush()?;
+                sf.set_permissions(fs::Permissions::from_mode(0o755))?;
+                sf.sync_all()?;
+                Ok(())
+            })();
+            if let Err(e) = stage_res {
+                let _ = fs::remove_file(&tmp_profile);
+                let _ = fs::remove_file(&tmp_shell);
+                return Err(e.to_string());
+            }
+            if let Err(e) = fs::rename(&tmp_profile, self.directory.join("profile.sb")) {
+                let _ = fs::remove_file(&tmp_profile);
+                let _ = fs::remove_file(&tmp_shell);
+                return Err(e.to_string());
+            }
+            if let Err(e) = fs::rename(&tmp_shell, &self.shell) {
+                let _ = fs::remove_file(&tmp_shell);
+                return Err(e.to_string());
+            }
+            Ok(())
+        })();
+        if let Err(err) = write_files {
+            if started_here {
+                self.stop_locked(st);
+            }
+            return Err(err);
+        }
         if let Err(err) = enable_routing(&self.home, &self.directory, &self.shell) {
-            self.stop_locked(st);
+            if started_here {
+                self.stop_locked(st);
+            }
             return Err(err);
         }
         st.message = None;

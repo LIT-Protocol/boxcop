@@ -57,7 +57,7 @@ BoxCop runs across three privilege levels:
 | Local Rust Engine (boxcop-engine, unprivileged user, ~8 MB binary)      |
 |  - Registry proxy (127.0.0.1:8794): verifies Ed25519 feed, filters meta |
 |  - Containment proxy (127.0.0.1:8795): TLS SNI check + Host rewrite     |
-|  - sandbox-exec wrapper: denies direct network + persistence writes     |
+|  - sandbox-exec wrapper: denies direct net + default-deny write allowlist|
 |  - Read-only software inventory (never executes inspected binaries)     |
 +-------------------------------------------------------------------------+
 ```

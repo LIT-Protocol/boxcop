@@ -105,10 +105,16 @@ These are not fixed. Most are design limits that need more than a patch.
 
 ### Medium
 
-- **The containment sandbox allows by default.** A contained script can write
-  `.git/hooks`, other packages in `node_modules` or `~/.gitconfig`, and that code
-  later runs uncontained. Needs a write allowlist: package directory, cache and
-  temp.
+- **The containment sandbox allows reads and shared npm-cache writes.**
+  Both the npm install-script profile and `boxcop-engine --contain` now use
+  default-deny `(deny file-write*)` with a write allowlist (package directory or
+  working directory, npm cache, isolated per-run temp directory, and standard
+  `/dev/*` devices, plus trailing persistence denies), blocking writes to
+  `.git/hooks`, sibling packages in `node_modules`, and `~/.gitconfig`. Automatic
+  install-script containment still allows file reads (unlike `--contain`, which
+  denies credential reads) and keeps the shared npm cache writable (excluding
+  `<cache>/_npx`, though `_cacache` remains writable and can affect later
+  installs without a lockfile).
 - **Feed integrity also depends on the `package-feed-v2` branch.** The publisher's
   cached state on that branch is unsigned and is folded into the next signed
   feed. Anyone who can push the branch can add block records. Needs a hash check

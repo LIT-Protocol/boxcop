@@ -92,8 +92,11 @@ connect only to allowed destinations.
 
 **How.** npm's `script-shell` setting points at a BoxCop wrapper. The wrapper
 re-executes dependency install scripts under `sandbox-exec` with a profile that
-denies all network access except BoxCop's loopback listeners, and denies writes to
-shell startup files, `~/.npmrc` and LaunchAgents. A local proxy on
+denies all network access except BoxCop's loopback listeners, and denies all
+filesystem writes except an allowlist (the active package directory, npm cache,
+an isolated per-run `TMPDIR`, and standard `/dev/*` devices) with a trailing deny
+on shell startup files, `~/.npmrc`, `~/.gitconfig`, `~/.ssh`, agent configs,
+LaunchAgents, and BoxCop's state folders. A local proxy on
 `127.0.0.1:8795` allows a destination only if it is on the built-in list or
 allowed by the user for that package. Refused connections are recorded with the
 package name and the agent that started the install. The engine's `--contain`
@@ -105,9 +108,9 @@ mode applies the same sandbox and proxy to one command given on the command line
 | Contained single command | `engine/src/containment.rs` |
 | Docs | [install-script-protection.md](install-script-protection.md) |
 
-**Limits.** Automatic containment covers npm install scripts only. It limits
-outbound connections and a few write paths; a contained script can still read
-files and can misuse a host that is allowed. It applies at install time, so code
+**Limits.** Automatic containment covers npm install scripts only. It restricts
+outbound connections and enforces a default-deny write allowlist; a contained
+script can still read files, shares the npm cache, and can misuse a host that is allowed. It applies at install time, so code
 a package leaves behind runs normally later. `sandbox-exec` is deprecated by
 Apple. Not yet exercised in a signed, installed build at scale.
 

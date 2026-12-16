@@ -637,9 +637,9 @@ fn install_script_profile_is_a_write_allowlist_with_shared_credential_denials() 
         "exec /usr/bin/env \"$@\"",
         "'prisma'|'@prisma/client'|'@prisma/engines') x1=\"$nm\"/'.prisma' x2=\"$nm\"/'@prisma';;",
     ] {
-        assert!(w.contains(needle), "missing {needle} in {w}");
+        assert!(w.contains(needle), "wrapper is missing {needle}");
     }
-    assert!(!w.contains("eval"), "{w}");
+    assert!(!w.contains("eval"), "wrapper must not use eval");
 }
 
 #[test]
@@ -665,7 +665,7 @@ fn contained_npmrc_keeps_routing_and_drops_credentials() {
 
 #[test]
 fn secret_environment_names_match_in_rust_and_in_the_wrapper_grep() {
-    let secret = [
+    let removed = [
         "NPM_TOKEN",
         "NODE_AUTH_TOKEN",
         "GITHUB_TOKEN",
@@ -701,8 +701,11 @@ fn secret_environment_names_match_in_rust_and_in_the_wrapper_grep() {
         "NODE_USE_ENV_PROXY",
         "TOKENIZER_PATH",
     ];
-    for name in secret {
-        assert!(is_secret_env_name(name), "{name} should be removed");
+    for (index, name) in removed.iter().enumerate() {
+        assert!(
+            is_secret_env_name(name),
+            "removed[{index}] should be removed"
+        );
     }
     for name in kept {
         assert!(!is_secret_env_name(name), "{name} should be kept");
@@ -712,7 +715,7 @@ fn secret_environment_names_match_in_rust_and_in_the_wrapper_grep() {
     if !grep.exists() {
         return;
     }
-    let names: Vec<&str> = secret.iter().chain(kept.iter()).copied().collect();
+    let names: Vec<&str> = removed.iter().chain(kept.iter()).copied().collect();
     let filter = |args: &[&str], input: &str| -> String {
         let mut child = std::process::Command::new(grep)
             .args(args)
@@ -903,15 +906,18 @@ fn contained_install_script_writes_only_its_own_folder_temp_and_caches() {
     );
 
     let env_text = fs::read_to_string(fixture.join("env.txt")).unwrap();
-    for secret in [
+    for (index, marker) in [
         "FAKE_ENV_NPM_TOKEN",
         "FAKE_ENV_GITHUB_TOKEN",
         "FAKE_ENV_AWS",
         "FAKE_ENV_API_KEY",
         "FAKE_ENV_NPM_AUTH",
         "SSH_AUTH_SOCK",
-    ] {
-        assert!(!env_text.contains(secret), "{secret} leaked: {env_text}");
+    ]
+    .iter()
+    .enumerate()
+    {
+        assert!(!env_text.contains(marker), "marker {index} leaked");
     }
     assert!(env_text.contains("KEEP_ME=kept"));
     assert!(env_text.contains("MULTILINE=first\nGITHUB_TOKEN=forged\nlast"));

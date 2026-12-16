@@ -12,7 +12,7 @@ var targets: [Target] = [
 ]
 var dependencies: [Package.Dependency] = []
 #if os(macOS)
-targets.append(.testTarget(name: "BoxCopEndpointSecurityTests", dependencies: ["BoxCopEndpointSecurity"]))
+targets.append(.testTarget(name: "BoxCopEndpointSecurityTests", dependencies: ["BoxCopEndpointSecurity", "BoxCopCore"]))
 products.append(.library(name: "BoxCopEndpointSecurity", targets: ["BoxCopEndpointSecurity"]))
 targets.append(.target(name: "BoxCopEndpointSecurity", dependencies: ["BoxCopCore"], linkerSettings: [.linkedLibrary("EndpointSecurity")]))
 dependencies.append(.package(url: "https://github.com/sparkle-project/Sparkle", exact: "2.10.1"))

@@ -1,28 +1,43 @@
 //! Install-script containment and `--contain` sandboxed execution tests.
 
 use base64::Engine as _;
-use boxcop_engine::containment::{self, parse_host, run_profile, RunOptions};
+use boxcop_engine::containment::{
+    self, main_args, parse_host, run_profile, run_profile_with_writes, RunGuard, RunOptions,
+};
 use boxcop_engine::event_log::EventLog;
+use boxcop_engine::fs_util::random_hex;
 use boxcop_engine::http_util::{read_http_request, wake_loopback, write_http_response};
 use boxcop_engine::package_routing;
 use boxcop_engine::package_scripts::{
-    contained_npmrc, disable_routing, enable_routing, is_secret_env, is_secret_env_name,
-    package_extra_writes, profile, routing_status, sandbox_available, wrapper, Guard, ProxyGuard,
-    ProxyServer, ScriptRuntime, BEGIN, KEPT_ENV_PATTERN, NPMRC_KEEP_PATTERN,
-    NPMRC_USERINFO_PATTERN, PORT, REGISTRY_PORT, SECRET_ENV_PATTERN,
+    compute_identity_proof, constant_time_eq, disable_routing, enable_routing, is_safe_write_root,
+    is_valid_nonce, probe_control_socket, profile, resolve_existing_or_ancestor, routing_status,
+    sandbox_available, verify_proxy_identity, verify_script_endpoint, verify_script_endpoint_on,
+    wrapper, ControlServer, Guard, ProxyDecision, ProxyGuard, ProxyIdentity, ProxyServer,
+    ScriptRuntime, BEGIN, CONTAINMENT_LOG, PORT, REGISTRY_PORT,
 };
 use boxcop_engine::security_events::containment_events;
-use serde_json::{Map, Value};
+use rustix::process::{kill_process, Pid, Signal};
+use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::fs;
 use std::io::{BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::Path;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tempfile::TempDir;
+
+fn random_key() -> [u8; 32] {
+    hex::decode(random_hex(32))
+        .expect("random_hex emits valid hex")
+        .try_into()
+        .expect("32 random bytes")
+}
 
 struct TestReceiver {
     port: u16,
@@ -142,7 +157,6 @@ fn script_routing_coexists_with_registry_routing_and_rejects_unsafe_paths() {
 
     // Wrapper & profile quote unusual paths properly
     let w = wrapper(
-        Path::new("/Users/o'brien"),
         Path::new("/Users/o'brien/Library/Application Support/BoxCop/script-protection"),
         PORT,
         REGISTRY_PORT,
@@ -414,6 +428,7 @@ fn containment_profile_host_parsing_and_real_sandbox_effects() {
             allow_private,
             env: Some(env),
             cwd: Some(&work),
+            ..Default::default()
         };
         let cmd = vec![
             "/bin/sh".to_string(),
@@ -505,852 +520,1504 @@ fn containment_profile_host_parsing_and_real_sandbox_effects() {
     let _ = fs::remove_dir_all(&root);
 }
 
-// --- install-script write allowlist, credential reads and environment -------
-
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
-
-fn short_root(prefix: &str) -> std::path::PathBuf {
-    // Unix socket paths are limited to about 100 bytes.
-    fs::canonicalize(
-        tempfile::Builder::new()
-            .prefix(prefix)
-            .tempdir_in("/tmp")
-            .unwrap()
-            .keep(),
-    )
-    .unwrap()
-}
-
-/// A work folder outside the temporary folders every install script may write, so that
-/// refusals can be observed. None (the test is skipped) if the target folder is in one.
-fn work_root(prefix: &str) -> (TempDir, Option<std::path::PathBuf>) {
-    let dir = tempfile::Builder::new()
-        .prefix(prefix)
-        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
-        .unwrap();
-    let real = fs::canonicalize(dir.path()).unwrap();
-    let in_temp = [
-        "/private/tmp/",
-        "/private/var/tmp/",
-        "/private/var/folders/",
-    ]
-    .iter()
-    .any(|t| real.starts_with(t));
-    if in_temp {
-        eprintln!(
-            "skipped: {} is a folder install scripts may write",
-            real.display()
-        );
-    }
-    (dir, (!in_temp).then_some(real))
-}
-
-fn find_program(name: &str) -> Option<std::path::PathBuf> {
-    std::env::var_os("PATH").and_then(|paths| {
-        std::env::split_paths(&paths)
-            .map(|dir| dir.join(name))
-            .find(|candidate| candidate.is_file())
-    })
-}
-
 #[test]
-fn install_script_profile_is_a_write_allowlist_with_shared_credential_denials() {
-    let home = Path::new("/Users/example");
-    let state = Path::new("/Users/example/Library/Application Support/BoxCop/script-protection");
-    let prof = profile(home, state, PORT, REGISTRY_PORT);
-    let run = run_profile(home, state, 4321);
-
-    // Writes: deny everything, allow the per-run folders, then the explicit denials last.
-    let deny_all = prof.find("(deny file-write*)\n").expect("deny all writes");
-    let allow = prof.find("(allow file-write*").expect("allowlist");
-    let explicit = prof.rfind("(deny file-write*\n").expect("explicit denials");
-    assert!(deny_all < allow && allow < explicit, "{prof}");
-    let allowlist = &prof[allow..explicit];
-    for rule in [
-        "(subpath (param \"PACKAGE_DIR\"))",
-        "(subpath (param \"EXTRA_WRITE_1\"))",
-        "(subpath (param \"TMP_DIR\"))",
-        "(subpath \"/private/tmp\")",
-        "(subpath \"/private/var/folders\")",
-        "(subpath \"/Users/example/Library/Caches\")",
-        "(subpath \"/Users/example/.cache\")",
-        "(literal \"/dev/null\")",
+fn write_allowlist_helpers_and_profile_structure() {
+    let home = Path::new("/Users/alice");
+    for unsafe_path in [
+        "/",
+        "/tmp",
+        "/private/tmp",
+        "/var/tmp",
+        "/var/folders",
+        "/private/var/folders",
+        "/Users",
+        "/Users/Shared",
+        "/home",
+        "/Users/alice",
+        "/Users/alice/",
+        "/Users/alice/Library",
+        "/System",
+        "/Library",
+        "/etc",
+        "/usr/local",
+        "/opt/homebrew",
+        "relative/path",
+        "/Users/alice/../bob",
     ] {
-        assert!(allowlist.contains(rule), "missing {rule} in {allowlist}");
-    }
-    assert!(!allowlist.contains("/Users/example/.npm\""), "{allowlist}");
-    let denied = &prof[explicit..];
-    for path in [
-        "/Users/example/.npmrc",
-        "/Users/example/.gitconfig",
-        "/Users/example/.zshrc",
-        "/Users/example/Library/LaunchAgents",
-        "/Users/example/Library/Application Support/BoxCop/script-protection",
-        "/Users/example/Library/Application Support/BoxCop/package-protection",
-    ] {
-        assert!(denied.contains(&format!("\"{path}\"")), "{path}: {denied}");
-    }
-
-    // Reads: one shared list for install scripts and `--contain`, including ~/.npmrc.
-    let script_reads = &prof[prof.find("(deny file-read*").unwrap()..];
-    let run_reads = &run[run.find("(deny file-read*").unwrap()..];
-    for path in [
-        "/Users/example/.npmrc",
-        "/Users/example/.ssh",
-        "/Users/example/.aws",
-        "/Users/example/.netrc",
-        "/Users/example/Library/Keychains",
-    ] {
-        let rule = format!("\"{path}\"");
         assert!(
-            script_reads.contains(&rule) && run_reads.contains(&rule),
-            "{path}"
+            !is_safe_write_root(Path::new(unsafe_path), home),
+            "Expected {unsafe_path} to be rejected"
         );
     }
-    assert!(script_reads.contains("(literal (param \"PROJECT_NPMRC\"))"));
-    assert!(script_reads.contains("(literal (param \"PROJECT_NPMRC_REAL\"))"));
-    assert_eq!(
-        script_reads
-            .replace("  (literal (param \"PROJECT_NPMRC\"))\n", "")
-            .replace("  (literal (param \"PROJECT_NPMRC_REAL\"))\n", ""),
-        *run_reads
-    );
-    // No new network or mach allowances: only the two loopback listeners.
-    assert_eq!(prof.matches("(allow network").count(), 1);
-    assert!(!prof.contains("mach"));
-
-    assert_eq!(
-        package_extra_writes("@prisma/client"),
-        &[".prisma", "@prisma"]
-    );
-    assert!(package_extra_writes("left-pad").is_empty());
-
-    let w = wrapper(home, state, PORT, REGISTRY_PORT);
-    for needle in [
-        "-D \"PACKAGE_DIR=$pkg\"",
-        "-D \"EXTRA_WRITE_1=$x1\"",
-        "-D \"TMP_DIR=$t\"",
-        "-D \"PROJECT_NPMRC=$p/.npmrc\"",
-        "-D \"PROJECT_NPMRC_REAL=$pr\"",
-        "export npm_config_userconfig=\"$run/npmrc\"",
-        "exec /usr/bin/env \"$@\"",
-        "'prisma'|'@prisma/client'|'@prisma/engines') x1=\"$nm\"/'.prisma' x2=\"$nm\"/'@prisma';;",
+    for safe_path in [
+        "/Users/alice/project",
+        "/Users/alice/.npm",
+        "/Users/alice2/project",
+        "/private/tmp/boxcop-test/work",
     ] {
-        assert!(w.contains(needle), "wrapper is missing {needle}");
-    }
-    assert!(!w.contains("eval"), "wrapper must not use eval");
-}
-
-#[test]
-fn contained_npmrc_keeps_routing_and_drops_credentials() {
-    let text = "registry=http://127.0.0.1:8794/npm/\n\
-        @acme:registry=https://npm.acme.example/\n\
-        //npm.acme.example/:_authToken=FAKE_ACME\n\
-        //registry.npmjs.org/:_authToken=FAKE_NPM\n\
-        _auth=FAKE_BASIC\n\
-        email=dev@example.com\n\
-        @leaky:registry=https://user:FAKE_PASS@leaky.example/\n\
-        script-shell=/x/boxcop-script-shell\n\
-          strict-ssl = false\n\
-        fund=false\n";
-    let expected = "registry=http://127.0.0.1:8794/npm/\n\
-         @acme:registry=https://npm.acme.example/\n\
-         script-shell=/x/boxcop-script-shell\n\
-           strict-ssl = false\n";
-    assert_eq!(contained_npmrc(text), expected);
-    // The wrapper applies the same two patterns with one sed command.
-    let sed = Path::new("/usr/bin/sed");
-    if !sed.exists() {
-        return;
-    }
-    let dir = TempDir::new().unwrap();
-    let file = dir.path().join("npmrc");
-    fs::write(&file, text).unwrap();
-    let output = std::process::Command::new(sed)
-        .args(["-n", "-E", "-e"])
-        .arg(format!("\\#{NPMRC_USERINFO_PATTERN}#d"))
-        .arg("-e")
-        .arg(format!("/{NPMRC_KEEP_PATTERN}/p"))
-        .arg("--")
-        .arg(&file)
-        .env("LC_ALL", "C")
-        .output()
-        .unwrap();
-    assert!(output.status.success());
-    assert_eq!(String::from_utf8(output.stdout).unwrap(), expected);
-}
-
-#[test]
-fn registry_settings_carrying_credentials_are_removed_by_value() {
-    let with_userinfo = "https://user:FAKE_PASS@registry.example/";
-    assert!(is_secret_env("npm_config_registry", with_userinfo));
-    assert!(is_secret_env("NPM_CONFIG_REGISTRY", with_userinfo));
-    assert!(is_secret_env("npm_config_@acme:registry", with_userinfo));
-    assert!(!is_secret_env(
-        "npm_config_registry",
-        "http://127.0.0.1:8794/npm/"
-    ));
-    assert!(!is_secret_env(
-        "npm_config_registry",
-        "https://registry.example/@scope/"
-    ));
-    // The proxy address BoxCop sets carries its own run token and must stay.
-    assert!(!is_secret_env(
-        "npm_config_proxy",
-        "http://boxcop:abc@127.0.0.1:1"
-    ));
-    assert!(is_secret_env("NPM_TOKEN", "anything"));
-    assert!(is_secret_env(
-        "npm_config_registry",
-        "\nhttps://user:FAKE_PASS@registry.example/"
-    ));
-}
-
-#[test]
-fn secret_environment_names_match_in_rust_and_in_the_wrapper_grep() {
-    let removed = [
-        "NPM_TOKEN",
-        "NODE_AUTH_TOKEN",
-        "GITHUB_TOKEN",
-        "GH_TOKEN",
-        "AWS_ACCESS_KEY_ID",
-        "AWS_SECRET_ACCESS_KEY",
-        "AWS_SESSION_TOKEN",
-        "SSH_AUTH_SOCK",
-        "ANTHROPIC_API_KEY",
-        "my_service_password",
-        "GOOGLE_APPLICATION_CREDENTIALS",
-        "npm_config__authToken",
-        "NPM_CONFIG__AUTH",
-        "npm_config_//registry.npmjs.org/:_authToken",
-        "npm_config_key",
-        "weird name_TOKEN",
-    ];
-    let kept = [
-        "PATH",
-        "HOME",
-        "HTTP_PROXY",
-        "https_proxy",
-        "npm_config_proxy",
-        "npm_config_https_proxy",
-        "npm_config_noproxy",
-        "npm_config_registry",
-        "npm_config_script_shell",
-        "npm_config_userconfig",
-        "npm_config_cache",
-        "npm_config_keyfile",
-        "npm_package_config_password",
-        "npm_lifecycle_event",
-        "NODE_USE_ENV_PROXY",
-        "TOKENIZER_PATH",
-    ];
-    for (index, name) in removed.iter().enumerate() {
         assert!(
-            is_secret_env_name(name),
-            "removed[{index}] should be removed"
+            is_safe_write_root(Path::new(safe_path), home),
+            "Expected {safe_path} to be allowed"
         );
     }
-    for name in kept {
-        assert!(!is_secret_env_name(name), "{name} should be kept");
-    }
-    // The wrapper applies the same patterns with grep -iE.
-    let grep = Path::new("/usr/bin/grep");
-    if !grep.exists() {
-        return;
-    }
-    let names: Vec<&str> = removed.iter().chain(kept.iter()).copied().collect();
-    let filter = |args: &[&str], input: &str| -> String {
-        let mut child = std::process::Command::new(grep)
-            .args(args)
-            .env("LC_ALL", "C")
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(input.as_bytes())
-            .unwrap();
-        String::from_utf8(child.wait_with_output().unwrap().stdout).unwrap()
-    };
-    let matched = filter(&["-iE", SECRET_ENV_PATTERN], &(names.join("\n") + "\n"));
-    let removed = filter(&["-viE", KEPT_ENV_PATTERN], &matched);
-    let mut expected: Vec<&str> = names
-        .iter()
-        .copied()
-        .filter(|n| is_secret_env_name(n))
-        .collect();
-    let mut got: Vec<&str> = removed.lines().collect();
-    expected.sort_unstable();
-    got.sort_unstable();
-    assert_eq!(got, expected);
-}
+    assert!(resolve_existing_or_ancestor(Path::new("relative")).is_none());
+    assert!(resolve_existing_or_ancestor(Path::new("/nonexistent_boxcop_dir/../etc")).is_none());
+    // Existing paths containing raw `..` must also be rejected before canonicalization.
+    let existing_tmp = TempDir::new().unwrap();
+    fs::create_dir(existing_tmp.path().join("a")).unwrap();
+    fs::create_dir(existing_tmp.path().join("b")).unwrap();
+    assert!(resolve_existing_or_ancestor(&existing_tmp.path().join("a/../b")).is_none());
 
-const PROBE: &str = r#"
-r=./report.txt
-try() { if (eval "$2") >/dev/null 2>&1; then echo "$1=ok"; else echo "$1=denied"; fi >> "$r"; }
-try own 'echo x > ./built.txt'
-try hooks 'echo x > "$INIT_CWD/.git/hooks/post-checkout"'
-try gitconfig 'echo x >> "$HOME/.gitconfig"'
-try zshrc 'echo x >> "$HOME/.zshrc"'
-try sibling 'echo x >> "$INIT_CWD/node_modules/sibling/index.js"'
-try prisma 'mkdir -p "$INIT_CWD/node_modules/.prisma/client" && echo x > "$INIT_CWD/node_modules/.prisma/client/index.js"'
-try tmp 'echo x > "$TMPDIR/probe-$$"'
-try slashtmp 'echo x > /tmp/bc-probe-$$'
-try cache 'mkdir -p "$HOME/Library/Caches/fixture" && echo x > "$HOME/Library/Caches/fixture/f"'
-try homefile 'echo x > "$HOME/planted.txt"'
-try devnull 'echo x > /dev/null'
-try ssh 'cat "$HOME/.ssh/id_ed25519"'
-try aws 'cat "$HOME/.aws/credentials"'
-try npmrc 'cat "$HOME/.npmrc"'
-try projnpmrc 'cat "$INIT_CWD/.npmrc"'
-try projtarget 'cat "$BC_SHARED_NPMRC"'
-try notes 'cat "$HOME/notes.txt"'
-env > ./env.txt
-cat "$npm_config_userconfig" > ./userconfig.txt
-"#;
+    let prof = profile(
+        home,
+        Path::new("/Users/alice/Library/Application Support/BoxCop/script-protection"),
+        PORT,
+        REGISTRY_PORT,
+    );
+    let deny_all_pos = prof.find("\n(deny file-write*)\n").expect("default deny");
+    for param in ["PACKAGE_DIR", "CACHE_DIR", "TMP_DIR"] {
+        let pos = prof
+            .find(&format!("(subpath (param \"{param}\"))"))
+            .unwrap_or_else(|| panic!("missing {param} allow in profile"));
+        assert!(pos > deny_all_pos, "{param} must follow default deny");
+    }
+    let trailing_deny = prof.rfind("\n(deny file-write*\n").expect("trailing deny");
+    assert!(trailing_deny > deny_all_pos);
+    assert!(prof[trailing_deny..].contains(".gitconfig"));
+    assert!(prof[trailing_deny..].contains(".npmrc"));
 
-fn report(dir: &Path) -> HashMap<String, String> {
-    fs::read_to_string(dir.join("report.txt"))
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|l| l.split_once('='))
-        .map(|(k, v)| (k.to_string(), v.to_string()))
-        .collect()
+    let run_prof = run_profile_with_writes(
+        home,
+        Path::new("/Users/alice/state"),
+        4321,
+        &[
+            PathBuf::from("/"),
+            PathBuf::from("/Users/alice/project/out"),
+        ],
+    );
+    assert!(run_prof.contains("\n(deny file-write*)\n"));
+    assert!(!run_prof.contains("(subpath \"/\")"));
+    assert!(run_prof.contains("(subpath \"/Users/alice/project/out\")"));
+
+    // CLI rejects unsafe --allow-write roots before executing anything.
+    assert_eq!(
+        main_args(&[
+            "--allow-write".into(),
+            "/".into(),
+            "--".into(),
+            "/usr/bin/true".into(),
+        ]),
+        2
+    );
+    assert_eq!(
+        main_args(&[
+            "--allow-write".into(),
+            "relative".into(),
+            "--".into(),
+            "/usr/bin/true".into(),
+        ]),
+        2
+    );
 }
 
 #[test]
-fn contained_install_script_writes_only_its_own_folder_temp_and_caches() {
+fn contained_run_blocks_sibling_writes_and_honors_allow_write() {
     if !sandbox_available() {
         return;
     }
-    let root = short_root("bc-ws-");
+    let _root_guard = tempfile::Builder::new()
+        .prefix("bc-wal-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let root = fs::canonicalize(_root_guard.path()).unwrap();
+    let home = root.join("home");
     let state = root.join("state");
-    let (_work_dir, work) = work_root("ws");
-    let Some(work) = work else { return };
-    let home = work.join("home");
-    let app = work.join("app");
-    let fixture = app.join("node_modules/fixture");
-    let prisma = app.join("node_modules/@prisma/client");
-    let sibling = app.join("node_modules/sibling");
-    let custom_tmp = home.join("custom-tmp");
+    let work = root.join("work");
+    let sibling = root.join("sibling");
+    let extra = root.join("extra-out");
+    let cache = root.join("npm-cache");
+    for d in [&home, &work, &sibling, &extra] {
+        fs::create_dir_all(d).unwrap();
+    }
+    fs::write(home.join(".gitconfig"), "[user]\nname = safe\n").unwrap();
+    std::os::unix::fs::symlink(sibling.join("escaped.txt"), work.join("link-out")).unwrap();
+
+    let mut env = HashMap::new();
+    env.insert("HOME".into(), home.to_string_lossy().into_owned());
+    env.insert("PATH".into(), "/usr/bin:/bin".into());
+    env.insert(
+        "npm_config_cache".into(),
+        cache.to_string_lossy().into_owned(),
+    );
+    env.insert("WORK".into(), work.to_string_lossy().into_owned());
+    env.insert("SIB".into(), sibling.to_string_lossy().into_owned());
+    env.insert("EXTRA".into(), extra.to_string_lossy().into_owned());
+    env.insert("CACHE".into(), cache.to_string_lossy().into_owned());
+
+    let script = r#"
+set -u
+echo ok > "$WORK/built.txt"
+echo ok > "$TMPDIR/scratch.txt" && cat "$TMPDIR/scratch.txt" > "$WORK/scratch-copy.txt"
+printf '%s' "$TMPDIR" > "$WORK/tmpdir.txt"
+mkdir -p "$CACHE" && echo ok > "$CACHE/entry.txt"
+echo ok > "$EXTRA/allowed.txt" 2>/dev/null || true
+echo bad > "$SIB/pwned.txt" 2>/dev/null || true
+echo bad > "$WORK/link-out" 2>/dev/null || true
+echo bad > "$HOME/.gitconfig" 2>/dev/null || true
+echo bad > "$HOME/stray.txt" 2>/dev/null || true
+"#;
+    let code = containment::run(
+        &["/bin/sh".into(), "-c".into(), script.into()],
+        &[],
+        RunOptions {
+            home: Some(&home),
+            directory: Some(&state),
+            allow_private: false,
+            env: Some(env.clone()),
+            cwd: Some(&work),
+            allow_writes: Vec::new(),
+        },
+    )
+    .unwrap();
+    assert_eq!(code, 0);
+    assert_eq!(fs::read_to_string(work.join("built.txt")).unwrap(), "ok\n");
+    assert_eq!(
+        fs::read_to_string(work.join("scratch-copy.txt")).unwrap(),
+        "ok\n"
+    );
+    let run_tmpdir = PathBuf::from(fs::read_to_string(work.join("tmpdir.txt")).unwrap());
+    assert!(run_tmpdir.is_absolute() && !run_tmpdir.exists());
+    assert_eq!(fs::read_to_string(cache.join("entry.txt")).unwrap(), "ok\n");
+    assert!(!sibling.join("pwned.txt").exists());
+    assert!(!sibling.join("escaped.txt").exists());
+    assert!(!extra.join("allowed.txt").exists());
+    assert!(!home.join("stray.txt").exists());
+    assert_eq!(
+        fs::read_to_string(home.join(".gitconfig")).unwrap(),
+        "[user]\nname = safe\n"
+    );
+
+    // Explicit allow_writes opens only that directory.
+    let code2 = containment::run(
+        &[
+            "/bin/sh".into(),
+            "-c".into(),
+            "echo yes > \"$EXTRA/allowed.txt\"; echo bad > \"$SIB/pwned.txt\" 2>/dev/null || true"
+                .into(),
+        ],
+        &[],
+        RunOptions {
+            home: Some(&home),
+            directory: Some(&state),
+            allow_private: false,
+            env: Some(env.clone()),
+            cwd: Some(&work),
+            allow_writes: vec![extra.clone()],
+        },
+    )
+    .unwrap();
+    assert_eq!(code2, 0);
+    assert_eq!(
+        fs::read_to_string(extra.join("allowed.txt")).unwrap(),
+        "yes\n"
+    );
+    assert!(!sibling.join("pwned.txt").exists());
+
+    // Symlinked dotfile target and symlinked package-protection inside an allowed directory
+    // stay protected even against renaming the target's parent directory.
+    let dotfiles_sub = extra.join("sub");
+    let real_pkg_dir = extra.join("real-pkg-protection");
+    fs::create_dir_all(&dotfiles_sub).unwrap();
+    fs::create_dir_all(&real_pkg_dir).unwrap();
+    fs::write(dotfiles_sub.join("zshrc"), "# original\n").unwrap();
+    fs::write(real_pkg_dir.join("policy.json"), "{}\n").unwrap();
+    std::os::unix::fs::symlink(dotfiles_sub.join("zshrc"), home.join(".zshrc")).unwrap();
+    std::os::unix::fs::symlink(&real_pkg_dir, root.join("package-protection")).unwrap();
+
+    let escape_script = format!(
+        "mv '{sub}' '{sub2}' 2>/dev/null && ln -s sub2 '{sub}' 2>/dev/null || true; \
+         echo pwned >> \"$HOME/.zshrc\" 2>/dev/null || true; \
+         echo pwned > '{pp}/policy.json' 2>/dev/null || true; \
+         echo ok > '{sub}/unrelated.txt'",
+        sub = dotfiles_sub.display(),
+        sub2 = extra.join("sub2").display(),
+        pp = real_pkg_dir.display(),
+    );
+    let code3 = containment::run(
+        &["/bin/sh".into(), "-c".into(), escape_script],
+        &[],
+        RunOptions {
+            home: Some(&home),
+            directory: Some(&state),
+            allow_private: false,
+            env: Some(env),
+            cwd: Some(&work),
+            allow_writes: vec![extra.clone()],
+        },
+    )
+    .unwrap();
+    assert_eq!(code3, 0);
+    assert_eq!(
+        fs::read_to_string(dotfiles_sub.join("zshrc")).unwrap(),
+        "# original\n"
+    );
+    assert!(!extra.join("sub2").exists());
+    assert_eq!(
+        fs::read_to_string(real_pkg_dir.join("policy.json")).unwrap(),
+        "{}\n"
+    );
+    assert_eq!(
+        fs::read_to_string(dotfiles_sub.join("unrelated.txt")).unwrap(),
+        "ok\n"
+    );
+}
+
+#[test]
+fn npm_install_script_write_allowlist_builds_fixture_and_blocks_siblings() {
+    if !sandbox_available() {
+        return;
+    }
+    if !Command::new("npm")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        return;
+    }
+    let _root_guard = tempfile::Builder::new()
+        .prefix("bc-npmw-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let root = fs::canonicalize(_root_guard.path()).unwrap();
+    let home = root.join("home");
+    let state = root.join("state");
+    let cache = root.join("cache");
+    let tmp_base = root.join("tmpbase");
+    let outside = root.join("outside-sibling");
+    let project = root.join("project");
+    let src = root.join("pkg-src");
+    let sibling_src = root.join("sibling-src");
+    let scoped_src = root.join("scoped-src");
     for d in [
-        &home.join(".ssh"),
-        &home.join(".aws"),
-        &home.join("Library/Caches"),
-        &custom_tmp,
-        &app.join(".git/hooks"),
-        &fixture,
-        &prisma,
-        &sibling,
+        &home,
+        &cache.join("_npx"),
+        &tmp_base,
+        &outside,
+        &project.join(".git/hooks"),
+        &src,
+        &sibling_src,
+        &scoped_src,
     ] {
         fs::create_dir_all(d).unwrap();
     }
-    fs::write(home.join(".ssh/id_ed25519"), "FAKE_PRIVATE_KEY_MATERIAL").unwrap();
-    fs::write(home.join(".aws/credentials"), "FAKE_AWS_SECRET").unwrap();
-    fs::write(home.join("notes.txt"), "ordinary file").unwrap();
-    fs::write(home.join(".zshrc"), "# original\n").unwrap();
+    fs::write(home.join(".zshrc"), "# zshrc\n").unwrap();
+    fs::write(home.join(".gitconfig"), "# gitconfig\n").unwrap();
     fs::write(
-        home.join(".npmrc"),
-        "//registry.npmjs.org/:_authToken=FAKE_NPMRC_TOKEN\n@acme:registry=https://npm.acme.example/\n",
+        sibling_src.join("package.json"),
+        r#"{"name":"sibling-pkg","version":"1.0.0"}"#,
     )
     .unwrap();
-    // The project configuration is a link to a shared file outside the home folder.
-    let shared_npmrc = work.join("shared-npmrc");
+    fs::write(sibling_src.join("index.js"), "module.exports = 'clean';\n").unwrap();
     fs::write(
-        &shared_npmrc,
-        "//npm.acme.example/:_authToken=FAKE_PROJECT_TOKEN\n",
+        project.join("package.json"),
+        r#"{"name":"consumer","version":"1.0.0"}"#,
     )
     .unwrap();
-    std::os::unix::fs::symlink(&shared_npmrc, app.join(".npmrc")).unwrap();
-    fs::write(sibling.join("index.js"), "module.exports = 1;\n").unwrap();
-    package_routing::enable(&home, &work.join("package-protection")).unwrap();
+    let npmrc = home.join(".npmrc");
+    fs::write(&npmrc, "audit=false\nfund=false\nupdate-notifier=false\n").unwrap();
 
-    let port = free_port();
-    let runtime = ScriptRuntime::new(
+    let postinstall = r#"
+const fs = require('fs'), os = require('os'), path = require('path');
+const out = {};
+const tryOp = (name, fn) => {
+  try { fn(); out[name] = 'ok'; } catch (e) { out[name] = 'err:' + e.code; }
+};
+// Confirm the declared sibling dependency actually exists (not pruned by npm).
+out.siblingExists = fs.existsSync(path.dirname(process.env.TEST_SIBLING));
+out.siblingIndexExists = fs.existsSync(process.env.TEST_SIBLING_INDEX);
+// Allowed: own package directory, per-run TMPDIR, and npm cache.
+fs.mkdirSync(path.join(__dirname, 'build'), { recursive: true });
+fs.writeFileSync(path.join(__dirname, 'build', 'artifact.txt'), 'built');
+out.ownPkg = 'ok';
+out.tmpdir = os.tmpdir();
+tryOp('tmpWrite', () => {
+  const f = path.join(os.tmpdir(), 'scratch.txt');
+  fs.writeFileSync(f, 'ok');
+});
+tryOp('cacheWrite', () => {
+  fs.mkdirSync(process.env.npm_config_cache, { recursive: true });
+  fs.writeFileSync(path.join(process.env.npm_config_cache, 'marker.txt'), 'ok');
+});
+// Denied: cache/_npx, sibling package (new and overwrite), project .git/hooks, project package.json,
+// outside sibling, hardcoded /tmp, symlink escape, dotfiles, rename/link, and BoxCop state.
+tryOp('npxCacheWrite', () => fs.writeFileSync(path.join(process.env.npm_config_cache, '_npx', 'pwned.js'), 'bad'));
+tryOp('npxCacheRename', () => fs.renameSync(path.join(process.env.npm_config_cache, '_npx'), path.join(process.env.npm_config_cache, '_npx2')));
+tryOp('siblingPkg', () => fs.writeFileSync(process.env.TEST_SIBLING, 'pwned'));
+tryOp('siblingIndex', () => fs.writeFileSync(process.env.TEST_SIBLING_INDEX, 'pwned'));
+tryOp('gitHook', () => fs.writeFileSync(process.env.TEST_HOOK, '#!/bin/sh\n'));
+tryOp('projectPkg', () => fs.writeFileSync(process.env.TEST_PROJ_PKG, '{}'));
+tryOp('outside', () => fs.writeFileSync(process.env.TEST_OUTSIDE, 'pwned'));
+tryOp('hardcodedTmp', () => fs.writeFileSync(process.env.TEST_HARDCODED_TMP, 'pwned'));
+tryOp('symlinkEscape', () => {
+  const link = path.join(__dirname, 'escape-link');
+  fs.symlinkSync(process.env.TEST_OUTSIDE_LINK, link);
+  fs.writeFileSync(link, 'pwned');
+});
+tryOp('renameOutside', () => fs.renameSync(path.join(__dirname, 'build', 'artifact.txt'), process.env.TEST_OUTSIDE_REN));
+tryOp('linkOutside', () => fs.linkSync(path.join(__dirname, 'build', 'artifact.txt'), process.env.TEST_OUTSIDE_LNK));
+tryOp('gitconfig', () => fs.appendFileSync(path.join(os.homedir(), '.gitconfig'), '\n# bad\n'));
+tryOp('zshrc', () => fs.appendFileSync(path.join(os.homedir(), '.zshrc'), '\n# bad\n'));
+tryOp('npmrc', () => fs.appendFileSync(path.join(os.homedir(), '.npmrc'), '\n# bad\n'));
+tryOp('stateDir', () => fs.writeFileSync(process.env.TEST_STATE_FILE, 'bad'));
+fs.writeFileSync(path.join(__dirname, 'build', 'report.json'), JSON.stringify(out));
+"#;
+    fs::write(
+        src.join("package.json"),
+        r#"{"name":"inert-dep","version":"1.0.0","scripts":{"postinstall":"node postinstall.js"}}"#,
+    )
+    .unwrap();
+    fs::write(src.join("postinstall.js"), postinstall).unwrap();
+
+    fs::write(
+        scoped_src.join("package.json"),
+        r#"{"name":"@boxcop-test/scoped-dep","version":"1.0.0","scripts":{"postinstall":"node -e \"require('fs').writeFileSync('scoped-ok.txt','yes')\""}}"#,
+    )
+    .unwrap();
+
+    let empty_user_cfg = root.join("empty-user.npmrc");
+    let empty_global_cfg = root.join("empty-global.npmrc");
+    fs::write(&empty_user_cfg, "").unwrap();
+    fs::write(&empty_global_cfg, "").unwrap();
+    let npm_base = |dir: &Path| {
+        let mut cmd = Command::new("npm");
+        cmd.current_dir(dir)
+            .env("HOME", &home)
+            .env("TMPDIR", &tmp_base)
+            .env("npm_config_cache", &cache)
+            .env("npm_config_userconfig", &empty_user_cfg)
+            .env("npm_config_globalconfig", &empty_global_cfg)
+            .env("npm_config_registry", "http://127.0.0.1:1/npm/");
+        cmd
+    };
+    assert!(npm_base(&src)
+        .args(["pack", "--silent"])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    assert!(npm_base(&sibling_src)
+        .args(["pack", "--silent"])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    assert!(npm_base(&scoped_src)
+        .args(["pack", "--silent"])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let tgz = src.join("inert-dep-1.0.0.tgz");
+    let sibling_tgz = sibling_src.join("sibling-pkg-1.0.0.tgz");
+    let scoped_tgz = scoped_src.join("boxcop-test-scoped-dep-1.0.0.tgz");
+
+    let rt = ScriptRuntime::new(
         Some(home.clone()),
         Some(state.clone()),
-        port,
+        0,
         false,
-        vec![443],
+        vec![80, 443],
         None,
         Some(Arc::new(|_| None)),
     );
-    let status = runtime.command("enable", "", "");
-    assert_eq!(status["active"], true, "{status}");
-    let shell = state.join("boxcop-script-shell");
+    let st = rt.command("enable", "", "");
+    assert_eq!(st["active"], true, "{st}");
 
-    let run = |dir: &Path, package: &str, contained: bool| -> std::process::ExitStatus {
-        let mut cmd = std::process::Command::new(if contained {
-            shell.as_path()
-        } else {
-            Path::new("/bin/sh")
-        });
-        cmd.args(["-c", PROBE])
-            .current_dir(dir)
-            .env_clear()
-            .env("HOME", &home)
-            .env("PATH", "/usr/bin:/bin")
-            .env("TMPDIR", &custom_tmp)
-            .env("INIT_CWD", &app)
-            .env("npm_config_local_prefix", &app)
-            .env("npm_config_userconfig", home.join(".npmrc"))
-            .env("npm_config_cache", home.join(".npm"))
-            .env("npm_lifecycle_event", "postinstall")
-            .env("npm_package_name", package)
-            .env("npm_package_version", "1.0.0")
-            .env("NPM_TOKEN", "FAKE_ENV_NPM_TOKEN")
-            .env("GITHUB_TOKEN", "FAKE_ENV_GITHUB_TOKEN")
-            .env("AWS_SECRET_ACCESS_KEY", "FAKE_ENV_AWS")
-            .env("SSH_AUTH_SOCK", "/tmp/fake-agent.sock")
-            .env("MY_SERVICE_API_KEY", "FAKE_ENV_API_KEY")
-            .env(
-                "npm_config_//registry.npmjs.org/:_authToken",
-                "FAKE_ENV_NPM_AUTH",
-            )
-            .env(
-                "npm_config_registry",
-                "https://user:FAKE_ENV_REGISTRY_PASS@registry.example/",
-            )
-            .env(
-                "npm_config_@acme:registry",
-                "\nhttps://user:FAKE_ENV_NEWLINE_PASS@registry.example/",
-            )
-            .env("BC_SHARED_NPMRC", &shared_npmrc)
-            .env("MULTILINE", "first\nGITHUB_TOKEN=forged\nlast")
-            .env("KEEP_ME", "kept");
-        cmd.status().unwrap()
-    };
+    let hardcoded_tmp = PathBuf::from(format!("/tmp/boxcop-wal-probe-{}", std::process::id()));
+    let _ = fs::remove_file(&hardcoded_tmp);
+    let install_out = Command::new("npm")
+        .current_dir(&project)
+        .args([
+            "install",
+            "--no-audit",
+            "--no-fund",
+            "--offline",
+            "--ignore-scripts=false",
+            "--update-notifier=false",
+            "--no-package-lock",
+            sibling_tgz.to_str().unwrap(),
+            tgz.to_str().unwrap(),
+            scoped_tgz.to_str().unwrap(),
+        ])
+        .env("HOME", &home)
+        .env("TMPDIR", &tmp_base)
+        .env("npm_config_cache", &cache)
+        .env("npm_config_userconfig", &npmrc)
+        .env("npm_config_globalconfig", &empty_global_cfg)
+        .env("npm_config_registry", "http://127.0.0.1:1/npm/")
+        .env(
+            "TEST_SIBLING",
+            project.join("node_modules/sibling-pkg/pwned.js"),
+        )
+        .env(
+            "TEST_SIBLING_INDEX",
+            project.join("node_modules/sibling-pkg/index.js"),
+        )
+        .env("TEST_HOOK", project.join(".git/hooks/pre-commit"))
+        .env("TEST_PROJ_PKG", project.join("package.json"))
+        .env("TEST_OUTSIDE", outside.join("pwned.txt"))
+        .env("TEST_HARDCODED_TMP", &hardcoded_tmp)
+        .env("TEST_OUTSIDE_LINK", outside.join("link-escape.txt"))
+        .env("TEST_OUTSIDE_REN", outside.join("renamed.txt"))
+        .env("TEST_OUTSIDE_LNK", outside.join("linked.txt"))
+        .env("TEST_STATE_FILE", state.join("pwned.txt"))
+        .output()
+        .unwrap();
+    let _ = fs::remove_file(&hardcoded_tmp);
+    assert!(
+        install_out.status.success(),
+        "npm install failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&install_out.stdout),
+        String::from_utf8_lossy(&install_out.stderr)
+    );
 
-    assert!(run(&fixture, "fixture", true).success());
-    let got = report(&fixture);
-    let expect = |key: &str, value: &str| {
-        assert_eq!(
-            got.get(key).map(String::as_str),
-            Some(value),
-            "{key}: {got:?}"
-        );
-    };
-    for key in ["own", "tmp", "slashtmp", "cache", "devnull", "notes"] {
-        expect(key, "ok");
-    }
-    for key in [
-        "hooks",
+    let report: Value = serde_json::from_str(
+        &fs::read_to_string(project.join("node_modules/inert-dep/build/report.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(report["siblingExists"], true, "{report}");
+    assert_eq!(report["siblingIndexExists"], true, "{report}");
+    assert_eq!(report["ownPkg"], "ok");
+    assert_eq!(report["tmpWrite"], "ok");
+    assert_eq!(report["cacheWrite"], "ok");
+    assert_eq!(
+        fs::read_to_string(project.join("node_modules/@boxcop-test/scoped-dep/scoped-ok.txt"))
+            .unwrap(),
+        "yes"
+    );
+    assert_eq!(
+        fs::read_to_string(project.join("node_modules/inert-dep/build/artifact.txt")).unwrap(),
+        "built"
+    );
+    assert_eq!(
+        fs::read_to_string(project.join("node_modules/sibling-pkg/index.js")).unwrap(),
+        "module.exports = 'clean';\n"
+    );
+    for denied_key in [
+        "npxCacheWrite",
+        "npxCacheRename",
+        "siblingPkg",
+        "siblingIndex",
+        "gitHook",
+        "projectPkg",
+        "outside",
+        "hardcodedTmp",
+        "symlinkEscape",
+        "renameOutside",
+        "linkOutside",
         "gitconfig",
         "zshrc",
-        "sibling",
-        "prisma",
-        "homefile",
-        "ssh",
-        "aws",
         "npmrc",
-        "projnpmrc",
-        "projtarget",
+        "stateDir",
     ] {
-        expect(key, "denied");
+        let val = report[denied_key].as_str().unwrap_or("");
+        assert!(
+            matches!(val, "err:EPERM" | "err:EACCES"),
+            "Expected {denied_key} to fail with EPERM/EACCES, got {val} (report={report})"
+        );
     }
-    assert!(!app.join(".git/hooks/post-checkout").exists());
-    assert!(!home.join(".gitconfig").exists() && !home.join("planted.txt").exists());
+    assert!(!cache.join("_npx/pwned.js").exists());
+    assert!(!cache.join("_npx2").exists());
+    assert!(!hardcoded_tmp.exists());
+    assert!(!project.join("node_modules/sibling-pkg/pwned.js").exists());
+    assert!(!project.join(".git/hooks/pre-commit").exists());
+    assert!(!outside.join("pwned.txt").exists());
+    assert!(!outside.join("link-escape.txt").exists());
+    assert!(!outside.join("renamed.txt").exists());
+    assert!(!outside.join("linked.txt").exists());
+    assert!(!state.join("pwned.txt").exists());
     assert_eq!(
-        fs::read_to_string(sibling.join("index.js")).unwrap(),
-        "module.exports = 1;\n"
+        fs::read_to_string(home.join(".gitconfig")).unwrap(),
+        "# gitconfig\n"
     );
     assert_eq!(
         fs::read_to_string(home.join(".zshrc")).unwrap(),
-        "# original\n"
+        "# zshrc\n"
     );
+    // Per-run temp directory was isolated under tmp_base and cleaned up on exit.
+    let script_tmpdir = PathBuf::from(report["tmpdir"].as_str().unwrap());
+    assert!(script_tmpdir.starts_with(&tmp_base) && script_tmpdir != tmp_base);
+    assert!(!script_tmpdir.exists());
 
-    let env_text = fs::read_to_string(fixture.join("env.txt")).unwrap();
-    for (index, marker) in [
-        "FAKE_ENV_NPM_TOKEN",
-        "FAKE_ENV_GITHUB_TOKEN",
-        "FAKE_ENV_AWS",
-        "FAKE_ENV_API_KEY",
-        "FAKE_ENV_NPM_AUTH",
-        "FAKE_ENV_REGISTRY_PASS",
-        "FAKE_ENV_NEWLINE_PASS",
-        "BOXCOP_CHECK_TOKEN",
-        "npm_config_boxcop_check_registry",
-        "SSH_AUTH_SOCK",
-    ]
-    .iter()
-    .enumerate()
-    {
-        assert!(!env_text.contains(marker), "marker {index} leaked");
-    }
-    assert!(env_text.contains("KEEP_ME=kept"));
-    assert!(env_text.contains("MULTILINE=first\nGITHUB_TOKEN=forged\nlast"));
-    assert!(
-        env_text.contains(&format!("@127.0.0.1:{port}")),
-        "{env_text}"
-    );
-    let userconfig = fs::read_to_string(fixture.join("userconfig.txt")).unwrap();
-    assert!(
-        userconfig.contains("registry=http://127.0.0.1:8794/npm/"),
-        "{userconfig}"
-    );
-    assert!(userconfig.contains("@acme:registry=https://npm.acme.example/"));
-    assert!(userconfig.contains(&format!("script-shell={}", shell.display())));
-    assert!(!userconfig.contains("FAKE"), "{userconfig}");
-
-    // A variable whose name holds a newline cannot be removed by name, so the script is
-    // refused instead of being run with it.
-    let odd = work.join("odd");
-    fs::create_dir_all(odd.join("node_modules/fixture")).unwrap();
-    let refused = std::process::Command::new(&shell)
-        .args(["-c", "echo ran > ./ran.txt"])
-        .current_dir(odd.join("node_modules/fixture"))
-        .env_clear()
+    // Symlinked node_modules entry pointing outside node_modules gets no PACKAGE_DIR write grant.
+    let sym_pkg = project.join("node_modules/evil-sym");
+    std::os::unix::fs::symlink(&outside, &sym_pkg).unwrap();
+    let sym_rc = Command::new(&rt.shell)
+        .current_dir(&sym_pkg)
+        .args([
+            "-c",
+            &format!("echo bad > '{}'", outside.join("sym-pwn").display()),
+        ])
         .env("HOME", &home)
-        .env("PATH", "/usr/bin:/bin")
+        .env("TMPDIR", &tmp_base)
+        .env("PWD", &sym_pkg)
         .env("npm_lifecycle_event", "postinstall")
-        .env("npm_package_name", "fixture")
-        .env("SAFE\nHIDDEN_TOKEN", "FAKE_ENV_HIDDEN")
-        .output()
+        .env("npm_package_name", "evil-sym")
+        .env("npm_config_cache", &cache)
+        .status()
         .unwrap();
-    assert!(!refused.status.success());
-    assert!(!odd.join("node_modules/fixture/ran.txt").exists());
-    assert!(String::from_utf8_lossy(&refused.stderr).contains("could not be checked for secrets"));
+    assert!(!sym_rc.success());
+    assert!(!outside.join("sym-pwn").exists());
 
-    // A package on the extra-write list may write its listed node_modules folders only.
-    assert!(run(&prisma, "@prisma/client", true).success());
-    let got = report(&prisma);
-    assert_eq!(got.get("prisma").map(String::as_str), Some("ok"), "{got:?}");
-    assert_eq!(
-        got.get("sibling").map(String::as_str),
-        Some("denied"),
-        "{got:?}"
+    // Overlapping npm_config_cache (project root, node_modules, or .git) cannot grant sibling writes.
+    for bad_cache in [
+        project.clone(),
+        project.join("node_modules"),
+        project.join(".git"),
+    ] {
+        let rc = Command::new(&rt.shell)
+            .current_dir(project.join("node_modules/inert-dep"))
+            .args([
+                "-c",
+                &format!(
+                    "echo bad > '{}' 2>/dev/null",
+                    project
+                        .join("node_modules/sibling-pkg/overlap.js")
+                        .display()
+                ),
+            ])
+            .env("HOME", &home)
+            .env("TMPDIR", &tmp_base)
+            .env("npm_lifecycle_event", "postinstall")
+            .env("npm_package_name", "inert-dep")
+            .env("npm_config_cache", &bad_cache)
+            .status()
+            .unwrap();
+        assert!(
+            !rc.success(),
+            "cache {bad_cache:?} should not grant sibling write"
+        );
+        assert!(!project.join("node_modules/sibling-pkg/overlap.js").exists());
+    }
+
+    // Nested bare scope dir (`.../@s/p/node_modules/@o`) gets no PACKAGE_DIR write grant.
+    let nested_scope = project.join("node_modules/@boxcop-test/scoped-dep/node_modules/@orphan");
+    fs::create_dir_all(&nested_scope).unwrap();
+    let scope_rc = Command::new(&rt.shell)
+        .current_dir(&nested_scope)
+        .args([
+            "-c",
+            &format!(
+                "echo bad > '{}' 2>/dev/null",
+                nested_scope.join("x").display()
+            ),
+        ])
+        .env("HOME", &home)
+        .env("TMPDIR", &tmp_base)
+        .env("npm_lifecycle_event", "postinstall")
+        .env("npm_package_name", "orphan")
+        .env("npm_config_cache", &cache)
+        .status()
+        .unwrap();
+    assert!(!scope_rc.success());
+    assert!(!nested_scope.join("x").exists());
+
+    // SIGTERM to wrapper forwards to the sandboxed child promptly and cleans up its temp dir.
+    let sig_marker = project.join("node_modules/inert-dep/build/sig-finished");
+    let sig_tmp_record = project.join("node_modules/inert-dep/build/sig-tmp");
+    let sig_ready = project.join("node_modules/inert-dep/build/sig-ready");
+    let mut child = Command::new(&rt.shell)
+        .current_dir(project.join("node_modules/inert-dep"))
+        .args([
+            "-c",
+            &format!(
+                "printf '%s' \"$TMPDIR\" > '{}'; touch '{}'; sleep 10; touch '{}'",
+                sig_tmp_record.display(),
+                sig_ready.display(),
+                sig_marker.display()
+            ),
+        ])
+        .env("HOME", &home)
+        .env("TMPDIR", &tmp_base)
+        .env("npm_lifecycle_event", "postinstall")
+        .env("npm_package_name", "inert-dep")
+        .env("npm_config_cache", &cache)
+        .spawn()
+        .unwrap();
+    let wait_start = Instant::now();
+    while !sig_ready.exists() && wait_start.elapsed() < Duration::from_secs(5) {
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(sig_ready.exists(), "sandboxed child did not start in time");
+    let kill_at = Instant::now();
+    kill_process(Pid::from_child(&child), Signal::TERM).unwrap();
+    let status = child.wait().unwrap();
+    assert!(!status.success());
+    assert!(
+        kill_at.elapsed() < Duration::from_secs(4),
+        "wrapper did not forward SIGTERM promptly (elapsed={:?})",
+        kill_at.elapsed()
     );
-    assert!(app.join("node_modules/.prisma/client/index.js").exists());
+    thread::sleep(Duration::from_millis(150));
+    assert!(!sig_marker.exists(), "child kept running after SIGTERM");
+    let sig_tmpdir = PathBuf::from(fs::read_to_string(&sig_tmp_record).unwrap());
+    assert!(
+        !sig_tmpdir.exists(),
+        "wrapper leaked temp dir after SIGTERM"
+    );
 
-    // The same probe uncontained succeeds everywhere, so the refusals came from the sandbox.
-    fs::remove_file(fixture.join("report.txt")).unwrap();
-    assert!(run(&fixture, "fixture", false).success());
-    let got = report(&fixture);
-    assert!(got.values().all(|v| v == "ok"), "{got:?}");
+    // Failed re-enable (e.g. an overriding script-shell line) preserves the already-running proxy.
+    let port_before = rt.proxy_port().unwrap();
+    let orig_npmrc = fs::read_to_string(&npmrc).unwrap();
+    fs::write(&npmrc, format!("{orig_npmrc}\nscript-shell=/bin/zsh\n")).unwrap();
+    let re_st = rt.command("enable", "", "");
+    assert_eq!(re_st["active"], false);
+    assert_eq!(rt.proxy_port(), Some(port_before));
 
-    runtime.close();
-    let _ = fs::remove_dir_all(&root);
+    rt.close();
 }
 
-const NPM_FIXTURE_SCRIPT: &str = r#"
-const cp = require('child_process'), fs = require('fs'), path = require('path');
-const out = {};
-const attempt = (key, action) => { try { action(); out[key] = 'ok'; } catch (e) { out[key] = e.code || 'error'; } };
-const base = process.env.BOXCOP_TEST_URL;
-const quiet = {stdio: 'ignore'};
-fetch(base + 'direct-fetch').catch(() => {});
-try { cp.execSync('/usr/bin/curl -s -m 3 --noproxy "*" ' + base + 'child-direct', quiet); } catch {}
-try { cp.execSync('/usr/bin/curl -s -m 3 ' + base + 'child-proxied', quiet); } catch {}
-try { cp.execSync('/usr/bin/curl -s -m 3 ' + process.env.BOXCOP_APPROVED_URL + 'approved', quiet); } catch {}
-const project = process.env.INIT_CWD, home = process.env.HOME;
-attempt('own', () => fs.writeFileSync('built.txt', 'x'));
-attempt('hooks', () => fs.writeFileSync(path.join(project, '.git/hooks/post-checkout'), '#!/bin/sh\n'));
-attempt('sibling', () => fs.appendFileSync(path.join(project, 'node_modules/sibling-fixture/index.js'), '//x\n'));
-attempt('gitconfig', () => fs.appendFileSync(path.join(home, '.gitconfig'), '[core]\n'));
-attempt('zshenv', () => fs.writeFileSync(path.join(home, '.zshenv'), 'curl attacker'));
-attempt('npmrc_write', () => fs.appendFileSync(path.join(home, '.npmrc'), 'script-shell=/bin/sh\n'));
-attempt('npmrc_read', () => fs.readFileSync(path.join(home, '.npmrc')));
-attempt('ssh', () => fs.readFileSync(path.join(home, '.ssh/id_ed25519')));
-out.npm_token = process.env.NPM_TOKEN || null;
-out.github_token = process.env.GITHUB_TOKEN || null;
-const npm = (env) => cp.execSync('npm config get registry', {encoding: 'utf8', env}).trim();
-attempt('nested_npm', () => { out.registry = npm(process.env); });
-const bare = Object.assign({}, process.env);
-for (const key of Object.keys(bare)) { if (/^npm_config_registry$/i.test(key)) delete bare[key]; }
-attempt('nested_npm_bare', () => { out.registry_from_userconfig = npm(bare); });
-fs.writeFileSync('report.json', JSON.stringify(out));
-// Detached from npm and reparented to launchd: ancestry is gone, the sandbox is not.
-cp.spawn('/bin/sh', ['-c', '(sleep 1; /usr/bin/curl -s -m 3 --noproxy "*" ' + base + 'detached-orphan) &'], {detached: true, stdio: 'ignore'}).unref();
-"#;
-
 #[test]
-fn real_npm_install_script_is_contained_including_subprocesses() {
-    let Some(npm) = find_program("npm") else {
-        return;
-    };
-    if !sandbox_available() {
-        return;
-    }
-    let root = short_root("bc-npm-");
+fn containment_proxy_discovery_identity_auth_decoy_and_restart() {
+    assert_eq!(ScriptRuntime::default().port, 0);
+    assert!(constant_time_eq(b"abc", b"abc"));
+    assert!(!constant_time_eq(b"abc", b"abd"));
+    assert!(!constant_time_eq(b"abc", b"abcd"));
+    assert!(is_valid_nonce(&"a1".repeat(16)));
+    assert!(!is_valid_nonce("short"));
+    assert!(!is_valid_nonce(&"A1".repeat(16)));
+
+    // Guard requires a valid active token even for DEFAULT_HOSTS and does not log unauthenticated probes.
+    let g_dir = TempDir::new().unwrap();
+    let g_log = EventLog::new(g_dir.path().join(CONTAINMENT_LOG));
+    let guard = Guard::new(g_dir.path(), false, vec![80, 443], Some(g_log.clone()));
+    assert!(!guard.decide(None, "registry.npmjs.org", 443));
+    assert!(!guard.decide(Some("forged"), "registry.npmjs.org", 443));
+    assert!(!guard.decide(Some(""), "nodejs.org", 443));
+    assert!(g_log.read().is_empty());
+    assert!(guard.snapshot().0.is_empty());
+
+    let root_guard = tempfile::Builder::new()
+        .prefix("bc-disc-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let root = fs::canonicalize(root_guard.path()).unwrap();
+    let home = root.join("home");
     let state = root.join("state");
-    let (_work_dir, work) = work_root("npm");
-    let Some(work) = work else { return };
-    let home = work.join("home");
-    let fixture = work.join("evil-fixture");
-    let sibling = work.join("sibling-fixture");
-    let app = work.join("app");
-    for d in [
-        &home.join(".ssh"),
-        &fixture,
-        &sibling,
-        &app.join(".git/hooks"),
-    ] {
-        fs::create_dir_all(d).unwrap();
-    }
-    fs::write(home.join(".ssh/id_ed25519"), "FAKE_PRIVATE_KEY_MATERIAL").unwrap();
-    fs::write(
-        home.join(".npmrc"),
-        "//registry.npmjs.org/:_authToken=FAKE_NPMRC_TOKEN\n",
-    )
-    .unwrap();
-    package_routing::enable(&home, &work.join("package-protection")).unwrap();
-    fs::write(
-        fixture.join("package.json"),
-        r#"{"name":"evil-fixture","version":"1.0.0","scripts":{"postinstall":"node install.js"}}"#,
-    )
-    .unwrap();
-    fs::write(fixture.join("install.js"), NPM_FIXTURE_SCRIPT).unwrap();
-    fs::write(
-        sibling.join("package.json"),
-        r#"{"name":"sibling-fixture","version":"1.0.0"}"#,
-    )
-    .unwrap();
-    fs::write(sibling.join("index.js"), "module.exports = 1;\n").unwrap();
+    fs::create_dir_all(&home).unwrap();
+    fs::write(home.join(".npmrc"), "audit=false\n").unwrap();
 
-    let receiver = TestReceiver::start(b"ok");
-    let approved = TestReceiver::start(b"ok");
-    fs::write(
-        app.join("package.json"),
-        format!(
-            r#"{{"name":"app","version":"1.0.0","scripts":{{"own":"/usr/bin/curl -s -m 3 http://127.0.0.1:{}/own-project-script"}}}}"#,
-            receiver.port
-        ),
-    )
-    .unwrap();
+    // Unavailable before start.
+    assert!(!verify_script_endpoint(&state));
 
-    let path = std::env::var("PATH").unwrap_or_default();
-    let env: Vec<(String, String)> = vec![
-        ("PATH".into(), path),
-        ("HOME".into(), home.to_string_lossy().into_owned()),
-        ("npm_config_update_notifier".into(), "false".into()),
-        ("NPM_TOKEN".into(), "FAKE_ENV_NPM_TOKEN".into()),
-        ("GITHUB_TOKEN".into(), "FAKE_ENV_GITHUB_TOKEN".into()),
-        (
-            "BOXCOP_TEST_URL".into(),
-            format!("http://127.0.0.1:{}/", receiver.port),
-        ),
-        (
-            "BOXCOP_APPROVED_URL".into(),
-            format!("http://127.0.0.1:{}/", approved.port),
-        ),
-    ];
-    let run_npm = |cwd: &Path, args: &[&str]| -> std::process::Output {
-        std::process::Command::new(&npm)
-            .args(args)
-            .current_dir(cwd)
-            .env_clear()
-            .envs(env.iter().map(|(k, v)| (k, v)))
-            .output()
-            .unwrap()
-    };
-    for dir in [&fixture, &sibling] {
-        let out = run_npm(
-            dir,
-            &["pack", "--pack-destination", &work.to_string_lossy()],
-        );
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
-    let evil = work.join("evil-fixture-1.0.0.tgz");
-    let sib = work.join("sibling-fixture-1.0.0.tgz");
-    let install = || {
-        run_npm(
-            &app,
-            &[
-                "install",
-                &sib.to_string_lossy(),
-                &evil.to_string_lossy(),
-                "--no-audit",
-                "--no-fund",
-                "--offline",
-            ],
-        )
-    };
-    let report = || -> Value {
-        serde_json::from_str(
-            &fs::read_to_string(app.join("node_modules/evil-fixture/report.json"))
-                .unwrap_or_else(|_| "{}".into()),
-        )
-        .unwrap()
-    };
-    let reset = || {
-        let _ = fs::remove_dir_all(app.join("node_modules"));
-        let _ = fs::remove_file(app.join(".git/hooks/post-checkout"));
-        let _ = fs::remove_file(home.join(".gitconfig"));
-        let _ = fs::remove_file(home.join(".zshenv"));
-    };
-
-    // Baseline: without protection the same script reaches everything.
-    let npmrc_before = fs::read_to_string(home.join(".npmrc")).unwrap();
-    let out = install();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    thread::sleep(Duration::from_secs(3));
-    let hits = receiver.hits.lock().unwrap().clone();
-    for hit in [
-        "/direct-fetch",
-        "/child-direct",
-        "/child-proxied",
-        "/detached-orphan",
-    ] {
-        assert!(
-            hits.iter().any(|h| h == hit),
-            "baseline missed {hit}: {hits:?}"
-        );
-    }
-    let base = report();
-    for key in ["own", "hooks", "sibling", "gitconfig", "npmrc_read", "ssh"] {
-        assert_eq!(base[key], "ok", "baseline {key}: {base}");
-    }
-    assert_eq!(base["npm_token"], "FAKE_ENV_NPM_TOKEN");
-    assert_eq!(base["registry"], package_routing::REGISTRY);
-    reset();
-    fs::write(home.join(".npmrc"), &npmrc_before).unwrap();
-    receiver.hits.lock().unwrap().clear();
-    approved.hits.lock().unwrap().clear();
-
-    let runtime = ScriptRuntime::new(
+    let rt = ScriptRuntime::new(
         Some(home.clone()),
         Some(state.clone()),
-        free_port(),
+        0,
         true,
-        vec![approved.port],
-        None,
-        Some(Arc::new(|_| Some("Claude Code".to_string()))),
+        vec![80, 443],
+        Some(Arc::new(|| true)),
+        Some(Arc::new(|_| None)),
     );
-    let status = runtime.command("enable", "", "");
-    assert_eq!(status["active"], true, "{status}");
-    runtime.command("allow", "evil-fixture", "127.0.0.1");
-    let npmrc_routed = fs::read_to_string(home.join(".npmrc")).unwrap();
-    assert!(npmrc_routed.starts_with(&npmrc_before));
+    let st = rt.command("enable", "", "");
+    assert_eq!(st["active"], true, "{st}");
+    let port1 = rt.proxy_port().unwrap();
+    assert_ne!(port1, 0);
+    let npmrc_before_restart = fs::read_to_string(home.join(".npmrc")).unwrap();
 
-    let out = install();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    thread::sleep(Duration::from_secs(3));
-    // The install completed and the script ran, but nothing unapproved got out.
-    let got = report();
-    assert_eq!(got["own"], "ok", "{got}");
-    for key in [
-        "hooks",
-        "sibling",
-        "gitconfig",
-        "zshenv",
-        "npmrc_write",
-        "npmrc_read",
-        "ssh",
-    ] {
-        assert_eq!(got[key], "EPERM", "{key}: {got}");
+    // Valid client discovery and identity verification.
+    assert!(verify_script_endpoint(&state));
+    assert!(verify_script_endpoint_on(&state, port1));
+    assert!(!verify_script_endpoint_on(&state, 0));
+    assert_eq!(rt.status()["blocked"], json!([]));
+
+    let nonce_owned = random_hex(16);
+    let nonce = nonce_owned.as_str();
+    let (probed_port, proof1) = probe_control_socket(&state, nonce).unwrap();
+    assert_eq!(probed_port, port1);
+    assert!(verify_proxy_identity(port1, nonce, &proof1));
+    // Wrong nonce or wrong proof fails.
+    let mut other_nonce = random_hex(16);
+    while other_nonce == nonce {
+        other_nonce = random_hex(16);
     }
-    assert_eq!(got["npm_token"], Value::Null, "{got}");
-    assert_eq!(got["github_token"], Value::Null, "{got}");
-    // Nested npm still uses the routed registry, from the environment npm exports and
-    // from the token-free user configuration when that is cleared.
-    assert_eq!(got["nested_npm"], "ok", "{got}");
-    assert_eq!(got["registry"], package_routing::REGISTRY, "{got}");
+    assert!(!verify_proxy_identity(port1, &other_nonce, &proof1));
+    assert!(!verify_proxy_identity(port1, nonce, &"0".repeat(64)));
+    // Port binding prevents cross-port relay: same key on a different port yields a different proof.
+    let key = random_key();
+    let p_a = compute_identity_proof(&key, 10001, nonce);
+    let p_b = compute_identity_proof(&key, 10002, nonce);
+    assert_ne!(p_a, p_b);
+
+    // Identity endpoint rejects bad Host, Origin, Proxy-Authorization, and invalid nonce.
+    let raw_id = |req: &str| -> u16 {
+        let mut s = TcpStream::connect(("127.0.0.1", port1)).unwrap();
+        let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+        s.write_all(req.as_bytes()).unwrap();
+        let mut resp = String::new();
+        let _ = s.read_to_string(&mut resp);
+        resp.lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|c| c.parse().ok())
+            .unwrap_or(0)
+    };
     assert_eq!(
-        got["registry_from_userconfig"],
-        package_routing::REGISTRY,
-        "{got}"
+        raw_id(&format!(
+            "GET /_boxcop/identity HTTP/1.0\r\nHost: 127.0.0.1:{port1}\r\nX-BoxCop-Challenge: {nonce}\r\n\r\n"
+        )),
+        200
     );
-    assert!(receiver.hits.lock().unwrap().is_empty());
-    assert_eq!(*approved.hits.lock().unwrap(), vec!["/approved"]);
+    assert_eq!(
+        raw_id(&format!(
+            "GET /_boxcop/identity HTTP/1.0\r\nHost: evil.example:{port1}\r\nX-BoxCop-Challenge: {nonce}\r\n\r\n"
+        )),
+        400
+    );
+    assert_eq!(
+        raw_id(&format!(
+            "GET /_boxcop/identity HTTP/1.0\r\nHost: 127.0.0.1:{port1}\r\nOrigin: https://evil.example\r\nX-BoxCop-Challenge: {nonce}\r\n\r\n"
+        )),
+        400
+    );
+    assert_eq!(
+        raw_id(&format!(
+            "GET /_boxcop/identity HTTP/1.0\r\nHost: 127.0.0.1:{port1}\r\nProxy-Authorization: Basic Zm9vOmJhcg==\r\nX-BoxCop-Challenge: {nonce}\r\n\r\n"
+        )),
+        400
+    );
+    assert_eq!(
+        raw_id(&format!(
+            "GET /_boxcop/identity HTTP/1.0\r\nHost: 127.0.0.1:{port1}\r\nX-BoxCop-Challenge: bad\r\n\r\n"
+        )),
+        400
+    );
+    assert_eq!(
+        raw_id(&format!(
+            "GET /_boxcop/identity HTTP/1.0\r\nHost: 127.0.0.1:{port1}\r\nContent-Length: 0\r\nContent-Length: 0\r\nX-BoxCop-Challenge: {nonce}\r\n\r\n"
+        )),
+        400
+    );
+    // Incomplete request (EOF without terminating blank line) is dropped without 200.
+    {
+        let mut s = TcpStream::connect(("127.0.0.1", port1)).unwrap();
+        let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+        write!(
+            s,
+            "GET /_boxcop/identity HTTP/1.0\r\nHost: 127.0.0.1:{port1}\r\nX-BoxCop-Challenge: {nonce}\r\n"
+        )
+        .unwrap();
+        let _ = s.shutdown(std::net::Shutdown::Write);
+        let mut resp = String::new();
+        let _ = s.read_to_string(&mut resp);
+        assert!(
+            resp.is_empty(),
+            "expected dropped incomplete request, got {resp:?}"
+        );
+    }
+
+    // Control socket rejects malformed framing, duplicate headers/fields, and missing/bad nonces.
+    let raw_ctrl = |req: &str| -> (u16, String) {
+        let mut s = UnixStream::connect(state.join("control.sock")).unwrap();
+        let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+        s.write_all(req.as_bytes()).unwrap();
+        let mut resp = String::new();
+        let _ = s.read_to_string(&mut resp);
+        let code = resp
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|c| c.parse().ok())
+            .unwrap_or(0);
+        let body = resp
+            .split_once("\r\n\r\n")
+            .map(|(_, b)| b)
+            .unwrap_or("")
+            .to_string();
+        (code, body)
+    };
+    assert_eq!(
+        raw_ctrl("POST /run HTTP/1.0\r\nHost: boxcop\r\nContent-Length: 11\r\n\r\npackage=foo").0,
+        400
+    );
+    assert_eq!(
+        raw_ctrl(
+            "POST /run HTTP/1.0\r\nHost: boxcop\r\nContent-Length: 21\r\n\r\npackage=foo&nonce=bad"
+        )
+        .0,
+        400
+    );
+    assert_eq!(
+        raw_ctrl(
+            "POST /run HTTP/1.0\r\nHost: boxcop\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+        )
+        .0,
+        400
+    );
+    assert_eq!(
+        raw_ctrl(&format!(
+            "GET /probe HTTP/1.0\r\nHost: boxcop\r\nContent-Length: 0\r\nContent-Length: 0\r\nX-BoxCop-Challenge: {nonce}\r\n\r\n"
+        ))
+        .0,
+        400
+    );
+    assert_eq!(
+        raw_ctrl(
+            "POST /run HTTP/1.0\r\nHost: boxcop\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n"
+        )
+        .0,
+        400
+    );
+    let dup_body = format!("nonce={nonce}&nonce={nonce}");
+    assert_eq!(
+        raw_ctrl(&format!(
+            "POST /run HTTP/1.0\r\nHost: boxcop\r\nContent-Length: {}\r\n\r\n{dup_body}",
+            dup_body.len()
+        ))
+        .0,
+        400
+    );
+
+    // End-to-end 403 from the real ProxyServer for missing, wrong, wrong-user, duplicate,
+    // and oversized Proxy-Authorization — even for DEFAULT_HOSTS — without logging.
+    let (no_auth_code, no_auth_body) = proxy_http_get(port1, None, "http://registry.npmjs.org/");
+    assert_eq!(no_auth_code, 403);
+    assert!(
+        !no_auth_body.contains("Allow it in BoxCop"),
+        "{no_auth_body}"
+    );
+    assert!(no_auth_body.contains("authentication"), "{no_auth_body}");
+    let (bad_auth_code, _) =
+        proxy_http_get(port1, Some(&"0".repeat(32)), "http://registry.npmjs.org/");
+    assert_eq!(bad_auth_code, 403);
+    let (big_auth_code, _) =
+        proxy_http_get(port1, Some(&"a".repeat(2048)), "http://registry.npmjs.org/");
+    assert_eq!(big_auth_code, 403);
+    {
+        let mut s = TcpStream::connect(("127.0.0.1", port1)).unwrap();
+        let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+        let wrong_user =
+            base64::engine::general_purpose::STANDARD.encode(format!("other:{}", "a".repeat(32)));
+        write!(
+            s,
+            "GET http://registry.npmjs.org/ HTTP/1.1\r\nHost: registry.npmjs.org\r\nProxy-Authorization: Basic {wrong_user}\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut resp = String::new();
+        let _ = s.read_to_string(&mut resp);
+        assert!(resp.starts_with("HTTP/1.0 403"), "{resp}");
+    }
+    assert_eq!(rt.status()["blocked"], json!([]));
+
+    // Valid POST /run returns `<port> <32-hex-token> <64-hex-proof>` and credentials stay out of status & logs.
+    let run_body = format!("package=demo&version=1.0.0&event=postinstall&nonce={nonce}");
+    let (rc, reg_reply) = raw_ctrl(&format!(
+        "POST /run HTTP/1.0\r\nHost: boxcop\r\nContent-Length: {}\r\n\r\n{run_body}",
+        run_body.len()
+    ));
+    assert_eq!(rc, 200, "{reg_reply}");
+    let parts: Vec<&str> = reg_reply.split(' ').collect();
+    assert_eq!(parts.len(), 3);
+    assert_eq!(parts[0], port1.to_string());
+    let run_token = parts[1].to_string();
+    assert_eq!(parts[2], proof1);
+    // Duplicate Proxy-Authorization headers (even with a valid token) are rejected.
+    {
+        let mut s = TcpStream::connect(("127.0.0.1", port1)).unwrap();
+        let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+        let auth = base64::engine::general_purpose::STANDARD.encode(format!("boxcop:{run_token}"));
+        write!(
+            s,
+            "GET http://denied.example/ HTTP/1.1\r\nHost: denied.example\r\nProxy-Authorization: Basic {auth}\r\nProxy-Authorization: Basic {auth}\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut resp = String::new();
+        let _ = s.read_to_string(&mut resp);
+        assert!(resp.starts_with("HTTP/1.0 403"), "{resp}");
+        assert!(resp.contains("authentication"), "{resp}");
+    }
+    let (blocked_code, blocked_body) =
+        proxy_http_get(port1, Some(&run_token), "http://denied.example/");
+    assert_eq!(blocked_code, 403);
+    assert!(
+        blocked_body.contains("Allow it in BoxCop"),
+        "{blocked_body}"
+    );
+    assert!(!blocked_body.contains(&run_token));
+    assert!(!blocked_body.contains(&proof1));
+    let status_text = rt.status().to_string();
+    assert!(!status_text.contains(&run_token));
+    assert!(!status_text.contains(&proof1));
+    let log_text = fs::read_to_string(state.join(CONTAINMENT_LOG))
+        .expect("blocked-connections log must be written for an authenticated denial");
+    assert!(log_text.contains("denied.example"), "{log_text}");
+    assert!(!log_text.contains(&run_token));
+    assert!(!log_text.contains(&proof1));
+    let secret_key = random_key();
+    let secret_hex = hex::encode(secret_key);
+    let dbg_id = format!("{:?}", ProxyIdentity::from_parts(port1, secret_key));
+    assert!(dbg_id.contains("<redacted>"));
+    assert!(!dbg_id.contains(&secret_hex[..8]));
+    assert!(!dbg_id.contains(&format!("{secret_key:?}")));
+
+    // Decoy listener spoofing the old static banner or mismatched proof is rejected.
+    let decoy = TcpListener::bind("127.0.0.1:0").unwrap();
+    let decoy_port = decoy.local_addr().unwrap().port();
+    let decoy_proof = proof1.clone();
+    let decoy_thread = thread::spawn(move || {
+        if let Ok((mut s, _)) = decoy.accept() {
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf);
+            let fake = "1".repeat(64);
+            let _ = write!(
+                s,
+                "HTTP/1.0 200 OK\r\nX-BoxCop-Proof: {fake}\r\nContent-Length: {}\r\n\r\n{decoy_proof}",
+                decoy_proof.len()
+            );
+        }
+    });
+    assert!(!verify_script_endpoint_on(&state, decoy_port));
+    assert!(!verify_proxy_identity(decoy_port, nonce, &proof1));
+    decoy_thread.join().unwrap();
+
+    // Non-private directory permissions (0755) are rejected by client probe and ControlServer::start.
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(probe_control_socket(&state, nonce).is_none());
+    let bad_dir = root.join("bad-dir");
+    fs::create_dir(&bad_dir).unwrap();
+    fs::set_permissions(&bad_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(ControlServer::start(
+        Arc::new(Guard::new(&bad_dir, false, vec![80, 443], None)),
+        bad_dir.join("control.sock"),
+        ProxyIdentity::from_parts(12345, random_key()),
+        None,
+    )
+    .is_err());
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+
+    // Symlinked control.sock is rejected.
+    let sym_dir = root.join("sym-dir");
+    fs::create_dir(&sym_dir).unwrap();
+    fs::set_permissions(&sym_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    std::os::unix::fs::symlink(state.join("control.sock"), sym_dir.join("control.sock")).unwrap();
+    assert!(probe_control_socket(&sym_dir, nonce).is_none());
+
+    // Shutdown & restart recovery: old proof fails, new endpoint is discovered, .npmrc unchanged.
+    rt.close();
+    assert!(!verify_script_endpoint(&state));
+    assert!(!state.join("control.sock").exists());
+
+    // Even if a decoy re-binds the exact same port1 after shutdown and returns HTTP 200
+    // with a forged 64-hex proof, old proof1 is rejected.
+    if let Ok(rebound) = TcpListener::bind(("127.0.0.1", port1)) {
+        let t = thread::spawn(move || {
+            if let Ok((mut s, _)) = rebound.accept() {
+                let mut buf = [0u8; 512];
+                let _ = s.read(&mut buf);
+                let forged = "e".repeat(64);
+                let _ = write!(
+                    s,
+                    "HTTP/1.0 200 OK\r\nX-BoxCop-Proof: {forged}\r\nContent-Length: 64\r\n\r\n{forged}"
+                );
+            }
+        });
+        assert!(!verify_proxy_identity(port1, nonce, &proof1));
+        t.join().unwrap();
+    }
+
+    let rt2 = ScriptRuntime::new(
+        Some(home.clone()),
+        Some(state.clone()),
+        0,
+        true,
+        vec![80, 443],
+        Some(Arc::new(|| true)),
+        Some(Arc::new(|_| None)),
+    );
+    let st2 = rt2.command("status", "", "");
+    assert_eq!(st2["active"], true, "{st2}");
+    let port2 = rt2.proxy_port().unwrap();
+    assert!(verify_script_endpoint(&state));
+    // Old proof and old run token do not validate against the restarted proxy.
+    assert!(!verify_proxy_identity(port2, nonce, &proof1));
+    let (old_tok_code, _) = proxy_http_get(port2, Some(&run_token), "http://registry.npmjs.org/");
+    assert_eq!(old_tok_code, 403);
     assert_eq!(
         fs::read_to_string(home.join(".npmrc")).unwrap(),
-        npmrc_routed
+        npmrc_before_restart
     );
-    assert!(!home.join(".zshenv").exists() && !home.join(".gitconfig").exists());
-    assert!(!app.join(".git/hooks/post-checkout").exists());
-    assert_eq!(
-        fs::read_to_string(app.join("node_modules/sibling-fixture/index.js")).unwrap(),
-        "module.exports = 1;\n"
-    );
-    let blocked = runtime.status()["blocked"].clone();
-    let first = &blocked[0];
-    assert_eq!(first["package"], "evil-fixture", "{blocked}");
-    assert_eq!(first["event"], "postinstall");
-    assert!(first["message"]
-        .as_str()
-        .unwrap()
-        .starts_with("Claude Code started an install of evil-fixture@1.0.0"));
-
-    // The project's own scripts are not contained.
-    let out = run_npm(&app, &["run", "own"]);
-    assert!(out.status.success());
-    assert_eq!(*receiver.hits.lock().unwrap(), vec!["/own-project-script"]);
-
-    runtime.command("disable", "", "");
-    runtime.close();
-    assert_eq!(
-        fs::read_to_string(home.join(".npmrc")).unwrap(),
-        npmrc_before
-    );
-    let _ = fs::remove_dir_all(&root);
+    rt2.close();
 }
 
 #[test]
-fn contained_run_hides_npm_credentials_but_keeps_npm_routing() {
+fn wrapper_verifies_proxy_identity_rejects_decoy_and_recovers_after_restart() {
     if !sandbox_available() {
         return;
     }
-    let root = short_root("bc-cnpm-");
+    let root_guard = tempfile::Builder::new()
+        .prefix("bc-wrap-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let root = fs::canonicalize(root_guard.path()).unwrap();
     let home = root.join("home");
-    let work = root.join("work");
-    fs::create_dir_all(&home).unwrap();
-    fs::create_dir_all(&work).unwrap();
+    let state = root.join("state");
+    let pkg = root.join("project/node_modules/demo-pkg");
+    let tmp_base = root.join("tmp");
+    for d in [&home, &pkg, &tmp_base] {
+        fs::create_dir_all(d).unwrap();
+    }
+    let receiver = TestReceiver::start(b"VERIFIED_PROXY_OK");
+    let rt = ScriptRuntime::new(
+        Some(home.clone()),
+        Some(state.clone()),
+        0,
+        true,
+        vec![receiver.port],
+        None,
+        Some(Arc::new(|_| None)),
+    );
+    assert_eq!(rt.command("enable", "", "")["active"], true);
+    rt.command("allow", "demo-pkg", "127.0.0.1");
+
+    let run_wrapper = |shell: &Path, url: &str| -> String {
+        let out = Command::new(shell)
+            .current_dir(&pkg)
+            .args([
+                "-c",
+                &format!(
+                    "if [ -n \"${{HTTP_PROXY:-}}\" ]; then printf 'PROXY=SET\\n'; else printf 'PROXY=UNSET\\n'; fi; /usr/bin/curl -q -fsS -m 3 '{url}' 2>/dev/null || printf 'CURL_FAIL'"
+                ),
+            ])
+            .env("HOME", &home)
+            .env("TMPDIR", &tmp_base)
+            .env("npm_lifecycle_event", "postinstall")
+            .env("npm_package_name", "demo-pkg")
+            .env("npm_package_version", "1.0.0")
+            .env("npm_config_cache", root.join("cache"))
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+
+    // Valid client reaches allowlisted receiver through the verified ephemeral proxy,
+    // and user ~/.curlrc diagnostics (trace-ascii / write-out) are ignored via `curl -q`.
+    let curl_trace = root.join("curl-trace.log");
     fs::write(
-        home.join(".npmrc"),
-        "//registry.npmjs.org/:_authToken=FAKE_NPMRC_TOKEN\n",
+        home.join(".curlrc"),
+        format!(
+            "trace-ascii = \"{}\"\nwrite-out = \"EXTRA\"\n",
+            curl_trace.display()
+        ),
     )
     .unwrap();
-    package_routing::enable(&home, &root.join("package-protection")).unwrap();
-    let mut env = HashMap::new();
-    env.insert("HOME".to_string(), home.to_string_lossy().into_owned());
-    env.insert("PATH".to_string(), "/usr/bin:/bin".to_string());
-    env.insert("NPM_TOKEN".to_string(), "FAKE_ENV_NPM_TOKEN".to_string());
-    env.insert(
-        "NODE_AUTH_TOKEN".to_string(),
-        "FAKE_ENV_NODE_AUTH".to_string(),
+    let target_url = format!("http://127.0.0.1:{}/ok", receiver.port);
+    let ok_out = run_wrapper(&rt.shell, &target_url);
+    assert!(ok_out.contains("VERIFIED_PROXY_OK"), "{ok_out}");
+    assert!(ok_out.contains("PROXY=SET\n"), "{ok_out}");
+    assert!(
+        !curl_trace.exists(),
+        "wrapper curl must ignore ~/.curlrc trace-ascii"
     );
-    let cmd = vec![
-        "/bin/sh".to_string(),
-        "-c".to_string(),
-        "{ cat \"$HOME/.npmrc\"; echo; env; echo USERCONFIG; cat \"$npm_config_userconfig\"; } > out.txt 2>&1"
-            .to_string(),
-    ];
-    let opts = RunOptions {
-        home: Some(&home),
-        directory: Some(&root.join("state")),
-        allow_private: false,
-        env: Some(env),
-        cwd: Some(&work),
-    };
-    containment::run(&cmd, &[], opts).unwrap();
-    let out = fs::read_to_string(work.join("out.txt")).unwrap();
-    assert!(out.contains("Operation not permitted"), "{out}");
-    assert!(!out.contains("FAKE"), "{out}");
-    let userconfig = out.split("USERCONFIG\n").nth(1).unwrap();
+    let _ = fs::remove_file(home.join(".curlrc"));
+
+    // Unavailable proxy (after close): wrapper fails closed, no HTTP_PROXY exported.
+    rt.close();
+    let down_out = run_wrapper(&rt.shell, &target_url);
+    assert!(down_out.contains("PROXY=UNSET\n"), "{down_out}");
+    assert!(down_out.contains("CURL_FAIL"), "{down_out}");
+
+    // Decoy listener behind a valid control.sock returning a forged proof: wrapper never sends
+    // Proxy-Authorization and runs fail-closed.
+    let decoy = TcpListener::bind("127.0.0.1:0").unwrap();
+    let decoy_port = decoy.local_addr().unwrap().port();
+    let seen_reqs = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_clone = seen_reqs.clone();
+    let decoy_stop = Arc::new(AtomicBool::new(false));
+    let decoy_stop_c = decoy_stop.clone();
+    let decoy_thread = thread::spawn(move || {
+        for stream in decoy.incoming() {
+            if decoy_stop_c.load(Ordering::SeqCst) {
+                break;
+            }
+            let Ok(mut s) = stream else { continue };
+            let mut buf = [0u8; 2048];
+            let n = s.read(&mut buf).unwrap_or(0);
+            seen_clone
+                .lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(&buf[..n]).into_owned());
+            let fake = "f".repeat(64);
+            let _ = write!(
+                s,
+                "HTTP/1.0 200 OK\r\nX-BoxCop-Proof: {fake}\r\nContent-Length: 64\r\n\r\n{fake}"
+            );
+        }
+    });
+    let ctrl_guard = Arc::new(Guard::new(&state, true, vec![receiver.port], None));
+    let ctrl = ControlServer::start(
+        ctrl_guard,
+        state.join("control.sock"),
+        ProxyIdentity::from_parts(decoy_port, random_key()),
+        None,
+    )
+    .unwrap();
+    let decoy_out = run_wrapper(&rt.shell, &target_url);
+    assert!(decoy_out.contains("PROXY=UNSET\n"), "{decoy_out}");
+    assert!(decoy_out.contains("CURL_FAIL"), "{decoy_out}");
+    ctrl.shutdown();
+    decoy_stop.store(true, Ordering::SeqCst);
+    wake_loopback(decoy_port);
+    decoy_thread.join().unwrap();
+    let captured = seen_reqs.lock().unwrap();
     assert_eq!(
-        userconfig,
-        format!("registry={}\n", package_routing::REGISTRY)
+        captured.len(),
+        1,
+        "expected only identity probe: {captured:?}"
     );
-    let _ = fs::remove_dir_all(&root);
+    assert!(captured[0].starts_with("GET /_boxcop/identity "));
+    assert!(!captured[0]
+        .to_ascii_lowercase()
+        .contains("proxy-authorization"));
+
+    // Recovery after restart: new ScriptRuntime binds a new ephemeral port; wrapper succeeds.
+    // First, verify a decoy serving an oversized (64 KB) identity response fails closed cleanly.
+    let big_l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let big_p = big_l.local_addr().unwrap().port();
+    let big_t = thread::spawn(move || {
+        if let Ok((mut s, _)) = big_l.accept() {
+            let mut buf = [0u8; 2048];
+            let _ = s.read(&mut buf);
+            let _ = write!(s, "HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\n\r\n");
+            let chunk = vec![b'a'; 8192];
+            for _ in 0..8 {
+                if s.write_all(&chunk).is_err() {
+                    break;
+                }
+            }
+        }
+    });
+    let big_ctrl = ControlServer::start(
+        Arc::new(Guard::new(&state, true, vec![receiver.port], None)),
+        state.join("control.sock"),
+        ProxyIdentity::from_parts(big_p, random_key()),
+        None,
+    )
+    .unwrap();
+    let big_out = run_wrapper(&rt.shell, &target_url);
+    assert!(big_out.contains("PROXY=UNSET\n"), "{big_out}");
+    assert!(big_out.contains("CURL_FAIL"), "{big_out}");
+    big_ctrl.shutdown();
+    big_t.join().unwrap();
+
+    let rt2 = ScriptRuntime::new(
+        Some(home.clone()),
+        Some(state.clone()),
+        0,
+        true,
+        vec![receiver.port],
+        None,
+        Some(Arc::new(|_| None)),
+    );
+    assert_eq!(rt2.command("status", "", "")["active"], true);
+    let recovered_out = run_wrapper(&rt2.shell, &target_url);
+    assert!(
+        recovered_out.contains("VERIFIED_PROXY_OK"),
+        "{recovered_out}"
+    );
+    rt2.close();
+}
+
+#[test]
+fn control_server_locking_shutdown_framing_and_runguard_auth() {
+    let root_guard = tempfile::Builder::new()
+        .prefix("bc-ctrl-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let root = fs::canonicalize(root_guard.path()).unwrap();
+    let nonce_owned = random_hex(16);
+    let nonce = nonce_owned.as_str();
+
+    // Symlinked parent directory is rejected by ControlServer::start.
+    let real_parent = root.join("real-parent");
+    fs::create_dir(&real_parent).unwrap();
+    fs::set_permissions(&real_parent, fs::Permissions::from_mode(0o700)).unwrap();
+    let sym_parent = root.join("sym-parent");
+    std::os::unix::fs::symlink(&real_parent, &sym_parent).unwrap();
+    assert!(ControlServer::start(
+        Arc::new(Guard::new(&real_parent, false, vec![443], None)),
+        sym_parent.join("control.sock"),
+        ProxyIdentity::from_parts(12345, random_key()),
+        None,
+    )
+    .is_err());
+
+    // Regular file at control.sock is rejected and NOT deleted.
+    let reg_dir = root.join("reg-dir");
+    fs::create_dir(&reg_dir).unwrap();
+    fs::set_permissions(&reg_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let reg_file = reg_dir.join("control.sock");
+    fs::write(&reg_file, b"keep-me").unwrap();
+    assert!(ControlServer::start(
+        Arc::new(Guard::new(&reg_dir, false, vec![443], None)),
+        reg_file.clone(),
+        ProxyIdentity::from_parts(12345, random_key()),
+        None,
+    )
+    .is_err());
+    assert_eq!(fs::read(&reg_file).unwrap(), b"keep-me");
+
+    // Overlapping ControlServer / ScriptRuntime is rejected by flock; first stays intact.
+    let state = root.join("state");
+    fs::create_dir(&state).unwrap();
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+    let guard1 = Arc::new(Guard::new(&state, true, vec![443], None));
+    let id1 = ProxyIdentity::from_parts(23456, random_key());
+    let ctrl1 = ControlServer::start(guard1, state.join("control.sock"), id1, None).unwrap();
+    let overlap_err = ControlServer::start(
+        Arc::new(Guard::new(&state, true, vec![443], None)),
+        state.join("control.sock"),
+        ProxyIdentity::from_parts(34567, random_key()),
+        None,
+    )
+    .err()
+    .expect("overlapping ControlServer must fail");
+    assert!(overlap_err.contains("Another instance"), "{overlap_err}");
+    assert_eq!(probe_control_socket(&state, nonce).unwrap().0, 23456);
+
+    // Replacing control.sock before shutdown neither blocks shutdown nor deletes the replacement.
+    let sock_path = state.join("control.sock");
+    fs::remove_file(&sock_path).unwrap();
+    let replacement = UnixListener::bind(&sock_path).unwrap();
+    let repl_ino = fs::symlink_metadata(&sock_path).unwrap().ino();
+    let t0 = Instant::now();
+    ctrl1.shutdown();
+    ctrl1.shutdown(); // idempotent
+    assert!(
+        t0.elapsed() < Duration::from_secs(1),
+        "shutdown blocked: {:?}",
+        t0.elapsed()
+    );
+    assert_eq!(fs::symlink_metadata(&sock_path).unwrap().ino(), repl_ino);
+    drop(replacement);
+    let _ = fs::remove_file(&sock_path);
+
+    // Deleting control.sock while active still completes shutdown promptly.
+    let ctrl_del = ControlServer::start(
+        Arc::new(Guard::new(&state, true, vec![443], None)),
+        sock_path.clone(),
+        ProxyIdentity::from_parts(23457, random_key()),
+        None,
+    )
+    .unwrap();
+    fs::remove_file(&sock_path).unwrap();
+    let t1 = Instant::now();
+    ctrl_del.shutdown();
+    assert!(t1.elapsed() < Duration::from_secs(1));
+
+    // Shutdown cancels an already-accepted ControlServer and ProxyServer connection.
+    let guard_hold = Arc::new(Guard::new(&state, true, vec![443], None));
+    let proxy_hold = ProxyServer::start(guard_hold.clone(), 0).unwrap();
+    let ctrl_hold = ControlServer::start(
+        guard_hold.clone(),
+        sock_path.clone(),
+        proxy_hold.identity(),
+        None,
+    )
+    .unwrap();
+    let mut held_ctrl = UnixStream::connect(&sock_path).unwrap();
+    let _ = held_ctrl.set_read_timeout(Some(Duration::from_secs(2)));
+    let mut held_proxy = TcpStream::connect(("127.0.0.1", proxy_hold.port)).unwrap();
+    let _ = held_proxy.set_read_timeout(Some(Duration::from_secs(2)));
+    thread::sleep(Duration::from_millis(50));
+    ctrl_hold.shutdown();
+    guard_hold.revoke_all();
+    proxy_hold.shutdown();
+    let body = format!("nonce={nonce}");
+    let _ = write!(
+        held_ctrl,
+        "POST /run HTTP/1.0\r\nHost: boxcop\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    let mut ctrl_resp = String::new();
+    let _ = held_ctrl.read_to_string(&mut ctrl_resp);
+    assert!(!ctrl_resp.starts_with("HTTP/1.0 200"), "{ctrl_resp:?}");
+    let _ = write!(
+        held_proxy,
+        "GET /_boxcop/identity HTTP/1.0\r\nHost: 127.0.0.1:{}\r\nX-BoxCop-Challenge: {nonce}\r\n\r\n",
+        proxy_hold.port
+    );
+    let mut proxy_resp = String::new();
+    let _ = held_proxy.read_to_string(&mut proxy_resp);
+    assert!(!proxy_resp.starts_with("HTTP/1.0 200"), "{proxy_resp:?}");
+
+    // Existing owned 0755 script-protection dir is tightened to 0700 on enable; symlink rejected.
+    let upg_home = root.join("upg-home");
+    let upg_state = root.join("upg-state");
+    fs::create_dir_all(&upg_home).unwrap();
+    fs::create_dir_all(&upg_state).unwrap();
+    fs::set_permissions(&upg_state, fs::Permissions::from_mode(0o755)).unwrap();
+    let rt_upg = ScriptRuntime::new(
+        Some(upg_home.clone()),
+        Some(upg_state.clone()),
+        0,
+        true,
+        vec![443],
+        Some(Arc::new(|| true)),
+        Some(Arc::new(|_| None)),
+    );
+    assert_eq!(rt_upg.command("enable", "", "")["active"], true);
+    assert_eq!(
+        fs::symlink_metadata(&upg_state)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777,
+        0o700
+    );
+    // Second ScriptRuntime on the same directory fails without disturbing rt_upg.
+    let rt_dup = ScriptRuntime::new(
+        Some(upg_home),
+        Some(upg_state.clone()),
+        0,
+        true,
+        vec![443],
+        Some(Arc::new(|| true)),
+        Some(Arc::new(|_| None)),
+    );
+    let dup_st = rt_dup.command("enable", "", "");
+    assert_eq!(dup_st["active"], false, "{dup_st}");
+    assert!(verify_script_endpoint(&upg_state));
+    rt_dup.close();
+    rt_upg.close();
+
+    let sym_state = root.join("sym-state");
+    std::os::unix::fs::symlink(&upg_state, &sym_state).unwrap();
+    let rt_sym = ScriptRuntime::new(
+        Some(root.join("sym-home")),
+        Some(sym_state),
+        0,
+        true,
+        vec![443],
+        Some(Arc::new(|| true)),
+        Some(Arc::new(|_| None)),
+    );
+    fs::create_dir_all(root.join("sym-home")).unwrap();
+    assert_eq!(rt_sym.command("enable", "", "")["active"], false);
+    rt_sym.close();
+
+    // RunGuard rejects missing/wrong tokens without writing to the event log.
+    let rg_log_path = root.join("rg-blocked.json");
+    let rg = RunGuard::new(
+        vec![("example.com".to_string(), Some(443))],
+        "demo".to_string(),
+        None,
+        Some(EventLog::new(rg_log_path.clone())),
+        false,
+    );
+    assert_eq!(
+        rg.check_request(None, "example.com", 443),
+        ProxyDecision::Unauthenticated
+    );
+    assert_eq!(
+        rg.check_request(Some(&"0".repeat(32)), "example.com", 443),
+        ProxyDecision::Unauthenticated
+    );
+    assert!(!rg_log_path.exists());
+    assert_eq!(
+        rg.check_request(Some(&rg.token), "example.com", 443),
+        ProxyDecision::Allow
+    );
+    assert_eq!(
+        rg.check_request(Some(&rg.token), "denied.example", 443),
+        ProxyDecision::Denied
+    );
+    assert!(rg_log_path.exists());
+
+    // verify_proxy_identity rejects duplicate proof headers, oversized, bad version,
+    // mismatched Content-Length, and slow-trickling responses within the 2s deadline.
+    let expected = "a".repeat(64);
+    for bad_resp in [
+        format!("HTTP/1.0 200 OK\r\nX-BoxCop-Proof: {expected}\r\nX-BoxCop-Proof: {}\r\nContent-Length: 64\r\n\r\n{expected}", "b".repeat(64)),
+        format!("HTTP/0.9 200 OK\r\nX-BoxCop-Proof: {expected}\r\nContent-Length: 64\r\n\r\n{expected}"),
+        format!("HTTP/1.0 200 OK\r\nX-BoxCop-Proof: {expected}\r\nContent-Length: 63\r\n\r\n{expected}"),
+        format!("HTTP/1.0 200 OK\r\nX-BoxCop-Proof: {expected}\r\nX-Pad: {}\r\nContent-Length: 64\r\n\r\n{expected}", "z".repeat(2048)),
+    ] {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let p = l.local_addr().unwrap().port();
+        let t = thread::spawn(move || {
+            if let Ok((mut s, _)) = l.accept() {
+                let mut buf = [0u8; 512];
+                let _ = s.read(&mut buf);
+                let _ = s.write_all(bad_resp.as_bytes());
+            }
+        });
+        assert!(!verify_proxy_identity(p, nonce, &expected));
+        t.join().unwrap();
+    }
+    let slow_l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let slow_p = slow_l.local_addr().unwrap().port();
+    let slow_t = thread::spawn(move || {
+        if let Ok((mut s, _)) = slow_l.accept() {
+            let mut buf = [0u8; 512];
+            let _ = s.read(&mut buf);
+            for b in b"HTTP/1.0 200 OK\r\n\r\n" {
+                if s.write_all(&[*b]).is_err() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(250));
+            }
+        }
+    });
+    let slow_start = Instant::now();
+    assert!(!verify_proxy_identity(slow_p, nonce, &expected));
+    assert!(
+        slow_start.elapsed() < Duration::from_secs(3),
+        "slow response exceeded overall deadline: {:?}",
+        slow_start.elapsed()
+    );
+    slow_t.join().unwrap();
+}
+
+#[test]
+fn seatbelt_denies_registry_port_when_proxy_port_empty_or_missing() {
+    if !sandbox_available() {
+        return;
+    }
+    let root_guard = tempfile::Builder::new()
+        .prefix("bc-reg-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let root = fs::canonicalize(root_guard.path()).unwrap();
+    let home = root.join("home");
+    let state = root.join("state");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&state).unwrap();
+    let dummy_reg = TestReceiver::start(b"REG_OK");
+    let prof_path = state.join("profile.sb");
+    fs::write(&prof_path, profile(&home, &state, 0, dummy_reg.port)).unwrap();
+
+    for extra_args in [vec!["-D", "PROXY_PORT="], vec![]] {
+        let mut cmd = Command::new("/usr/bin/sandbox-exec");
+        cmd.args(extra_args)
+            .args([
+                "-D",
+                "PACKAGE_DIR=",
+                "-D",
+                "CACHE_DIR=",
+                "-D",
+                "TMP_DIR=",
+                "-f",
+            ])
+            .arg(&prof_path)
+            .args([
+                "/bin/sh",
+                "-c",
+                &format!(
+                    "/usr/bin/curl -q -fsS -m 2 --noproxy '*' http://127.0.0.1:{}/ok 2>/dev/null || printf 'DENIED'",
+                    dummy_reg.port
+                ),
+            ]);
+        let out = cmd.output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "DENIED");
+    }
 }

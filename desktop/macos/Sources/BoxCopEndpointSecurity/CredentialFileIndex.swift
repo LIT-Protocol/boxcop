@@ -2,65 +2,67 @@ import Foundation
 import Darwin
 import BoxCopCore
 
-typealias CredentialFileID = CredentialFileIdentity
-
-extension CredentialFileIdentity {
-    init(_ info: stat) { self.init(device: info.st_dev, inode: info.st_ino) }
-}
-
-extension CredentialProtectionPolicy.FileKind {
-    init(mode: mode_t) {
-        switch mode & S_IFMT {
-        case S_IFREG: self = .regular
-        case S_IFDIR: self = .directory
-        default: self = .other
-        }
-    }
+struct CredentialFileID: Hashable {
+    let device: Int32
+    let inode: UInt64
+    init(device: Int32, inode: UInt64) { self.device = device; self.inode = inode }
+    init(_ info: stat) { device = info.st_dev; inode = info.st_ino }
 }
 
 /// Metadata only, outside ES callbacks. Existing aliases/hard links match by inode.
 /// Periodic refresh narrows but does not eliminate the window for newly created
 /// credentials accessed exclusively through aliases. No secret bytes are read.
 enum CredentialFileIndex {
-    /// Fixed credential locations. Folders below are enumerated (bounded) and every entry
-    /// is put through the same policy as ES events, so the index never protects a file the
-    /// path rules would allow at its canonical path.
-    static let files = [
-        ".aws/credentials", ".config/gcloud/application_default_credentials.json",
-        ".config/gcloud/credentials.db", ".config/gcloud/access_tokens.db",
-        ".azure/msal_token_cache.json", ".azure/msal_token_cache.bin",
-        ".azure/service_principal_entries.json", ".azure/service_principal_entries.bin", ".azure/accessTokens.json",
-        ".config/gh/hosts.yml", ".kube/config", ".docker/config.json", ".git-credentials",
-        ".gnupg/secring.gpg", ".pypirc", ".netrc"
-    ]
-    static let folders = [".ssh", ".aws/sso/cache", ".gnupg/private-keys-v1.d", ".config/gcloud/legacy_credentials"]
+    struct Snapshot {
+        /// Regular credential files matched on both `AUTH_OPEN` and file-transfer events.
+        var files: [CredentialFileID: String] = [:]
+        /// Protected parent directories (for example `~/.aws`, `~/.ssh`) matched only
+        /// on whole-entry transfer events (`clone`, `rename`, `link`, `copyfile`,
+        /// `exchangedata`) so case aliases or symlinked directories cannot be moved
+        /// or cloned without blocking directory opens on `AUTH_OPEN`.
+        var directories: [CredentialFileID: String] = [:]
+    }
 
     static func load(homes: [String]) -> [CredentialFileID: String] {
+        loadSnapshot(homes: homes).files
+    }
+
+    static func loadSnapshot(homes: [String]) -> Snapshot {
         let policy = CredentialProtectionPolicy(homeDirectories: homes)
-        var result: [CredentialFileID: String] = [:]
+        var snapshot = Snapshot()
         for home in homes {
-            var names = files
-            for folder in folders { names += entries(home: home, folder: folder) }
+            var names = Array(CredentialProtectionPolicy.files.keys)
+            // Every entry is put through the same policy as ES events below, so the index
+            // never protects a file the path rules would allow at its canonical path.
+            for (folder, depth) in [(".ssh", 1), (".aws/sso/cache", 1), (".gnupg/private-keys-v1.d", 1),
+                                    (".config/gcloud/legacy_credentials", 2)] {
+                names += entries(home: home, folder: folder, depth: depth)
+            }
             for name in names {
                 let path = home + "/" + name
                 var info = stat()
-                // stat follows a symlinked credential to the file it names.
                 if stat(path, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
-                   case let .deny(category) = policy.evaluate(path: path, reads: true, scope: .agent, kind: .regular) {
-                    result[CredentialFileID(info)] = category
+                   case let .deny(category) = policy.evaluate(path: path, reads: true, scope: .agent) {
+                    snapshot.files[CredentialFileID(info)] = category
+                }
+            }
+            for (relative, category) in CredentialProtectionPolicy.protectedSubdirectories {
+                let path = home + "/" + relative
+                var info = stat()
+                if stat(path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR,
+                   case .deny = policy.evaluate(path: path, reads: true, scope: .agent, includeAncestors: true) {
+                    snapshot.directories[CredentialFileID(info)] = category
                 }
             }
         }
-        return result
+        return snapshot
     }
 
-    /// Up to 1024 entries per folder, one level deep (two for gcloud's per-account folders).
-    /// Oversized folders remain covered by path rules.
-    private static func entries(home: String, folder: String) -> [String] {
+    /// Up to 1024 entries per folder; oversized folders remain covered by path rules.
+    /// A folder that is itself a link (`~/.ssh` kept in a dotfiles checkout) enumerates
+    /// as empty unless resolved first. Names stay relative to the logical folder.
+    private static func entries(home: String, folder: String, depth: Int) -> [String] {
         var names: [String] = []
-        let depth = folder == ".config/gcloud/legacy_credentials" ? 2 : 1
-        // A folder that is itself a link (`~/.ssh` kept in a dotfiles checkout) enumerates
-        // as empty unless resolved first. Names stay relative to the logical folder.
         let root = URL(fileURLWithPath: home + "/" + folder).resolvingSymlinksInPath()
         guard let enumerator = FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil) else { return [] }
         while let url = enumerator.nextObject() as? URL, names.count < 1024 {

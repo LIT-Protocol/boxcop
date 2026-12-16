@@ -37,14 +37,24 @@ public struct CredentialBlockEvent: Codable, Identifiable, Sendable {
     public let date: Date
     public let process: String
     public let credential: String
-    /// Absent in reports from older extensions, which only blocked reads.
-    public let operation: CredentialOperation?
-    public init(process: String, credential: String, operation: CredentialOperation = .open) {
-        id = UUID(); date = Date(); self.process = process; self.credential = credential; self.operation = operation
+    public let operation: String?
+    public let allowable: Bool?
+    public init(process: String, credential: String, operation: String? = nil, allowable: Bool? = nil) {
+        id = UUID(); date = Date(); self.process = process; self.credential = credential; self.operation = operation; self.allowable = allowable
     }
-    /// "Blocked git from reading SSH private key." / "Blocked cp from cloning Folder containing credentials."
-    public var summary: String {
-        "Blocked \(URL(fileURLWithPath: process).lastPathComponent) from \((operation ?? .open).verb) \(credential)."
+    public var canAllowTemporarily: Bool {
+        allowable ?? (operation == nil || operation == "open")
+    }
+    public var actionVerb: String {
+        switch operation {
+        case nil, "open": return "reading"
+        case "clone": return "cloning"
+        case "rename": return "renaming"
+        case "link": return "linking"
+        case "copyfile": return "copying"
+        case "exchangedata": return "exchanging"
+        default: return "accessing"
+        }
     }
 }
 

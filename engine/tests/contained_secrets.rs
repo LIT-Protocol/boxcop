@@ -1,0 +1,485 @@
+//! What a contained process may not learn: credentials on disk, tokens in the
+//! environment and registry tokens in the npm configuration. Covers the install-script
+//! wrapper and `--contain`. All credentials here are synthetic.
+
+use boxcop_engine::containment::{self, run_profile, RunOptions};
+use boxcop_engine::package_routing;
+use boxcop_engine::package_scripts::{
+    contained_npmrc, is_secret_env, is_secret_env_name, profile, sandbox_available, wrapper,
+    ScriptRuntime, KEPT_ENV_PATTERN, NPMRC_KEEP_PATTERN, NPMRC_USERINFO_PATTERN, PORT,
+    REGISTRY_PORT, SECRET_ENV_PATTERN,
+};
+use std::collections::HashMap;
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+
+fn root(prefix: &str) -> (tempfile::TempDir, PathBuf) {
+    let guard = tempfile::Builder::new()
+        .prefix(prefix)
+        .tempdir_in("/tmp")
+        .unwrap();
+    let path = fs::canonicalize(guard.path()).unwrap();
+    (guard, path)
+}
+
+#[test]
+fn profiles_deny_credential_reads_and_the_wrapper_passes_the_project_npmrc() {
+    let home = Path::new("/Users/example");
+    let state = Path::new("/Users/example/Library/Application Support/BoxCop/script-protection");
+    let script = profile(home, state, PORT, REGISTRY_PORT);
+    let run = run_profile(home, state, 1234);
+    for path in [
+        "/Users/example/.npmrc",
+        "/Users/example/.ssh",
+        "/Users/example/.aws",
+        "/Users/example/.netrc",
+        "/Users/example/Library/Keychains",
+    ] {
+        let rule = format!("\"{path}\"");
+        let script_reads = &script[script.find("(deny file-read*").unwrap()..];
+        let run_reads = &run[run.find("(deny file-read*").unwrap()..];
+        assert!(
+            script_reads.contains(&rule) && run_reads.contains(&rule),
+            "{path}"
+        );
+    }
+    for param in ["PROJECT_NPMRC", "PROJECT_NPMRC_REAL"] {
+        assert!(script.contains(&format!("(deny file-read* (literal (param \"{param}\")))")));
+    }
+    let text = wrapper(state, PORT, REGISTRY_PORT);
+    for needle in [
+        "-D \"PROJECT_NPMRC=$bc_proj/.npmrc\"",
+        "-D \"PROJECT_NPMRC_REAL=$bc_real\"",
+        "export npm_config_userconfig=\"$tmp_dir/boxcop-npmrc\"",
+        "/usr/bin/env \"$@\" &",
+    ] {
+        assert!(text.contains(needle), "wrapper is missing {needle}");
+    }
+    assert!(!text.contains("eval"), "wrapper must not use eval");
+}
+
+#[test]
+fn contained_npmrc_keeps_routing_and_drops_credentials_in_rust_and_in_sed() {
+    let text = "registry=http://127.0.0.1:8794/npm/\n\
+        @acme:registry=https://npm.acme.example/\n\
+        //npm.acme.example/:_authToken=FAKE_ACME\n\
+        //registry.npmjs.org/:_authToken=FAKE_NPM\n\
+        _auth=FAKE_BASIC\n\
+        email=dev@example.com\n\
+        @leaky:registry=https://user:FAKE_PASS@leaky.example/\n\
+        script-shell=/x/boxcop-script-shell\n\
+          strict-ssl = false\n\
+        fund=false\n";
+    let expected = "registry=http://127.0.0.1:8794/npm/\n\
+         @acme:registry=https://npm.acme.example/\n\
+         script-shell=/x/boxcop-script-shell\n\
+           strict-ssl = false\n";
+    assert_eq!(contained_npmrc(text), expected);
+    // The wrapper applies the same two patterns with one sed command.
+    let sed = Path::new("/usr/bin/sed");
+    if !sed.exists() {
+        return;
+    }
+    let (_guard, dir) = root("bc-sed-");
+    let file = dir.join("npmrc");
+    fs::write(&file, text).unwrap();
+    let output = Command::new(sed)
+        .args(["-n", "-E", "-e"])
+        .arg(format!("\\#{NPMRC_USERINFO_PATTERN}#d"))
+        .arg("-e")
+        .arg(format!("/{NPMRC_KEEP_PATTERN}/p"))
+        .arg("--")
+        .arg(&file)
+        .env("LC_ALL", "C")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(String::from_utf8(output.stdout).unwrap(), expected);
+}
+
+#[test]
+fn secret_environment_names_match_in_rust_and_in_the_wrapper_grep() {
+    let removed = [
+        "NPM_TOKEN",
+        "NODE_AUTH_TOKEN",
+        "GITHUB_TOKEN",
+        "GH_TOKEN",
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_SESSION_TOKEN",
+        "SSH_AUTH_SOCK",
+        "ANTHROPIC_API_KEY",
+        "my_service_password",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "npm_config__authToken",
+        "NPM_CONFIG__AUTH",
+        "npm_config_//registry.npmjs.org/:_authToken",
+        "npm_config_key",
+        "weird name_TOKEN",
+    ];
+    let kept = [
+        "PATH",
+        "HOME",
+        "HTTP_PROXY",
+        "https_proxy",
+        "npm_config_proxy",
+        "npm_config_https_proxy",
+        "npm_config_noproxy",
+        "npm_config_registry",
+        "npm_config_script_shell",
+        "npm_config_userconfig",
+        "npm_config_cache",
+        "npm_config_keyfile",
+        "npm_package_config_password",
+        "npm_lifecycle_event",
+        "NODE_USE_ENV_PROXY",
+        "TOKENIZER_PATH",
+    ];
+    for (index, name) in removed.iter().enumerate() {
+        assert!(
+            is_secret_env_name(name),
+            "removed[{index}] should be removed"
+        );
+    }
+    for name in kept {
+        assert!(!is_secret_env_name(name), "{name} should be kept");
+    }
+    let grep = Path::new("/usr/bin/grep");
+    if !grep.exists() {
+        return;
+    }
+    let names: Vec<&str> = removed.iter().chain(kept.iter()).copied().collect();
+    let filter = |args: &[&str], input: &str| -> String {
+        let mut child = Command::new(grep)
+            .args(args)
+            .env("LC_ALL", "C")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        String::from_utf8(child.wait_with_output().unwrap().stdout).unwrap()
+    };
+    let matched = filter(&["-iE", SECRET_ENV_PATTERN], &(names.join("\n") + "\n"));
+    let filtered = filter(&["-viE", KEPT_ENV_PATTERN], &matched);
+    let mut expected: Vec<&str> = names
+        .iter()
+        .copied()
+        .filter(|n| is_secret_env_name(n))
+        .collect();
+    let mut got: Vec<&str> = filtered.lines().collect();
+    expected.sort_unstable();
+    got.sort_unstable();
+    assert_eq!(got, expected);
+}
+
+#[test]
+fn registry_settings_carrying_credentials_are_removed_by_value() {
+    let with_userinfo = "https://user:FAKE_PASS@registry.example/";
+    assert!(is_secret_env("npm_config_registry", with_userinfo));
+    assert!(is_secret_env("NPM_CONFIG_REGISTRY", with_userinfo));
+    assert!(is_secret_env("npm_config_@acme:registry", with_userinfo));
+    assert!(is_secret_env(
+        "npm_config_registry",
+        "\nhttps://user:FAKE_PASS@registry.example/"
+    ));
+    assert!(!is_secret_env(
+        "npm_config_registry",
+        "http://127.0.0.1:8794/npm/"
+    ));
+    assert!(!is_secret_env(
+        "npm_config_registry",
+        "https://registry.example/@scope/"
+    ));
+    // The proxy address BoxCop sets carries its own run token and must stay.
+    assert!(!is_secret_env(
+        "npm_config_proxy",
+        "http://boxcop:abc@127.0.0.1:1"
+    ));
+    assert!(is_secret_env("NPM_TOKEN", "anything"));
+}
+
+const PROBE: &str = r#"
+r=./report.txt
+try() { if (eval "$2") >/dev/null 2>&1; then echo "$1=ok"; else echo "$1=denied"; fi >> "$r"; }
+try own 'echo x > ./built.txt'
+try ssh 'cat "$HOME/.ssh/id_ed25519"'
+try aws 'cat "$HOME/.aws/credentials"'
+try npmrc 'cat "$HOME/.npmrc"'
+try projnpmrc 'cat "$INIT_CWD/.npmrc"'
+try projtarget 'cat "$BC_SHARED_NPMRC"'
+try notes 'cat "$HOME/notes.txt"'
+/usr/bin/env > ./env.txt
+cat "$npm_config_userconfig" > ./userconfig.txt
+"#;
+
+fn report(dir: &Path) -> HashMap<String, String> {
+    fs::read_to_string(dir.join("report.txt"))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| l.split_once('='))
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect()
+}
+
+#[test]
+fn contained_install_script_cannot_read_credentials_or_see_tokens() {
+    if !sandbox_available() {
+        return;
+    }
+    let (_guard, root) = root("bc-sec-");
+    let home = root.join("home");
+    let state = root.join("state");
+    let app = root.join("app");
+    let fixture = app.join("node_modules/fixture");
+    let tmp_base = root.join("tmp");
+    for d in [&home.join(".ssh"), &home.join(".aws"), &fixture, &tmp_base] {
+        fs::create_dir_all(d).unwrap();
+    }
+    fs::write(home.join(".ssh/id_ed25519"), "FAKE_PRIVATE_KEY_MATERIAL").unwrap();
+    fs::write(home.join(".aws/credentials"), "FAKE_AWS_SECRET").unwrap();
+    fs::write(home.join("notes.txt"), "ordinary file").unwrap();
+    fs::write(
+        home.join(".npmrc"),
+        "//registry.npmjs.org/:_authToken=FAKE_NPMRC_TOKEN\n@acme:registry=https://npm.acme.example/\n",
+    )
+    .unwrap();
+    // The project configuration is a link to a shared file outside the home folder.
+    let shared_npmrc = root.join("shared-npmrc");
+    fs::write(
+        &shared_npmrc,
+        "//npm.acme.example/:_authToken=FAKE_PROJECT_TOKEN\n",
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(&shared_npmrc, app.join(".npmrc")).unwrap();
+    package_routing::enable(&home, &root.join("package-protection")).unwrap();
+
+    let runtime = ScriptRuntime::new(
+        Some(home.clone()),
+        Some(state.clone()),
+        0,
+        false,
+        vec![443],
+        None,
+        Some(Arc::new(|_| None)),
+    );
+    let status = runtime.command("enable", "", "");
+    assert_eq!(status["active"], true, "{status}");
+    let shell = runtime.shell.clone();
+
+    let run = |dir: &Path, contained: bool| -> std::process::ExitStatus {
+        let mut cmd = Command::new(if contained {
+            shell.as_path()
+        } else {
+            Path::new("/bin/sh")
+        });
+        cmd.args(["-c", PROBE])
+            .current_dir(dir)
+            .env_clear()
+            .env("HOME", &home)
+            .env("PATH", "/usr/bin:/bin")
+            .env("TMPDIR", &tmp_base)
+            .env("INIT_CWD", &app)
+            .env("npm_config_local_prefix", &app)
+            .env("npm_config_userconfig", home.join(".npmrc"))
+            .env("npm_config_cache", root.join("cache"))
+            .env("npm_lifecycle_event", "postinstall")
+            .env("npm_package_name", "fixture")
+            .env("npm_package_version", "1.0.0")
+            .env("NPM_TOKEN", "FAKE_ENV_NPM_TOKEN")
+            .env("GITHUB_TOKEN", "FAKE_ENV_GITHUB_TOKEN")
+            .env("AWS_SECRET_ACCESS_KEY", "FAKE_ENV_AWS")
+            .env("SSH_AUTH_SOCK", "/tmp/fake-agent.sock")
+            .env("MY_SERVICE_API_KEY", "FAKE_ENV_API_KEY")
+            .env(
+                "npm_config_//registry.npmjs.org/:_authToken",
+                "FAKE_ENV_NPM_AUTH",
+            )
+            .env(
+                "npm_config_registry",
+                "https://user:FAKE_ENV_REGISTRY_PASS@registry.example/",
+            )
+            .env(
+                "npm_config_@acme:registry",
+                "\nhttps://user:FAKE_ENV_NEWLINE_PASS@registry.example/",
+            )
+            .env("BC_SHARED_NPMRC", &shared_npmrc)
+            .env("MULTILINE", "first\nGITHUB_TOKEN=forged\nlast")
+            .env("KEEP_ME", "kept");
+        cmd.status().unwrap()
+    };
+
+    assert!(run(&fixture, true).success());
+    let got = report(&fixture);
+    for key in ["own", "notes"] {
+        assert_eq!(
+            got.get(key).map(String::as_str),
+            Some("ok"),
+            "{key}: {got:?}"
+        );
+    }
+    for key in ["ssh", "aws", "npmrc", "projnpmrc", "projtarget"] {
+        assert_eq!(
+            got.get(key).map(String::as_str),
+            Some("denied"),
+            "{key}: {got:?}"
+        );
+    }
+    let env_text = fs::read_to_string(fixture.join("env.txt")).unwrap();
+    for (index, marker) in [
+        "FAKE_ENV_NPM_TOKEN",
+        "FAKE_ENV_GITHUB_TOKEN",
+        "FAKE_ENV_AWS",
+        "FAKE_ENV_API_KEY",
+        "FAKE_ENV_NPM_AUTH",
+        "FAKE_ENV_REGISTRY_PASS",
+        "FAKE_ENV_NEWLINE_PASS",
+        "BOXCOP_CHECK_TOKEN",
+        "npm_config_boxcop_check_registry",
+        "SSH_AUTH_SOCK",
+    ]
+    .iter()
+    .enumerate()
+    {
+        assert!(!env_text.contains(marker), "marker {index} leaked");
+    }
+    assert!(env_text.contains("KEEP_ME=kept"));
+    assert!(env_text.contains("MULTILINE=first\nGITHUB_TOKEN=forged\nlast"));
+    let userconfig = fs::read_to_string(fixture.join("userconfig.txt")).unwrap();
+    assert!(
+        userconfig.contains("registry=http://127.0.0.1:8794/npm/"),
+        "{userconfig}"
+    );
+    assert!(userconfig.contains("@acme:registry=https://npm.acme.example/"));
+    assert!(userconfig.contains(&format!("script-shell={}", shell.display())));
+    assert!(!userconfig.contains("FAKE"), "{userconfig}");
+
+    // A variable whose name holds a newline cannot be removed by name, so the script is
+    // refused instead of being run with it.
+    let odd = app.join("node_modules/odd");
+    fs::create_dir_all(&odd).unwrap();
+    let refused = Command::new(&shell)
+        .args(["-c", "echo ran > ./ran.txt"])
+        .current_dir(&odd)
+        .env_clear()
+        .env("HOME", &home)
+        .env("PATH", "/usr/bin:/bin")
+        .env("TMPDIR", &tmp_base)
+        .env("npm_lifecycle_event", "postinstall")
+        .env("npm_package_name", "odd")
+        .env("SAFE\nHIDDEN_TOKEN", "FAKE_ENV_HIDDEN")
+        .output()
+        .unwrap();
+    assert!(!refused.status.success());
+    assert!(!odd.join("ran.txt").exists());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("could not be checked for secrets"));
+
+    // The same probe uncontained succeeds everywhere, so the refusals came from the sandbox.
+    fs::remove_file(fixture.join("report.txt")).unwrap();
+    assert!(run(&fixture, false).success());
+    let got = report(&fixture);
+    assert!(got.values().all(|v| v == "ok"), "{got:?}");
+
+    runtime.close();
+}
+
+#[test]
+fn contained_run_hides_npm_credentials_but_keeps_npm_routing() {
+    if !sandbox_available() {
+        return;
+    }
+    let (_guard, root) = root("bc-cnpm-");
+    let home = root.join("home");
+    let work = root.join("work");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&work).unwrap();
+    fs::write(
+        home.join(".npmrc"),
+        "//registry.npmjs.org/:_authToken=FAKE_NPMRC_TOKEN\n",
+    )
+    .unwrap();
+    package_routing::enable(&home, &root.join("package-protection")).unwrap();
+    let mut env = HashMap::new();
+    env.insert("HOME".to_string(), home.to_string_lossy().into_owned());
+    env.insert("PATH".to_string(), "/usr/bin:/bin".to_string());
+    env.insert("NPM_TOKEN".to_string(), "FAKE_ENV_NPM_TOKEN".to_string());
+    env.insert(
+        "NODE_AUTH_TOKEN".to_string(),
+        "FAKE_ENV_NODE_AUTH".to_string(),
+    );
+    env.insert(
+        "npm_config_registry".to_string(),
+        "https://user:FAKE_ENV_REGISTRY_PASS@registry.example/".to_string(),
+    );
+    let cmd = vec![
+        "/bin/sh".to_string(),
+        "-c".to_string(),
+        "{ cat \"$HOME/.npmrc\"; echo; /usr/bin/env; echo USERCONFIG; cat \"$npm_config_userconfig\"; } > out.txt 2>&1"
+            .to_string(),
+    ];
+    let opts = RunOptions {
+        home: Some(&home),
+        directory: Some(&root.join("state")),
+        allow_private: false,
+        env: Some(env),
+        cwd: Some(&work),
+        allow_writes: Vec::new(),
+    };
+    containment::run(&cmd, &[], opts).unwrap();
+    let out = fs::read_to_string(work.join("out.txt")).unwrap();
+    assert!(out.contains("Operation not permitted"), "{out}");
+    assert!(!out.contains("FAKE"), "{out}");
+    let userconfig = out.split("USERCONFIG\n").nth(1).unwrap();
+    assert_eq!(
+        userconfig,
+        format!("registry={}\n", package_routing::REGISTRY)
+    );
+}
+
+#[test]
+fn contained_run_does_not_hang_on_a_fifo_npm_configuration() {
+    if !sandbox_available() {
+        return;
+    }
+    let (_guard, root) = root("bc-fifo-");
+    let home = root.join("home");
+    let work = root.join("work");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&work).unwrap();
+    let fifo = root.join("npmrc-fifo");
+    assert!(Command::new("/usr/bin/mkfifo")
+        .arg(&fifo)
+        .status()
+        .unwrap()
+        .success());
+    let mut env = HashMap::new();
+    env.insert("HOME".to_string(), home.to_string_lossy().into_owned());
+    env.insert("PATH".to_string(), "/usr/bin:/bin".to_string());
+    env.insert(
+        "npm_config_userconfig".to_string(),
+        fifo.to_string_lossy().into_owned(),
+    );
+    let cmd = vec![
+        "/bin/sh".to_string(),
+        "-c".to_string(),
+        "echo ran > ran.txt".to_string(),
+    ];
+    let opts = RunOptions {
+        home: Some(&home),
+        directory: Some(&root.join("state")),
+        allow_private: false,
+        env: Some(env),
+        cwd: Some(&work),
+        allow_writes: Vec::new(),
+    };
+    containment::run(&cmd, &[], opts).unwrap();
+    assert!(work.join("ran.txt").exists());
+}

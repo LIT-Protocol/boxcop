@@ -92,11 +92,18 @@ connect only to allowed destinations.
 
 **How.** npm's `script-shell` setting points at a BoxCop wrapper. The wrapper
 re-executes dependency install scripts under `sandbox-exec` with a profile that
-denies all network access except BoxCop's loopback listeners, allows writes only to
-the package's own folder, temp folders and download caches, denies reads of the
-usual credential locations (including `~/.npmrc`), and removes token-like
-environment variables. A local proxy on
-`127.0.0.1:8795` allows a destination only if it is on the built-in list or
+denies all network access except BoxCop's loopback listeners, and denies all
+filesystem writes except an allowlist (the active package directory, npm cache,
+an isolated per-run `TMPDIR`, and standard `/dev/*` devices) with a trailing deny
+on shell startup files, `~/.npmrc`, `~/.gitconfig`, `~/.ssh`, agent configs,
+LaunchAgents, and BoxCop's state folders. Scripts cannot read credential folders
+(`~/.ssh`, `~/.aws`, cloud CLI configs, Keychains) or `~/.npmrc`, and run without
+secret-named environment variables. An ephemeral loopback proxy
+(bound on `127.0.0.1` with `:0`, discovered over an owner-only Unix socket and verified via a
+port-bound HMAC-SHA256 challenge-response; see
+[local-service-discovery.md](local-service-discovery.md)) requires a valid
+per-run token for every request and allows a destination only if it is on the
+built-in list or
 allowed by the user for that package. Refused connections are recorded with the
 package name and the agent that started the install. The engine's `--contain`
 mode applies the same sandbox and proxy to one command given on the command line.
@@ -107,11 +114,9 @@ mode applies the same sandbox and proxy to one command given on the command line
 | Contained single command | `engine/src/containment.rs` |
 | Docs | [install-script-protection.md](install-script-protection.md) |
 
-**Limits.** Automatic containment covers npm install scripts only. A contained
-script can still read files outside the credential locations, can write to shared
-caches and temp folders, and can misuse a host that is allowed. A script that
-legitimately writes elsewhere fails without a BoxCop notice. `--contain` still
-uses a write denylist. It applies at install time, so code
+**Limits.** Automatic containment covers npm install scripts only. It restricts
+outbound connections and enforces a default-deny write allowlist; a contained
+script can still read files, shares the npm cache, and can misuse a host that is allowed. It applies at install time, so code
 a package leaves behind runs normally later. `sandbox-exec` is deprecated by
 Apple. Not yet exercised in a signed, installed build at scale.
 
@@ -119,7 +124,8 @@ Apple. Not yet exercised in a signed, installed build at scale.
 [Anthropic sandbox-runtime](https://github.com/anthropics/sandbox-runtime) and
 [nono](https://github.com/nolabs-ai/nono) (permissive) for running a command or
 MCP server with restricted network and files. Next: wrapping any command or MCP
-server automatically.
+server automatically, read restrictions on credential folders for install scripts,
+and keeping API keys outside the sandbox.
 [Pipelock](https://github.com/pipelab-org/pipelock) (core is permissive) for
 scanning agent traffic. Our allowlist proxy decides by hostname only. Next: secret
 detection in outbound requests from contained processes, and MCP traffic checks.
@@ -130,8 +136,8 @@ detection in outbound requests from contained processes, and MCP traffic checks.
 connections to hostnames on a threat list, before any payload is sent.
 
 **How.** A NetworkExtension content filter, packaged as a system extension, sees
-new flows from every process. It matches the hostname and its parent domains
-against a bundled snapshot of the HaGeZi Threat Intelligence Feeds list, records the flow with process path,
+new flows from every process. It matches the hostname against a bundled snapshot
+of the HaGeZi Threat Intelligence Feeds list, records the flow with process path,
 signing identity and ancestry, and blocks on a match. History is encrypted and
 bounded.
 
@@ -144,9 +150,9 @@ bounded.
 | Extension packaging | `desktop/macos/scripts/protected_bundle.py` |
 | Docs | [outgoing-connections.md](outgoing-connections.md) |
 
-**Limits.** Destination reputation only: domains on one list and their
-subdomains. No per-app rules, no payload or secret inspection, no TLS inspection.
-Direct-IP connections, VPN tunnels and encrypted DNS can evade it. The list changes
+**Limits.** Destination reputation only: hostnames on one list (a listed domain covers its subdomains). No per-app
+rules, no payload or secret inspection, no TLS inspection. Direct-IP connections,
+unlisted subdomains, VPN tunnels and encrypted DNS can evade it. The list changes
 only when the app is updated. Requires the Developer ID signed build and the
 user's approval in System Settings.
 
@@ -190,18 +196,17 @@ whose patterns are shared with outbound secret detection.
 
 **What it does.** Optionally blocks four recognized signed AI coding agent
 binaries (Claude Desktop, Claude Code, Codex CLI, and Cursor) and their tracked
-descendants from reading common local credential files.
+descendants from reading, copying, cloning, linking, renaming, or exchanging common local credential files.
 
 **How.** Built into the same Developer ID signed system extension using Apple's
-Endpoint Security framework (`AUTH_OPEN`, plus `AUTH_RENAME`, `AUTH_LINK`,
-`AUTH_CLONE`, `AUTH_COPYFILE` and `AUTH_EXCHANGEDATA` so a protected file cannot
-be moved or copied to an unprotected path). Agent identity is
+Endpoint Security framework (`AUTH_OPEN`, `AUTH_CLONE`, `AUTH_RENAME`,
+`AUTH_LINK`, `AUTH_COPYFILE`, and `AUTH_EXCHANGEDATA`). Agent identity is
 matched against kernel-supplied Team ID and signing identifier (never paths or
 process names), and tracked across `fork`/`exec`/`exit` via full audit tokens.
 A metadata-only file-identity index catches existing symlinks and hard links by
 device and inode without doing I/O inside the authorization callback. Denied
-actions can be temporarily allowed for 5 minutes for that program, operation
-and file, so a retried `git`, `ssh` or `gh` is covered.
+reads can be temporarily allowed for 5 minutes for that exact process
+incarnation and file.
 
 | | |
 | --- | --- |
@@ -212,13 +217,12 @@ and file, so a retried `git`, `ssh` or `gh` is covered.
 
 **Limits.** Off by default under Protections (not in onboarding, Overview,
 Events, or `BoxCop --status`); requires the signed release build, Full Disk
-Access for **BoxCop Network Filter**, and an agent restart. The
-rename, link, clone and exchangedata hooks and the wider credential list were
-validated in the lab VM in December 2026 with a synthetic Cursor probe; the
-copyfile hook is unit-tested only.
-Does not cover environment variables, Keychain or `ssh-agent` APIs, inherited
-file descriptors, or `~/.npmrc` (left readable so npm keeps BoxCop's routing).
-Uses an unmuted serial ES callback across system file opens, and signed VM
+Access for **BoxCop Network Filter**, and an agent restart. Does not intercept
+environment variables, Keychain or `ssh-agent` APIs, or inherited file
+descriptors. Uses
+an unmuted serial ES callback across system file opens, temporary 5-minute
+exceptions do not carry across retried short-lived commands (`git`, `ssh`),
+`~/.npmrc` is left readable so agent-run npm keeps BoxCop's routing, and signed VM
 acceptance has only been run once against a synthetic Cursor probe (not live
 interactive sessions across all four agents, and not re-run since recent
 extension refactors). See [credential-protection.md](credential-protection.md),

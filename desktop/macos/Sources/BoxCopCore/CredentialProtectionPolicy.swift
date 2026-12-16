@@ -1,9 +1,10 @@
 import Foundation
 
-/// A small, deterministic policy for Endpoint Security file authorizations. No file
-/// contents, I/O or inference. Paths must come from ES, homes from trusted account
-/// discovery, and scope from an authenticated process tracker (never an executable
-/// basename alone). File kinds come from the `stat` ES already attaches to the event.
+/// A small, deterministic policy for Endpoint Security file-read and file-transfer
+/// authorization events (`AUTH_OPEN`, `AUTH_CLONE`, `AUTH_RENAME`, `AUTH_LINK`,
+/// `AUTH_COPYFILE`, `AUTH_EXCHANGEDATA`). No file contents, I/O or inference.
+/// Paths must come from ES, homes from trusted account discovery, and scope from
+/// an authenticated process tracker (never an executable basename alone).
 public struct CredentialProtectionPolicy {
     public enum Scope { case agent, installer, other, unknown }
     public enum Decision: Equatable {
@@ -11,18 +12,15 @@ public struct CredentialProtectionPolicy {
         case deny(String)
         case unresolvedPath
     }
-    /// The file type from the event's `stat`. Only regular files can be SSH private keys;
-    /// sockets (ControlMaster) and subdirectories (`config.d`) in `~/.ssh` are not keys.
-    public enum FileKind: Sendable { case regular, directory, other }
-
-    /// Exact home-relative credential files.
-    private static let files: [String: String] = [
+    /// Fixed credential files, relative to a home folder. `~/.npmrc` is deliberately
+    /// absent: npm treats an unreadable user configuration as empty and falls back to
+    /// the public registry, which would silently turn off BoxCop's registry routing and
+    /// install-script containment for agent-run npm.
+    public static let files: [String: String] = [
         ".aws/credentials": "AWS credentials",
         ".config/gcloud/application_default_credentials.json": "Google Cloud credentials",
         ".config/gcloud/credentials.db": "Google Cloud credentials",
         ".config/gcloud/access_tokens.db": "Google Cloud credentials",
-        // Azure CLI MSAL token cache (plaintext on macOS), service principal secrets, and the
-        // pre-MSAL token file older CLI versions leave behind.
         ".azure/msal_token_cache.json": "Azure CLI credentials",
         ".azure/msal_token_cache.bin": "Azure CLI credentials",
         ".azure/service_principal_entries.json": "Azure CLI credentials",
@@ -33,23 +31,45 @@ public struct CredentialProtectionPolicy {
         ".docker/config.json": "Docker registry credentials",
         ".git-credentials": "Git credentials",
         ".gnupg/secring.gpg": "GnuPG private key",
-        // `~/.npmrc` is deliberately absent: npm silently falls back to the public registry
-        // with `script-shell` unset when it cannot read it, which would turn off BoxCop's
-        // install gate and install-script containment for exactly the processes protected here.
         ".pypirc": "Registry or service credentials",
-        ".netrc": "Registry or service credentials"
+        ".netrc": "Registry or service credentials",
     ]
-    /// Home-relative folders whose every descendant is credential material.
-    private static let folders: [(prefix: String, category: String)] = [
-        (".config/gcloud/legacy_credentials/", "Google Cloud credentials"),
-        (".gnupg/private-keys-v1.d/", "GnuPG private key")
+    /// Folders in which every entry below is a credential.
+    public static let credentialFolders: [(relativePath: String, category: String)] = [
+        (".gnupg/private-keys-v1.d", "GnuPG private key"),
+        (".config/gcloud/legacy_credentials", "Google Cloud credentials"),
     ]
-    /// Home-relative folders that hold protected entries. Renaming or cloning one moves or
-    /// copies the credentials inside it without opening them.
-    private static let containers: Set<String> = [
-        ".ssh", ".aws", ".aws/sso", ".aws/sso/cache", ".config", ".config/gcloud",
-        ".config/gcloud/legacy_credentials", ".config/gh", ".azure", ".kube", ".docker",
-        ".gnupg", ".gnupg/private-keys-v1.d"
+    /// Entries directly inside `~/.ssh` that are not private keys.
+    private static let sshPublicPrefixes = ["config", "known_hosts", "authorized_keys"]
+
+    /// Any entry directly inside `~/.ssh` is treated as a private key unless it is a
+    /// configuration, host list, authorized-keys file or a `.pub` file, so keys with
+    /// unconventional names (`~/.ssh/work_github`) are covered.
+    static func isSSHPrivateKey(_ relative: String) -> Bool {
+        guard relative.hasPrefix(".ssh/") else { return false }
+        let name = relative.dropFirst(".ssh/".count)
+        guard !name.isEmpty, !name.contains("/"), !name.hasSuffix(".pub") else { return false }
+        return !sshPublicPrefixes.contains(where: { name.hasPrefix($0) })
+    }
+
+    /// Strict ancestor directories inside a user's home that contain protected
+    /// credentials. Checked only for operations that move, clone, link, copy or
+    /// exchange paths (never `AUTH_OPEN`, so listing `~/.ssh` or `~/.config` keeps
+    /// working).
+    public static let protectedSubdirectories: [(relativePath: String, category: String)] = [
+        (".aws", "AWS credential folder"),
+        (".aws/sso", "AWS SSO credential folder"),
+        (".aws/sso/cache", "AWS SSO cache folder"),
+        (".ssh", "SSH folder"),
+        (".config", "config folder (contains Google Cloud credentials)"),
+        (".config/gcloud", "Google Cloud credential folder"),
+        (".config/gcloud/legacy_credentials", "Google Cloud credential folder"),
+        (".config/gh", "GitHub CLI credential folder"),
+        (".azure", "Azure CLI credential folder"),
+        (".kube", "Kubernetes credential folder"),
+        (".docker", "Docker credential folder"),
+        (".gnupg", "GnuPG folder"),
+        (".gnupg/private-keys-v1.d", "GnuPG private key folder"),
     ]
 
     private let homes: [String]
@@ -66,58 +86,35 @@ public struct CredentialProtectionPolicy {
         })
     }
 
-    /// Any regular file directly in `~/.ssh` is treated as a private key unless it is one of
-    /// the files OpenSSH reads that hold no secrets. `config*` covers `config` and the
-    /// `config.local`/`config_work` style files people `Include`. Keys in subdirectories of
-    /// `~/.ssh` are not covered.
-    static func isSSHPrivateKey(name: String, kind: FileKind) -> Bool {
-        guard kind == .regular, !name.isEmpty, !name.contains("/") else { return false }
-        return !(name.hasPrefix("config") || name.hasPrefix("known_hosts") ||
-                 name.hasPrefix("authorized_keys") || name.hasSuffix(".pub"))
-    }
-
-    private static func category(relative: String, kind: FileKind) -> String? {
-        if let category = files[relative] { return category }
-        if relative.hasPrefix(".aws/sso/cache/"), relative.hasSuffix(".json") { return "AWS SSO credentials" }
-        for folder in folders where relative.hasPrefix(folder.prefix) && relative.count > folder.prefix.count {
-            return folder.category
-        }
-        if relative.hasPrefix(".ssh/"), isSSHPrivateKey(name: String(relative.dropFirst(5)), kind: kind) {
-            return "SSH private key"
-        }
-        return nil
-    }
-
-    /// Read access to a single file. Only read opens are denied; write protection belongs
-    /// to a separate policy. An unresolved path is an explicit coverage gap, not a match or
-    /// safe verdict.
-    public func evaluate(path: String, truncated: Bool = false, reads: Bool, scope: Scope,
-                         kind: FileKind = .regular) -> Decision {
+    /// Only read-equivalent operations are denied; write protection belongs to a
+    /// separate policy. Pass `includeAncestors: true` for whole-entry operations
+    /// (such as `rename`, `clonefile`, `copyfile`, `exchangedata`, or `link`) so
+    /// moving or cloning a containing directory like `~/.aws` cannot bypass rules.
+    /// An unresolved path is an explicit coverage gap, not a match or safe verdict.
+    public func evaluate(path: String, truncated: Bool = false, reads: Bool, scope: Scope, includeAncestors: Bool = false) -> Decision {
         guard reads, scope == .agent || scope == .installer else { return .allow }
         guard !truncated, Self.valid(path) else { return .unresolvedPath }
         for home in homes {
-            guard path.hasPrefix(home + "/") else { continue }
-            if let category = Self.category(relative: String(path.dropFirst(home.count + 1)), kind: kind) {
-                return .deny(category)
-            }
-        }
-        return .allow
-    }
-
-    /// Moving or cloning a folder carries its contents along. Denies a scoped process that
-    /// renames or clones a home directory, an ancestor of one, or a folder holding protected
-    /// credentials (`~/.ssh` → `/tmp/x`). Ordinary folders are allowed.
-    public func evaluateFolder(path: String, truncated: Bool = false, scope: Scope) -> Decision {
-        guard scope == .agent || scope == .installer else { return .allow }
-        guard !truncated, Self.valid(path) else { return .unresolvedPath }
-        for home in homes {
-            if path == home || home.hasPrefix(path == "/" ? "/" : path + "/") {
-                return .deny("Home folder containing credentials")
+            if includeAncestors {
+                if path == home || path == "/" || home.hasPrefix(path + "/") {
+                    return .deny("credential parent folder")
+                }
             }
             guard path.hasPrefix(home + "/") else { continue }
             let relative = String(path.dropFirst(home.count + 1))
-            if Self.containers.contains(relative) { return .deny("Folder containing credentials") }
-            if let category = Self.category(relative: relative, kind: .directory) { return .deny(category) }
+            if let category = Self.files[relative] { return .deny(category) }
+            if Self.isSSHPrivateKey(relative) {
+                return .deny("SSH private key")
+            }
+            if let folder = Self.credentialFolders.first(where: { relative.hasPrefix($0.relativePath + "/") }) {
+                return .deny(folder.category)
+            }
+            if relative.hasPrefix(".aws/sso/cache/"), relative.hasSuffix(".json") {
+                return .deny("AWS SSO credentials")
+            }
+            if includeAncestors, let match = Self.protectedSubdirectories.first(where: { $0.relativePath == relative }) {
+                return .deny(match.category)
+            }
         }
         return .allow
     }

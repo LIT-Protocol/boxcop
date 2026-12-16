@@ -381,6 +381,7 @@ fn contained_processes_cannot_hand_work_to_launch_services() {
             allow_private: false,
             env: Some(env),
             cwd: Some(&work),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -441,6 +442,7 @@ fn protected_dotfiles_stay_protected_when_they_are_symlinks() {
                 allow_private: false,
                 env: Some(env),
                 cwd: Some(&work),
+                ..Default::default()
             },
         )
         .unwrap();

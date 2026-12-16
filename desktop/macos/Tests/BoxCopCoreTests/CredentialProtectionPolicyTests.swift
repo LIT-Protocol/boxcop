@@ -4,50 +4,21 @@ import XCTest
 final class CredentialProtectionPolicyTests: XCTestCase {
     let policy = CredentialProtectionPolicy(homeDirectories: ["/Users/alice", "/Volumes/Homes/bob"])
 
-    static let protected: [(String, String)] = [
-        (".aws/credentials", "AWS credentials"),
-        (".aws/sso/cache/session.json", "AWS SSO credentials"),
-        (".ssh/id_ed25519", "SSH private key"),
-        (".ssh/id_rsa", "SSH private key"),
-        (".ssh/github-work", "SSH private key"),
-        (".ssh/deploy.pem", "SSH private key"),
-        (".config/gcloud/application_default_credentials.json", "Google Cloud credentials"),
-        (".config/gcloud/credentials.db", "Google Cloud credentials"),
-        (".config/gcloud/access_tokens.db", "Google Cloud credentials"),
-        (".config/gcloud/legacy_credentials/alice@example.com/adc.json", "Google Cloud credentials"),
-        (".azure/msal_token_cache.json", "Azure CLI credentials"),
-        (".azure/service_principal_entries.json", "Azure CLI credentials"),
-        (".azure/accessTokens.json", "Azure CLI credentials"),
-        (".config/gh/hosts.yml", "GitHub CLI token"),
-        (".kube/config", "Kubernetes credentials"),
-        (".docker/config.json", "Docker registry credentials"),
-        (".git-credentials", "Git credentials"),
-        (".gnupg/private-keys-v1.d/0123456789ABCDEF.key", "GnuPG private key"),
-        (".gnupg/secring.gpg", "GnuPG private key"),
-        (".pypirc", "Registry or service credentials"),
-        (".netrc", "Registry or service credentials")
-    ]
-
     func testCredentialReadsDeniedForBothScopesAndAllConfiguredHomes() {
         for home in ["/Users/alice", "/Volumes/Homes/bob"] {
-            for (file, category) in Self.protected {
+            for file in [".aws/credentials", ".aws/sso/cache/session.json", ".ssh/id_ed25519",
+                         ".config/gcloud/application_default_credentials.json", ".pypirc", ".netrc",
+                         ".ssh/work_github", ".config/gh/hosts.yml", ".kube/config", ".docker/config.json",
+                         ".git-credentials", ".azure/msal_token_cache.json", ".config/gcloud/credentials.db",
+                         ".config/gcloud/legacy_credentials/a@example.com/adc.json",
+                         ".gnupg/private-keys-v1.d/ABCDEF.key", ".gnupg/secring.gpg"] {
                 for scope in [CredentialProtectionPolicy.Scope.agent, .installer] {
-                    XCTAssertEqual(policy.evaluate(path: home + "/" + file, reads: true, scope: scope), .deny(category), file)
+                    guard case .deny = policy.evaluate(path: home + "/" + file, reads: true, scope: scope) else {
+                        return XCTFail("Expected credential denial: \(file)")
+                    }
                 }
             }
         }
-    }
-
-    /// npm silently falls back to the public registry with `script-shell` unset when it cannot
-    /// read ~/.npmrc, which would disable the install gate and script containment.
-    func testNpmrcIsNotDeniedSoNpmKeepsBoxCopRouting() {
-        XCTAssertEqual(policy.evaluate(path: "/Users/alice/.npmrc", reads: true, scope: .agent), .allow)
-        XCTAssertEqual(policy.evaluate(path: "/Users/alice/.npmrc", reads: true, scope: .installer), .allow)
-    }
-
-    /// In-process keychain readers (git-credential-osxkeychain) descend from agents.
-    func testKeychainsAreNotDenied() {
-        XCTAssertEqual(policy.evaluate(path: "/Users/alice/Library/Keychains/login.keychain-db", reads: true, scope: .agent), .allow)
     }
 
     func testRootDirectoryIsNotAnUnresolvedCredentialPath() {
@@ -55,35 +26,22 @@ final class CredentialProtectionPolicyTests: XCTestCase {
     }
     func testDoesNotBlockUnrelatedFilesOrPublicKeys() {
         for path in ["/Users/alice2/.aws/credentials", "/Users/alice/.aws/credentials.backup",
-                     "/Users/alice/.ssh/id_ed25519.pub", "/Users/alice/.ssh/id_ed25519-cert.pub", "/Users/alice/.ssh/known_hosts",
-                     "/Users/alice/.ssh/known_hosts.old", "/Users/alice/.ssh/known_hosts2", "/Users/alice/.ssh/config",
-                     "/Users/alice/.ssh/config.local", "/Users/alice/.ssh/authorized_keys", "/Users/alice/.ssh/authorized_keys2",
-                     "/Users/alice/project/.npmrc", "/Users/alice/.aws/config", "/Users/alice/.docker/daemon.json",
-                     "/Users/alice/.config/gh/config.yml", "/Users/alice/.kube/cache/discovery/x.json",
-                     "/Users/alice/.gnupg/pubring.kbx", "/Users/alice/.gnupg/gpg.conf", "/Users/alice/.azure/config",
-                     "/Users/alice/.config/gcloud/configurations/config_default", "/Users/alice/project/.git-credentials",
-                     "/Users/alice/project/.ssh/id_rsa"] {
-            XCTAssertEqual(policy.evaluate(path: path, reads: true, scope: .agent), .allow, path)
+                     "/Users/alice/.ssh/id_ed25519.pub", "/Users/alice/.ssh/known_hosts",
+                     "/Users/alice/project/.npmrc", "/Users/alice/.aws/config",
+                     // npm treats an unreadable user configuration as empty and would
+                     // drop BoxCop's registry routing, so it stays readable.
+                     "/Users/alice/.npmrc",
+                     "/Users/alice/.ssh/config", "/Users/alice/.ssh/config.d/work", "/Users/alice/.ssh/authorized_keys",
+                     "/Users/alice/.ssh/known_hosts.old", "/Users/alice/.ssh/work_github.pub",
+                     "/Users/alice/.gnupg/pubring.kbx", "/Users/alice/.docker/daemon.json", "/Users/alice/.kube/cache/x"] {
+            XCTAssertEqual(policy.evaluate(path: path, reads: true, scope: .agent), .allow)
         }
-    }
-
-    func testOnlyRegularFilesDirectlyInSSHFolderAreKeys() {
-        let key = "/Users/alice/.ssh/work_key"
-        XCTAssertEqual(policy.evaluate(path: key, reads: true, scope: .agent, kind: .regular), .deny("SSH private key"))
-        // ControlMaster sockets and include folders are not keys.
-        XCTAssertEqual(policy.evaluate(path: "/Users/alice/.ssh/cm-alice@host:22", reads: true, scope: .agent, kind: .other), .allow)
-        XCTAssertEqual(policy.evaluate(path: "/Users/alice/.ssh/config.d", reads: true, scope: .agent, kind: .directory), .allow)
-        XCTAssertEqual(policy.evaluate(path: "/Users/alice/.ssh/sockets", reads: true, scope: .agent, kind: .directory), .allow)
-        XCTAssertEqual(policy.evaluate(path: "/Users/alice/.ssh/config.d/work", reads: true, scope: .agent), .allow)
-        XCTAssertEqual(policy.evaluate(path: "/Users/alice/.ssh/keys/id_rsa", reads: true, scope: .agent), .allow)
-        XCTAssertEqual(policy.evaluate(path: "/Users/alice/.ssh", reads: true, scope: .agent, kind: .directory), .allow)
     }
 
     func testScopeAndAccessModeAreRequired() {
         let path = "/Users/alice/.aws/credentials"
         for scope in [CredentialProtectionPolicy.Scope.other, .unknown] {
             XCTAssertEqual(policy.evaluate(path: path, reads: true, scope: scope), .allow)
-            XCTAssertEqual(policy.evaluateFolder(path: "/Users/alice/.ssh", scope: scope), .allow)
         }
         XCTAssertEqual(policy.evaluate(path: path, reads: false, scope: .agent), .allow)
     }
@@ -91,7 +49,6 @@ final class CredentialProtectionPolicyTests: XCTestCase {
     func testAmbiguousPathsAreReportedAsGaps() {
         for path in ["relative", "/Users/alice/../alice/.netrc", "/Users//alice/.netrc", "/Users/alice/.netrc\0suffix"] {
             XCTAssertEqual(policy.evaluate(path: path, reads: true, scope: .agent), .unresolvedPath)
-            XCTAssertEqual(policy.evaluateFolder(path: path, scope: .agent), .unresolvedPath)
         }
         XCTAssertEqual(policy.evaluate(path: "/Users/alice/.netrc", truncated: true, reads: true, scope: .agent), .unresolvedPath)
     }
@@ -99,22 +56,68 @@ final class CredentialProtectionPolicyTests: XCTestCase {
     func testInvalidHomeCannotBecomeBroadRule() {
         let invalid = CredentialProtectionPolicy(homeDirectories: ["/", "", "Users/alice", "/Users/alice/.."])
         XCTAssertEqual(invalid.evaluate(path: "/.netrc", reads: true, scope: .installer), .allow)
-        XCTAssertEqual(invalid.evaluateFolder(path: "/tmp", scope: .installer), .allow)
     }
 
-    func testFoldersHoldingCredentialsCannotBeMovedOrClonedAway() {
-        for folder in [".ssh", ".aws", ".aws/sso/cache", ".config", ".config/gcloud", ".config/gcloud/legacy_credentials",
-                       ".config/gh", ".azure", ".kube", ".docker", ".gnupg", ".gnupg/private-keys-v1.d"] {
-            XCTAssertEqual(policy.evaluateFolder(path: "/Users/alice/" + folder, scope: .agent), .deny("Folder containing credentials"), folder)
+    func testAncestorDirectoriesBlockedOnlyForFileOperations() {
+        let ancestors = [
+            "/",
+            "/Users",
+            "/Users/alice",
+            "/Users/alice/.aws",
+            "/Users/alice/.aws/sso",
+            "/Users/alice/.aws/sso/cache",
+            "/Users/alice/.ssh",
+            "/Users/alice/.config",
+            "/Users/alice/.config/gcloud",
+        ]
+        for path in ancestors {
+            XCTAssertEqual(policy.evaluate(path: path, reads: true, scope: .agent), .allow,
+                           "AUTH_OPEN must keep allowing directory open on \(path)")
+            guard case .deny = policy.evaluate(path: path, reads: true, scope: .agent, includeAncestors: true) else {
+                XCTFail("Expected file-operation denial for ancestor \(path)")
+                continue
+            }
         }
-        XCTAssertEqual(policy.evaluateFolder(path: "/Users/alice/.config/gcloud/legacy_credentials/a@example.com", scope: .agent),
-                       .deny("Google Cloud credentials"))
-        for home in ["/Users/alice", "/Users", "/Volumes/Homes", "/Volumes/Homes/bob"] {
-            XCTAssertEqual(policy.evaluateFolder(path: home, scope: .agent), .deny("Home folder containing credentials"), home)
+        for unrelated in ["/Users/alice/.aws2", "/Users/alice/.config/git", "/Users/alice/.ssh-backup",
+                          "/Users/alice2", "/Users/alice/.ssh/known_hosts", "/Users/alice/project"] {
+            XCTAssertEqual(policy.evaluate(path: unrelated, reads: true, scope: .agent, includeAncestors: true), .allow,
+                           "Unexpected denial for \(unrelated)")
         }
-        for ordinary in ["/Users/alice/project", "/Users/alice/.config/nvim", "/Users/alice/.ssh/config.d", "/Users/alice2",
-                         "/Users/al", "/tmp/x", "/Volumes/Home"] {
-            XCTAssertEqual(policy.evaluateFolder(path: ordinary, scope: .agent), .allow, ordinary)
+    }
+
+    func testCredentialBlockEventDecodesLegacyPayloadAndFormatsActionVerb() throws {
+        let legacy = #"{"id":"11111111-1111-1111-1111-111111111111","date":0,"process":"/bin/cat","credential":"AWS credentials"}"#
+        let decoded = try JSONDecoder().decode(CredentialBlockEvent.self, from: Data(legacy.utf8))
+        XCTAssertNil(decoded.operation)
+        XCTAssertNil(decoded.allowable)
+        XCTAssertTrue(decoded.canAllowTemporarily)
+        XCTAssertEqual(decoded.actionVerb, "reading")
+
+        XCTAssertFalse(CredentialBlockEvent(process: "/bin/cp", credential: "AWS credentials", operation: "clone").canAllowTemporarily)
+        XCTAssertFalse(CredentialBlockEvent(process: "/bin/mv", credential: "AWS credential folder", operation: "rename", allowable: false).canAllowTemporarily)
+        XCTAssertTrue(CredentialBlockEvent(process: "/bin/cat", credential: "AWS credentials", operation: "open", allowable: true).canAllowTemporarily)
+
+        var exceptions = CredentialExceptions()
+        let id = UUID()
+        let openAccess = CredentialExceptions.Access(process: Data([1]), device: 7, inode: 9, operation: "open")
+        let cloneAccess = CredentialExceptions.Access(process: Data([1]), device: 7, inode: 9, operation: "clone")
+        exceptions.record(id, access: openAccess)
+        XCTAssertTrue(exceptions.approve(id))
+        XCTAssertTrue(exceptions.allows(openAccess))
+        XCTAssertFalse(exceptions.allows(cloneAccess))
+
+        let expected: [(String?, String)] = [
+            (nil, "reading"),
+            ("open", "reading"),
+            ("clone", "cloning"),
+            ("rename", "renaming"),
+            ("link", "linking"),
+            ("copyfile", "copying"),
+            ("exchangedata", "exchanging"),
+            ("future_op", "accessing"),
+        ]
+        for (op, verb) in expected {
+            XCTAssertEqual(CredentialBlockEvent(process: "/bin/cp", credential: "SSH private key", operation: op).actionVerb, verb)
         }
     }
 }

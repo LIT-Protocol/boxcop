@@ -78,36 +78,25 @@ Each fix has a regression test unless noted.
 | Low | The Pillow wheel URL from pip's report was only loosely checked before the approved hash was appended. | The URL must be a plain `files.pythonhosted.org` wheel path. |
 | Low | Removing an agent hook rewrote the agent's config even when the backup could not be written. | Removal stops and leaves the config untouched. |
 
-## Fixed after the audit
-
-A follow-up review in mid-December 2026 found two interactions between layers
-and closed several of the open findings below. Each fix has unit or integration
-tests. The Endpoint Security changes then ran in a signed extension in the lab
-VM on 2026-12-16 (see [credential-protection.md](credential-protection.md)).
-
-| Severity | Finding | Fix |
-| --- | --- | --- |
-| High | Credential protection denied agents reading `~/.npmrc`. npm treats an unreadable user config as empty, exits 0 and falls back to the public registry with no `script-shell`, so turning credential protection on silently turned the install gate and containment off for agent-run npm. Reproduced with npm 11.20. | `~/.npmrc` is no longer denied by credential protection. Its token is not covered by that layer. |
-| High | Contained install scripts could read every credential, including the npm token, and inherited token environment variables, while `registry.npmjs.org` is an approved host for every package. A script could publish with the stolen token. | The install-script profile shares `--contain`'s credential read denials, `~/.npmrc` included. Token-like environment variables are removed. Nested npm gets a token-free copy of the routing lines. |
-| High | The bundled threat list matched exact hostnames, although its source format lists domains meant to cover their subdomains. | A hostname matches when it or a parent domain of at least two labels is listed. The refresh guard also rejects any listed parent of a host BoxCop needs. |
-| High | Credential protection watched opens only. | Rename, link, clone, copyfile and exchangedata of a protected file, or of a folder holding one, are denied for agent trees. Unit-tested and compiled; not yet validated live. |
-| Medium | The install-script sandbox allowed writes by default. | Writes are allowed only in the package's folder, temp folders and download caches, with the existing denials applied last. `--contain` still uses a denylist. |
-| Medium | "Allow for five minutes" was keyed to the blocked process, so a retried `git` or `ssh` was blocked again. | The exception covers the same program (by signing identity, else code hash), operation and file. |
-| Medium | Credential protection covered fewer files than `--contain`. | Added GitHub CLI, Git, Docker, Kubernetes, Azure CLI, further gcloud files, GnuPG private keys, and SSH keys with any name. Keychain files are deliberately excluded. |
-| Low | The bundled threat list was five weeks old. | Refreshed to the 2026-12-16 snapshot. It still updates only with app releases. |
-
 ## Open findings
 
 These are not fixed. Most are design limits that need more than a patch.
 
 ### High
 
-- **Credential protection's new file-operation hooks are unproven live.** They
-  are unit-tested and compiled, but no signed extension has run them. Asking a
-  process outside the agent's tree to read a credential is still not seen.
-- **Outbound control matches hostnames only.** Flows that macOS reports without
-  a hostname (connections by IP address, some raw-socket clients) are never
-  matched. This is documented behaviour, and it is a real limit.
+- **Credential protection copy/link coverage is awaiting live VM acceptance.**
+  The Endpoint Security client now subscribes to `AUTH_CLONE`, `AUTH_RENAME`
+  (both source and `existing_file` to cover `RENAME_SWAP`), `AUTH_LINK`,
+  `AUTH_COPYFILE`, and `AUTH_EXCHANGEDATA` alongside `AUTH_OPEN`, plus
+  protected ancestor directories on those whole-entry operations. Covered by
+  synthetic-fixture unit tests (`swift test`), not yet verified on a live signed
+  VM. Asking an untracked process outside the agent's tree to read a credential,
+  or reading via inherited FDs/env vars/Keychain, remains outside this boundary.
+- **The bundled threat list matches by hostname only.** A listed domain covers
+  its subdomains, as the source list intends, but
+  flows that macOS reports without a hostname (connections by IP address, some
+  raw-socket clients) are never matched. This is documented behaviour, and it is
+  a real limit.
 - **One upstream record can block a popular package for everyone.** Up to 100
   new records per hour pass the publisher's review gate, and a confirmed-malware
   record cannot be overridden locally. Needs a protected-names list or
@@ -115,12 +104,16 @@ These are not fixed. Most are design limits that need more than a patch.
 
 ### Medium
 
-- **Contained scripts share writable caches and temp folders.** A script can
-  plant files there for something else to run later. Sandbox write denials are
-  not reported to the user, so a legitimate script that writes elsewhere fails
-  without a BoxCop notice. `--contain` still allows writes by default.
-- **Contained scripts keep secrets in unrecognized environment variables** (for
-  example `DATABASE_URL`), and can read files outside the credential locations.
+- **The containment sandbox allows reads and shared npm-cache writes.**
+  Both the npm install-script profile and `boxcop-engine --contain` now use
+  default-deny `(deny file-write*)` with a write allowlist (package directory or
+  working directory, npm cache, isolated per-run temp directory, and standard
+  `/dev/*` devices, plus trailing persistence denies), blocking writes to
+  `.git/hooks`, sibling packages in `node_modules`, and `~/.gitconfig`. Automatic
+  install-script containment still allows file reads (unlike `--contain`, which
+  denies credential reads) and keeps the shared npm cache writable (excluding
+  `<cache>/_npx`, though `_cacache` remains writable and can affect later
+  installs without a lockfile).
 - **Feed integrity also depends on the `package-feed-v2` branch.** The publisher's
   cached state on that branch is unsigned and is folded into the next signed
   feed. Anyone who can push the branch can add block records. Needs a hash check
@@ -131,12 +124,23 @@ These are not fixed. Most are design limits that need more than a patch.
 - **Outbound control fails open** if the threat list cannot be loaded or the
   preference file is unreadable. If the extension's local service fails to
   start, credential protection does not start either.
-- **"Allow for five minutes"** on a credential block covers the program, so
-  approving an interpreter (`python3`, `node`) covers any script it runs for an
-  agent until expiry.
-- **Fixed local ports.** The install gate and containment proxy listen on
-  `127.0.0.1:8794` and `:8795` without authentication. Another local user who
-  binds the port first receives the routed requests.
+- **"Allow for five minutes"** on a credential block is keyed to the blocked
+  process, so a retried `git` or `ssh`, being a new process, is blocked again.
+- **Fixed local port for the install gate (`127.0.0.1:8794`).** The containment
+  proxy now binds an ephemeral loopback port (bound with `127.0.0.1:0`), is
+  discovered via an owner-only `control.sock` (`0600` in a verified `0700`
+  directory with `LOCAL_PEERCRED` / `SO_PEERCRED` UID checks and an exclusive
+  `control.lock` `flock`), proves its per-start identity with a port-bound
+  HMAC-SHA256 challenge-response before receiving a token or opening the port in
+  `sandbox-exec`, and requires a valid per-run token (stored as a keyed HMAC tag
+  and constant-time checked) for every host including `DEFAULT_HOSTS`. Note that
+  a port-reuse window remains for the lifetime of an already-started script
+  after any engine stop, crash, or restart (see
+  [local-service-discovery.md](local-service-discovery.md)). The registry proxy
+  (install gate) still listens on `127.0.0.1:8794` without authentication (and
+  remains reachable inside the sandbox when containment discovery succeeds), so
+  another local user who binds `8794` first can still receive routed package
+  requests.
 - **The Endpoint Security handler is serial and unmuted.** Every file open on
   the machine passes through it (non-agent and write-only opens now take a
   zero-lock fast path, but kernel-level path/process muting is still needed to

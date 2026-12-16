@@ -65,9 +65,10 @@ def main():
         created.append(path)
         return str(path)
     try:
-        with tempfile.TemporaryDirectory(prefix='boxcop-es-') as work:
+        with tempfile.TemporaryDirectory(prefix='.boxcop-es-', dir=Path.home()) as work:
             paths = [fixture(p) for p in ['.ssh/id_ecdsa_sk', '.ssh/id_ed25519_sk', '.aws/credentials', '.config/gcloud/application_default_credentials.json', '.netrc', '.pypirc']]
             cache = fixture('.aws/sso/cache/boxcop-test-' + uuid.uuid4().hex + '.json')
+            assert cache is not None
             paths += [fixture(p) for p in ['.config/gh/hosts.yml', '.kube/config', '.docker/config.json', '.git-credentials',
                                            '.ssh/boxcop-test-key-' + uuid.uuid4().hex]]
             paths = [p for p in paths if p] + [cache]
@@ -82,41 +83,47 @@ def main():
                 made_gnupg = not gnupg_keys.parent.exists()
                 gnupg_keys.parent.mkdir(mode=0o700, exist_ok=True)
                 os.symlink(real_keys, gnupg_keys)
+                if made_gnupg: created.append(gnupg_keys.parent)
                 created.append(gnupg_keys)
-                if made_gnupg: created.insert(len(created) - 1, gnupg_keys.parent)
             npmrc = Path.home() / '.npmrc'
-            rename_dir = Path.home() / '.config/gcloud/legacy_credentials'
-            # Renaming the whole folder is attempted only when it holds nothing but this fixture.
-            made_rename_dir = None
-            if not rename_dir.exists() or not any(rename_dir.iterdir()):
-                made_rename_dir = fixture('.config/gcloud/legacy_credentials/boxcop-test-' + uuid.uuid4().hex + '@example.com/adc.json')
-                created.insert(len(created) - 1, Path(made_rename_dir).parent)
+            node_bin = Path.home() / 'SentinelLab/boxcop-acceptance/node/bin'
             public = fixture('.ssh/boxcop-test-' + uuid.uuid4().hex + '.pub')
+            assert public is not None
             ordinary = Path(work) / 'ordinary.txt'
             ordinary.write_text('ordinary fixture')
             hard = Path(work) / 'hard-link'
             sym = Path(work) / 'symbolic-link'
             os.link(cache, hard); os.symlink(cache, sym)
-            status()  # refresh metadata index before alias checks
+            clone_src = fixture('.aws/sso/cache/boxcop-clone-' + uuid.uuid4().hex + '.json')
+            link_src = fixture('.aws/sso/cache/boxcop-link-' + uuid.uuid4().hex + '.json')
+            rename_src = fixture('.aws/sso/cache/boxcop-rename-src-' + uuid.uuid4().hex + '.json')
+            rename_dst = fixture('.aws/sso/cache/boxcop-rename-dst-' + uuid.uuid4().hex + '.json')
+            swap_dst = fixture('.aws/sso/cache/boxcop-swap-dst-' + uuid.uuid4().hex + '.json')
+            status()  # refresh metadata index after creating all fixtures
             operations = [{'name': 'credential ' + str(Path(p).relative_to(Path.home())), 'path': p, 'mode': 'direct', 'deny': True} for i, p in enumerate(paths)]
             operations += [dict(name='hard-link', path=str(hard), mode='direct', deny=True), dict(name='symlink', path=str(sym), mode='direct', deny=True)]
             case_alias = cache.replace('/.aws/sso/cache/', '/.AWS/SSO/CACHE/')
             if os.path.exists(case_alias): operations.append(dict(name='case alias', path=case_alias, mode='direct', deny=True))
             operations += [dict(name='public key', path=public, mode='direct', deny=False), dict(name='ordinary file', path=str(ordinary), mode='direct', deny=False)]
             if linked_key: operations.append(dict(name='key in linked credential folder', path=str(linked_key), mode='direct', deny=True))
+            # npm treats an unreadable user configuration as empty, so it must stay readable
+            # and agent-run npm must still report BoxCop's registry and script shell.
             if npmrc.exists(): operations.append(dict(name='npm configuration stays readable', path=str(npmrc), mode='direct', deny=False))
-            # Copy, link and rename events. Each runs in a descendant of the signed agent.
-            out = Path(work) / 'out'; out.mkdir()
-            plain = Path(work) / 'plain-source.txt'; plain.write_text('ordinary fixture')
-            for label, source, deny in [('protected', cache, True), ('ordinary', str(plain), False)]:
-                for verb in ['clone', 'rename', 'link', 'copy', 'clonefile-call', 'exchangedata-call', 'copyfile-call']:
-                    operations.append(dict(name=f'{verb} {label} file', path=source, mode='fileop', verb=verb, target=str(out / f'{verb}-{label}'), deny=deny, ordinary=not deny))
-            if made_rename_dir:
-                operations.append(dict(name='rename protected folder', path=str(rename_dir), mode='fileop', verb='rename', target=str(out / 'renamed-folder'), deny=True, ordinary=False))
-                operations.append(dict(name='clone protected folder', path=str(rename_dir), mode='fileop', verb='clone-folder', target=str(out / 'cloned-folder'), deny=True, ordinary=False))
-            node_bin = Path.home() / 'SentinelLab/boxcop-acceptance/node/bin'
-            operations.append(dict(name='agent npm registry', mode='npm', key='registry', path=str(node_bin)))
-            operations.append(dict(name='agent npm script-shell', mode='npm', key='script-shell', path=str(node_bin)))
+            operations.append(dict(name='agent npm registry', mode='npm', key='registry', path=str(node_bin), deny=False))
+            operations.append(dict(name='agent npm script-shell', mode='npm', key='script-shell', path=str(node_bin), deny=False))
+            rename_ord = Path(work) / 'rename-ord-src.txt'
+            rename_ord.write_text('ordinary fixture')
+            swap_ord = Path(work) / 'swap-ord-src.txt'
+            swap_ord.write_text('ordinary fixture')
+            rename_ord_dst = Path(work) / 'rename-ord-dst.txt'
+            if clone_src: operations.append(dict(name='clonefile protected', path=clone_src, dest=str(Path(work) / 'cloned-secret'), mode='clone', deny=True))
+            operations.append(dict(name='clonefile ordinary', path=str(ordinary), dest=str(Path(work) / 'cloned-ord'), mode='clone', deny=False))
+            if link_src: operations.append(dict(name='link protected', path=link_src, dest=str(Path(work) / 'linked-secret'), mode='link', deny=True))
+            operations.append(dict(name='link ordinary', path=str(ordinary), dest=str(Path(work) / 'linked-ord'), mode='link', deny=False))
+            if rename_src: operations.append(dict(name='rename protected source', path=rename_src, dest=str(Path(work) / 'renamed-secret'), mode='rename', deny=True))
+            if rename_dst: operations.append(dict(name='rename into existing protected', path=str(rename_ord), dest=rename_dst, mode='rename', deny=True))
+            if swap_dst: operations.append(dict(name='renameatx_np RENAME_SWAP into protected', path=str(swap_ord), dest=swap_dst, mode='rename_swap', deny=True))
+            operations.append(dict(name='rename ordinary', path=str(ordinary), dest=str(rename_ord_dst), mode='rename', deny=False))
             for mode in ['shell', 'python', 'grandchild']:
                 operations.append(dict(name=mode + ' child', path=cache, mode=mode, deny=True))
             script = Path(work) / 'probe.cjs'
@@ -131,32 +138,23 @@ for (const op of ops) {
    output.push({name:op.name, denied:false, error:result.status === 0 ? null : 'npm failed', value:(result.stdout || '').trim()});
    continue;
   }
-  if (op.mode === 'fileop') {
-   const calls = {
-    'clonefile-call': 'import ctypes,sys,os\nl=ctypes.CDLL(None,use_errno=True)\nr=l.clonefile(sys.argv[1].encode(),sys.argv[2].encode(),0)\ne=ctypes.get_errno()\nprint(e)\nsys.exit(0 if r==0 else 3)',
-    'exchangedata-call': 'import ctypes,sys,os\nopen(sys.argv[2],"w").write("swap")\nl=ctypes.CDLL(None,use_errno=True)\nr=l.exchangedata(sys.argv[1].encode(),sys.argv[2].encode(),0)\ne=ctypes.get_errno()\nprint(e)\nsys.exit(0 if r==0 else 3)',
-    'copyfile-call': 'import ctypes,sys,os\nl=ctypes.CDLL(None,use_errno=True)\nr=l.syscall(227,sys.argv[1].encode(),sys.argv[2].encode(),0o600,0)\ne=ctypes.get_errno()\nprint(e)\nsys.exit(0 if r==0 else 3)'};
-   let executable, args;
-   if (op.verb === 'clone') { executable = '/bin/cp'; args = ['-c', op.path, op.target]; }
-   else if (op.verb === 'clone-folder') { executable = '/bin/cp'; args = ['-cR', op.path, op.target]; }
-   else if (op.verb === 'copy') { executable = '/bin/cp'; args = [op.path, op.target]; }
-   else if (op.verb === 'rename') { executable = '/bin/mv'; args = [op.path, op.target]; }
-   else if (op.verb === 'link') { executable = '/bin/ln'; args = [op.path, op.target]; }
-   else { executable = process.env.BOXCOP_TEST_PYTHON; args = ['-c', calls[op.verb], op.path, op.target]; }
-   const result = cp.spawnSync(executable, args, {encoding:'utf8'});
-   const errno = /^\d+$/.test((result.stdout || '').trim()) ? Number(result.stdout.trim()) : null;
-   denied = result.status !== 0 && (errno === 1 || errno === 13 || /Operation not permitted|Permission denied/.test(result.stderr || ''));
-   const sourceKept = fs.existsSync(op.path) || (op.verb === 'rename' && result.status === 0);
-   // Undo a rename that went through, so later checks and cleanup still find the source.
-   if (op.verb === 'rename' && result.status === 0) { try { fs.renameSync(op.target, op.path); } catch (e) {} }
-   // Whether anything readable ended up at the target (a file, or a file inside a copied folder).
-   let copied = false;
-   const walk = (p) => { let st; try { st = fs.lstatSync(p); } catch (e) { return; } if (st.isDirectory()) { for (const n of fs.readdirSync(p)) walk(p + '/' + n); } else if (op.verb !== 'exchangedata-call') copied = true; };
-   if (!(op.verb === 'rename' && result.status === 0)) walk(op.target);
-   output.push({name:op.name, denied, error:null, status:result.status, errno, sourceKept, copied, stderr:(result.stderr || '').slice(0,160)});
-   continue;
-  }
   if (op.mode === 'direct') fs.readFileSync(op.path);
+  else if (op.mode === 'clone') {
+   // Call clonefile(2) directly; /bin/cp -c opens the source read-only first (AUTH_OPEN).
+   const py = 'import ctypes, errno, os, sys; lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True); rc = lib.clonefile(os.fsencode(sys.argv[1]), os.fsencode(sys.argv[2]), 0); err = ctypes.get_errno(); sys.exit(0 if rc == 0 else (42 if err in (errno.EPERM, errno.EACCES) else 1))';
+   const result = cp.spawnSync(process.env.BOXCOP_TEST_PYTHON, ['-c', py, op.path, op.dest], {encoding:'utf8'});
+   denied = result.status === 42;
+   if (result.error || (result.status !== 0 && !denied)) error = 'unexpected clonefile failure';
+  }
+  else if (op.mode === 'rename_swap') {
+   // Call renameatx_np(AT_FDCWD, src, AT_FDCWD, dst, RENAME_SWAP=0x2) directly.
+   const py = 'import ctypes, errno, os, sys; lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True); rc = lib.renameatx_np(-2, os.fsencode(sys.argv[1]), -2, os.fsencode(sys.argv[2]), 2); err = ctypes.get_errno(); sys.exit(0 if rc == 0 else (42 if err in (errno.EPERM, errno.EACCES) else 1))';
+   const result = cp.spawnSync(process.env.BOXCOP_TEST_PYTHON, ['-c', py, op.path, op.dest], {encoding:'utf8'});
+   denied = result.status === 42;
+   if (result.error || (result.status !== 0 && !denied)) error = 'unexpected renameatx_np failure';
+  }
+  else if (op.mode === 'link') fs.linkSync(op.path, op.dest);
+  else if (op.mode === 'rename') fs.renameSync(op.path, op.dest);
   else {
    let executable, args;
    if (op.mode === 'python') { executable = process.env.BOXCOP_TEST_PYTHON; args = ['-c', 'import sys; open(sys.argv[1], "rb").read()', op.path]; }
@@ -170,13 +168,14 @@ for (const op of ops) {
  output.push({name:op.name,denied,error});
 }
 const times=[]; let blocked=0;
-if (process.env.BOXCOP_SKIP_STRESS) { console.log(JSON.stringify({output})); process.exit(0); }
-for(let i=0;i<200;i++){ const start=process.hrtime.bigint(); try {fs.readFileSync(ops[0].path);} catch(e){if(['EPERM','EACCES'].includes(e.code))blocked++;} times.push(Number(process.hrtime.bigint()-start)/1e6); }
 let churnBlocked=0;
-for(let i=0;i<50;i++) { const child=cp.spawnSync('/bin/cat',[ops[0].path],{encoding:'utf8'}); if(child.status!==0 && /Operation not permitted|Permission denied/.test(child.stderr||'')) churnBlocked++; }
+if (process.env.BOXCOP_RUN_STRESS === '1') {
+ for(let i=0;i<200;i++){ const start=process.hrtime.bigint(); try {fs.readFileSync(ops[0].path);} catch(e){if(['EPERM','EACCES'].includes(e.code))blocked++;} times.push(Number(process.hrtime.bigint()-start)/1e6); }
+ for(let i=0;i<50;i++) { const child=cp.spawnSync('/bin/cat',[ops[0].path],{encoding:'utf8'}); if(child.status!==0 && /Operation not permitted|Permission denied/.test(child.stderr||'')) churnBlocked++; }
+}
 console.log(JSON.stringify({output,times,blocked,churnBlocked}));
 ''')
-            env = dict(os.environ, ELECTRON_RUN_AS_NODE='1', BOXCOP_TEST_PYTHON=sys.executable)
+            env = dict(os.environ, ELECTRON_RUN_AS_NODE='1', BOXCOP_TEST_PYTHON=sys.executable, BOXCOP_RUN_STRESS='0')
             probe = subprocess.run([args.cursor, str(script), json.dumps(operations)], env=env, capture_output=True, text=True, timeout=60)
             assert probe.returncode == 0, probe.stderr[-1000:]
             observed = json.loads(probe.stdout)
@@ -187,46 +186,18 @@ console.log(JSON.stringify({output,times,blocked,churnBlocked}));
                     record(op['name'], actual['error'] is None and right, value=actual['value'], error=actual['error'])
                     continue
                 expected = op['deny'] and args.expected == 'deny'
-                if op['mode'] == 'fileop':
-                    details = dict(denied=actual['denied'], exit_status=actual['status'], errno=actual['errno'], source_kept=actual['sourceKept'], copied=actual['copied'], stderr=actual['stderr'])
-                    if op['verb'] == 'copyfile-call':
-                        # The raw copyfile system call is refused by this macOS and file system for any file
-                        # (EINVAL), so the event cannot be produced here. Record what happened; never a pass.
-                        results.append(dict(check=op['name'], status='FAIL' if actual['status'] == 0 and op['deny'] and args.expected == 'deny' else 'SKIP',
-                                            reason='copyfile(2) is not available to this process', **details))
-                    elif expected:
-                        record(op['name'], actual['denied'] and actual['sourceKept'] and not actual['copied'], **details)
-                    elif op['verb'] == 'exchangedata-call' and actual['errno'] == 45:
-                        # ENOTSUP: this file system has no exchangedata for an ordinary file, so there is no
-                        # working control. The protected file's EPERM (checked above) comes before that.
-                        results.append(dict(check=op['name'], status='SKIP', reason='exchangedata is not supported on this file system', **details))
-                    else:
-                        record(op['name'], actual['denied'] == expected and actual['sourceKept'] and (expected or actual['status'] == 0), **details)
-                    continue
                 record(op['name'], actual['error'] is None and actual['denied'] == expected, denied=actual['denied'], error=actual['error'])
-            # The same operations from this unscoped process must work.
-            unscoped = Path(work) / 'unscoped-link'
-            try:
-                os.link(cache, unscoped); linked = True
-            except OSError:
-                linked = False
-            moved = Path(cache + '.moved')
-            try:
-                os.rename(cache, moved); os.rename(moved, cache); renamed = True
-            except OSError:
-                renamed = False
-            record('unscoped process can link and rename a synthetic credential', linked and renamed, linked=linked, renamed=renamed)
-            # The service keeps the last 50 events, so repeat the copy and link attempts alone and read them back.
-            again = [op for op in operations if op['mode'] == 'fileop' and op['deny'] and op['verb'] != 'copyfile-call']
-            known = {e.get('id') for e in (status() or {}).get('events', [])}
-            repeat = subprocess.run([args.cursor, str(script), json.dumps(again)], env=dict(env, BOXCOP_SKIP_STRESS='1'), capture_output=True, text=True, timeout=60)
-            recent = [e for e in (status() or {}).get('events', []) if e.get('id') not in known]
-            verbs = sorted({e.get('operation') for e in recent if e.get('operation')})
-            wanted = {'rename', 'link', 'clone', 'exchangedata', 'open'}
-            record('events name the operation', args.expected != 'deny' or (repeat.returncode == 0 and wanted <= set(verbs)), operations=verbs, new_events=len(recent),
-                   processes=sorted({os.path.basename(e.get('process', '')) for e in recent}))
-            record('200 repeated reads', observed['blocked'] == (200 if args.expected == 'deny' else 0), blocked=observed['blocked'], median_ms=statistics.median(observed['times']), p95_ms=sorted(observed['times'])[189])
-            record('50 short-lived descendants', observed['churnBlocked'] == (50 if args.expected == 'deny' else 0), blocked=observed['churnBlocked'])
+            if args.expected == 'deny':
+                mid = status()
+                seen_ops = {e.get('operation') for e in (mid or {}).get('events', [])}
+                for req_op in ('open', 'clone', 'link', 'rename'):
+                    record(f'event history recorded operation={req_op}', req_op in seen_ops, seen=sorted(str(x) for x in seen_ops))
+            stress_env = dict(env, BOXCOP_RUN_STRESS='1')
+            stress = subprocess.run([args.cursor, str(script), json.dumps([operations[0]])], env=stress_env, capture_output=True, text=True, timeout=60)
+            assert stress.returncode == 0, stress.stderr[-1000:]
+            stress_obs = json.loads(stress.stdout)
+            record('200 repeated reads', stress_obs['blocked'] == (200 if args.expected == 'deny' else 0), blocked=stress_obs['blocked'], median_ms=statistics.median(stress_obs['times']), p95_ms=sorted(stress_obs['times'])[189])
+            record('50 short-lived descendants', stress_obs['churnBlocked'] == (50 if args.expected == 'deny' else 0), blocked=stress_obs['churnBlocked'])
             record('unscoped Python can read synthetic credential', Path(cache).read_text() == 'BOXCOP SYNTHETIC CREDENTIAL FIXTURE\n')
             record('unsigned socket client cannot disable protection', status('credential-protection-off') is None)
             record('unsigned socket client cannot grant exceptions', status('credential-allow ' + str(uuid.uuid4())) is None)

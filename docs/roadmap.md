@@ -10,28 +10,35 @@ broader ecosystem coverage, then optional team workflows.
 
 ## Steps
 
-1. **Generalize containment.** Give `--contain` the write allowlist install
-   scripts now have, report sandbox write denials, and
-   extend automatic containment beyond npm install scripts to pnpm, Yarn, Bun,
+1. **Harden containment and generalize it.** Now that both npm install scripts
+   and `--contain` use a default-deny write allowlist (package or working
+   directory, npm cache, isolated per-run temp), add read restrictions for
+   install scripts and extend automatic containment beyond npm install scripts to pnpm, Yarn, Bun,
    Python installers, agent-written scripts, downloaded executables, and MCP
    servers. Use sandbox-runtime and nono as the reference for scope.
-2. **Finish the install gate.** Minimum release age for PyPI (npm has it,
-   opt-in), first-class app routing for pip, uv, Yarn, Bun, and Cargo, two-source
+2. **Finish the install gate.** Minimum release age (cooldown window for new
+   releases), first-class app routing for pip, uv, Yarn, Bun, and Cargo,
+   conditional HTTP requests (`ETag`) for feed refreshes, two-source
    corroboration / top-package safeguards, wider skill checks, and local
    discovery of MCP servers.
-3. **Expand Endpoint Security coverage.** Validate the rename, link, clone,
-   copyfile and exchangedata hooks and live interactive workflows across all
-   recognized agents against a signed extension; mute uninteresting system
-   paths/processes; add execution and persistence protection (`AUTH_EXEC`, shell
-   profiles, `LaunchAgents`); show denials in Events and `BoxCop --status`.
+3. **Expand Endpoint Security coverage.** Re-run signed VM acceptance for the
+   `AUTH_CLONE`, `AUTH_RENAME`, `AUTH_LINK`, `AUTH_EXCHANGEDATA`, and
+   `AUTH_COPYFILE` handlers added alongside `AUTH_OPEN`; mute uninteresting system paths/processes; add
+   execution and persistence protection (`AUTH_EXEC`, shell profiles,
+   `LaunchAgents`); improve temporary exceptions so retried short-lived commands
+   (`git`, `ssh`) do not immediately re-block; validate live interactive
+   workflows across all recognized agents.
 4. **Strengthen outbound control.** Per-app rules
    keyed to code-signing identity, out-of-band threat-list updates between app
    releases, and restricting connection-history reads to the signed app.
 5. **Broaden machine health.** General OSV vulnerability matching alongside
    reviewed advisories, embedded Electron/Chromium/Tauri runtime checks, and a
    local plaintext-secret scan.
-6. **Local hardening & publisher integrity.** Replace fixed unauthenticated
-   localhost ports (`8794`/`8795`) with authenticated or ephemeral bindings, and
+6. **Local hardening & publisher integrity.** Replace the remaining fixed
+   unauthenticated localhost port (`8794`, the install gate; the containment
+   proxy now uses an ephemeral port with Unix-socket discovery, HMAC-SHA256
+   service identity, and mandatory per-run tokens — see
+   [local-service-discovery.md](local-service-discovery.md)) and
    hash-chain unsigned publisher cache state on `package-feed-v2` against the
    last signed feed.
 7. **Optional team workflows**, if enough individual users and teams ask for it:

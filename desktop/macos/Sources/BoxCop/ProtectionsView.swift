@@ -465,23 +465,25 @@ private struct CredentialProtectionDetails: View {
             Text("Protects common SSH, cloud (AWS, Google Cloud, Azure), GitHub CLI, Git, Docker, Kubernetes, GnuPG and PyPI/netrc credential files. Restart agents after enabling.")
                 .font(.system(size: 12.5)).fixedSize(horizontal: false, vertical: true)
             DisclosureGroup("Coverage and limitations", isExpanded: $showLimits) {
-                Text("Covers signed Claude, Claude Code, Codex CLI and Cursor processes and tracked descendants. Restart agents after enabling. Unsigned tools and existing detached helpers may be unprotected. Credential APIs (including the Keychain), ~/.npmrc, inherited file handles and custom key locations are not covered. Newly replaced files accessed through aliases may be missed until the next index refresh.")
+                Text("Covers signed Claude, Claude Code, Codex CLI and Cursor processes and tracked descendants. Restart agents after enabling. Unsigned tools and existing detached helpers may be unprotected. Credential APIs, inherited file handles and custom key locations are not covered. Newly replaced files accessed through aliases may be missed until the next index refresh.")
                     .font(.system(size: 11.5)).foregroundStyle(Palette.quiet)
             }
             if network.credentials?.state == "needsPermission" {
                 Button("Open Full Disk Access") { network.openFullDiskAccess() }.buttonStyle(.quiet)
             }
             if let status = network.credentials {
-                Text("\(status.blocked) actions blocked this session · \(status.unresolved) unresolved paths · \(status.responseFailures) response failures")
+                Text("\(status.blocked) accesses blocked this session · \(status.unresolved) unresolved paths · \(status.responseFailures) response failures")
                     .font(.system(size: 11.5)).foregroundStyle(Palette.quiet)
                 ForEach(Array(status.events.reversed().prefix(5))) { event in
                     HStack {
-                        Text(event.summary)
+                        Text("Blocked \(URL(fileURLWithPath: event.process).lastPathComponent) from \(event.actionVerb) \(event.credential).")
                             .font(.system(size: 12))
                         Spacer()
-                        Button("Allow for 5 minutes") { network.allowCredentialRead(event.id) }
-                            .buttonStyle(.quiet).disabled(network.busy || paused)
-                            .help("For five minutes, agents may run this same program (matched by its code signature) to do this action on this file. Other programs and other files stay blocked.")
+                        if event.canAllowTemporarily {
+                            Button("Allow for 5 minutes") { network.allowCredentialRead(event.id) }
+                                .buttonStyle(.quiet).disabled(network.busy || paused)
+                                .help("Allows only this process incarnation to read this file, not its children, other agents, or copy/rename operations.")
+                        }
                     }
                 }
             }

@@ -125,7 +125,7 @@ the system extension in System Settings and allowing the network filter.
    python3 tests/vm/acceptance.py install --app /path/to/BoxCop.app
    # open BoxCop in the guest and choose "Turn on protection" (see vm_control.py above)
    python3 tests/vm/acceptance.py run --sudo \
-     --listed-npm node-env-resolver@6.5.1 --output report.json
+     --listed-npm @emilgroup/task-sdk@1.0.2 --output report.json
    ```
 
    Both commands find the guest's address by themselves. `--host <address>` is
@@ -273,10 +273,10 @@ Recorded on 2026-12-16 in the same VM with the signed and notarized build of com
 `e256ca7` (build 1797453628), installed over 1.1.1. The extension was replaced
 without a new approval. The report is
 [evidence/vm-acceptance-2026-12-16.json](evidence/vm-acceptance-2026-12-16.json):
-26 checks passed and 5 failed. **The guest had no internet access during this run**
-(the host did not forward its traffic), and the five failures are exactly the checks
-that need the real npm registry, PyPI or example.com. They are unverified in this
-run, not product failures.
+33 checks passed and none failed. A first pass the same day ran while a VPN on the
+host left the guest without internet access; its five checks that need the real npm
+registry, PyPI or example.com failed for that reason, and all passed once the VPN
+was off.
 
 | Change | What was checked | Result |
 | --- | --- | --- |
@@ -285,7 +285,7 @@ run, not product failures.
 | Nested npm keeps BoxCop's registry | `npm config get registry` inside the script, without npm's exported value, returned the BoxCop address. | Pass |
 | `--contain` removes tokens | A contained command could not write `~/.zshrc`, read the fake key, reach example.com or see `NPM_TOKEN`. | Pass |
 | Threat list matches subdomains | With names pointed at a receiver in the guest, a listed host and a subdomain of it were both blocked; an unlisted name got through. 125,923 hosts loaded. | Pass |
-| Install gate against the real registry, PyPI download, allowlisted host | Needs internet. | Not verified |
+| Install gate against the real registry | The proxy answers 403 with `BOXCOP_KNOWN_MALWARE` for `@emilgroup/task-sdk@1.0.2` and with `BOXCOP_REPORTED_MALWARE` for `cache-cleanup-module@2.5.0`; `npm install` of each fails with the BoxCop code and installs nothing. `is-number` installs and runs, pip downloads `six`, and a contained command reaches an allowlisted host. `node-env-resolver@6.5.1`, used in earlier runs, is no longer published. | Pass |
 
 The credential protection run from the same build is in
 [credential-protection.md](credential-protection.md).

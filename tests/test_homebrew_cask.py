@@ -38,10 +38,28 @@ def test_checked_in_cask_matches_renderer_and_invariants():
     assert "depends_on arch: :arm64" in text
     assert "depends_on macos: :sonoma" in text
     assert 'app "BoxCop.app"' in text
-    # Uninstall quits the app cleanly without deleting user data; only zap removes data.
-    assert 'uninstall quit: "local.sentinel.endpoint"' in text
-    assert 'uninstall delete:' not in text
-    assert '"~/Library/Application Support/BoxCop"' in text
+    # Uninstall must be a single quit-only stanza with no destructive keys.
+    uninstall_blocks = re.findall(
+        r"(?ms)^  uninstall\b.*?(?=\n\n|\n  [a-z_]+\b|\nend\b)", text
+    )
+    assert uninstall_blocks == ['  uninstall quit: "local.sentinel.endpoint"']
+
+    # Only zap removes user data, and the zap trash list is checked explicitly.
+    zap_match = re.search(r"(?ms)^  zap trash: \[\n(.*?)\n  \]$", text)
+    assert zap_match is not None, "cask must declare zap trash list"
+    zap_entries = re.findall(r'^    "([^"]+)",$', zap_match.group(1), re.MULTILINE)
+    assert zap_entries == [
+        "~/Library/Application Support/BoxCop",
+        "~/Library/Caches/local.sentinel.endpoint",
+        "~/Library/HTTPStorages/local.sentinel.endpoint",
+        "~/Library/HTTPStorages/local.sentinel.endpoint.binarycookies",
+        "~/Library/Preferences/local.sentinel.endpoint.plist",
+    ]
+
+    # Verification notes in packaging/homebrew/README.md stay aligned with the checked-in cask.
+    readme = (HOMEBREW_DIR / "README.md").read_text(encoding="utf-8")
+    assert f"v{version}" in readme
+    assert digest in readme
 
 
 def test_sha256_from_checksums_extracts_versioned_arm64_dmg():

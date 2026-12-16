@@ -16,7 +16,6 @@ use boxcop_engine::package_scripts::{
     ScriptRuntime, BEGIN, CONTAINMENT_LOG, PORT, REGISTRY_PORT,
 };
 use boxcop_engine::security_events::containment_events;
-use rand::{rngs::SysRng, TryRng};
 use rustix::process::{kill_process, Pid, Signal};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
@@ -34,11 +33,10 @@ use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 fn random_key() -> [u8; 32] {
-    let mut key = [0u8; 32];
-    SysRng
-        .try_fill_bytes(&mut key)
-        .expect("operating system randomness unavailable");
-    key
+    hex::decode(random_hex(32))
+        .expect("random_hex emits valid hex")
+        .try_into()
+        .expect("32 random bytes")
 }
 
 struct TestReceiver {

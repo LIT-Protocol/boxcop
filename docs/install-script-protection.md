@@ -3,10 +3,12 @@
 This is BoxCop's containment layer.
 
 Packages can run their own scripts while npm installs them. Those scripts start
-as ordinary processes with the developer's full network access. Install script
-protection contains them: **a dependency's install script, and everything it
-starts, can only connect to approved destinations.** The decision is made before
-any connection to the destination is opened.
+as ordinary processes with the developer's full network access, files and
+credentials. Install script protection contains them: **a dependency's install
+script, and everything it starts, can only connect to approved destinations, can
+only write to its own package folder, temporary folders and caches, and cannot
+read the usual credential files or see secrets in its environment.** The network
+decision is made before any connection to the destination is opened.
 
 This is **opt-in** and independent of the [registry firewall](package-registry-firewall.md).
 It needs no special entitlement, no network extension, no private API and no TLS
@@ -26,8 +28,10 @@ interception, so it also works in a limited-development build.
    the project's own scripts) is passed straight to `/bin/sh`.
 3. **Containment.** A contained script is re-executed under `sandbox-exec` with
    a profile that denies all network access except BoxCop's two loopback
-   listeners. The kernel applies the profile to every descendant, including
-   detached processes that outlive npm, and a process cannot remove it.
+   listeners, restricts writes and credential reads (below), and starts with
+   secrets removed from its environment. The kernel applies the profile to
+   every descendant, including detached processes that outlive npm, and a
+   process cannot remove it.
 4. **Approved destinations.** The wrapper sets the standard proxy variables to
    BoxCop's loopback proxy (`127.0.0.1:8795`). The proxy allows a destination
    only if it is on the built-in list for all packages (`registry.npmjs.org`,
@@ -44,10 +48,51 @@ interception, so it also works in a limited-development build.
    Cursor) is read from the live process ancestry at that moment and is used for
    display only.
 
-The profile also denies writes to `~/.npmrc`, shell startup files,
-`~/Library/LaunchAgents` and BoxCop's own script-protection folder, so a
-contained script cannot turn the protection off or schedule itself to run later
-through those paths.
+## Files and environment
+
+**Writes** are denied everywhere except:
+
+- the script's own package folder (resolved through symlinks);
+- for a few packages, named folders next to it (`PACKAGE_EXTRA_WRITES` in
+  `engine/src/package_scripts.rs`; today Prisma's `node_modules/.prisma` and
+  `node_modules/@prisma`);
+- temporary folders: `/private/tmp`, `/private/var/tmp`, `/private/var/folders`
+  and `$TMPDIR`;
+- `~/Library/Caches`, `~/.cache` and `~/.node-gyp`, where node-gyp and binary
+  downloaders (Puppeteer, Cypress, Playwright, Electron, Prisma) keep files;
+- the terminal and device nodes such as `/dev/null`.
+
+So a contained script cannot write `.git/hooks`, the project's own files, other
+packages in `node_modules`, `~/.gitconfig`, `/opt/homebrew/bin` or other places
+whose contents run later outside the sandbox. Shell startup files, npm, Yarn and
+git configuration, `~/Library/LaunchAgents`, `~/.ssh`, coding-agent
+configuration folders and BoxCop's own folders stay denied even where an allowed
+folder would cover them.
+
+**Reads** are denied for `~/.npmrc`, the installing project's `.npmrc`, and the
+credential locations `--contain` also protects: `~/.ssh`, `~/.aws`, `~/.gnupg`,
+`~/.config/gcloud`, `~/.azure`, `~/.kube`, `~/.config/gh`, `~/.netrc`,
+`~/.git-credentials`, `~/.pypirc`, `~/.docker/config.json` and the Keychains
+folder. Both modes use one list (`READ_DENIED_*` in `engine/src/containment.rs`).
+
+npm treats a user configuration it cannot read as empty and quietly falls back
+to the public registry. So that npm started by a script keeps BoxCop's registry
+routing, the wrapper writes a per-run copy of the user configuration that keeps
+only `registry`, scoped `@scope:registry`, `script-shell`, `strict-ssl`,
+`cafile` and `replace-registry-host` lines (dropping any line whose URL carries a
+user name or password) and points `npm_config_userconfig` at it. npm also passes
+the routed registry and script shell to scripts in its environment. Nested npm
+gets its own empty cache in the run's temporary folder, because writing to the
+real npm cache would let a script plant packages or cached metadata that a later
+uncontained `npm` or `npx` would use.
+
+**Environment.** Before the sandbox starts, the wrapper removes
+`NPM_TOKEN`, `NODE_AUTH_TOKEN`, `GITHUB_TOKEN`, `GH_TOKEN`, the AWS key
+variables, `SSH_AUTH_SOCK`, npm authentication settings (`npm_config_*` with
+`auth`, `token`, `password` or `otp`) and any variable whose name ends in
+`_TOKEN`, `_SECRET`, `_API_KEY`, `_PASSWORD` (and similar) or contains
+`SECRET`, `PASSWORD` or `CREDENTIAL` (`SECRET_ENV_PATTERN`). npm's own
+`npm_package_*` and `npm_lifecycle_*` variables are kept.
 
 ## What the developer sees
 
@@ -74,10 +119,39 @@ folder; remove the marked block from `~/.npmrc` to stop using it.
 
 ## Limits
 
-- **Outbound connections only.** A contained script can still read files, change
-  the project, and use any approved destination, including to upload data. Hosts
-  that accept uploads from anyone, such as GitHub, are approved only for named
-  packages for that reason.
+- **Approved destinations can carry data out.** A contained script can still
+  read files outside the denied credential locations (project source, other
+  dotfiles, browser data) and send them to any approved destination. Every
+  package may reach `registry.npmjs.org`, so a script that finds a token it can
+  read (one not in the list above, in a variable with an unexpected name, or in
+  a registry URL's path) could still publish with it. Hosts that accept uploads
+  from anyone, such as GitHub, are approved only for named packages.
+- **Writable caches and temporary folders.** `~/Library/Caches`, `~/.cache`,
+  `~/.node-gyp` and the temporary folders are writable by every contained
+  script. A script can plant files there that other tools later run or trust,
+  such as browsers downloaded by Puppeteer or Playwright, node-gyp headers, or
+  other tools' caches (for example `~/.cache/pre-commit`). A project kept under
+  `/tmp` or `$TMPDIR` gets no write protection at all, since the whole folder is
+  writable.
+- **Install breakage.** Scripts that write outside the allowed folders now fail
+  with `Operation not permitted` (EPERM). Likely cases, not tested: git-hook
+  installers that run from a dependency's own install script (Husky 4),
+  packages that copy files into the project (such as MSW's worker script), and
+  packages that write into sibling packages or `node_modules/.cache`. Hook
+  installers run from the project's own `postinstall` are not contained and
+  keep working. A refused write is not
+  listed in BoxCop's Events and was not found in the macOS log; it shows only as
+  the script's own error in npm's output. Add a package to
+  `PACKAGE_EXTRA_WRITES` to fix a known legitimate writer.
+- **What stays readable.** Only `~/.npmrc` and the installing project's `.npmrc`
+  are hidden. A user configuration at another path (`--userconfig`) and the
+  global `npmrc` are readable. Registry URLs are copied into the per-run
+  configuration as written, so a token embedded in a registry URL's path stays
+  visible. Secrets in variables whose names do not match the patterns (for
+  example `DATABASE_URL`) are passed through.
+- **Nested npm.** npm started by a script does not see authentication or
+  settings other than the copied lines, so installing a private package from
+  inside a script fails, and it starts with an empty cache.
 - **Install time only.** Code that a package leaves behind runs with normal
   access when the project later imports or executes it.
 - **Declared identity.** The package name is the one in the installed manifest.
@@ -99,11 +173,12 @@ folder; remove the marked block from `~/.npmrc` to stop using it.
   connection (domain fronting) is stopped only if the hosting provider refuses
   the mismatch. Connections that use Encrypted Client Hello are refused, and so
   are tunnels to port 80.
-- **Other escapes.** The sandbox allows by default and denies specific things.
-  Launching apps through LaunchServices and sending Apple Events are denied, and
-  the protected paths stay protected when they are symlinks. A contained script
-  can still write other files that something later executes uncontained, such
-  as `.git/hooks`, other packages in `node_modules` or `~/.gitconfig`.
+- **Other escapes.** Apart from writes, the sandbox allows by default and denies
+  specific things. Launching apps through LaunchServices and sending Apple
+  Events are denied, and the protected paths stay protected when they are
+  symlinks. Services that write on a process's behalf, such as the preferences
+  daemon behind `defaults write`, are not restricted by the write rules; this has
+  not been tested.
 - **Coverage.** Tested with npm 11. pnpm documents the same setting but is not
   yet tested. Yarn, Bun and Python installers are not covered.
 - **Built-in package list.** `package_default_hosts` in `engine/src/package_scripts.rs` is a
@@ -125,10 +200,14 @@ $ENGINE --contain -- ./downloaded-script.sh        # no network at all
 The command and everything it starts can reach only the hosts named with
 `--allow-host` (`host` allows ports 80 and 443; `host:port` allows that port).
 Writes are denied to shell startup files, npm and git configuration,
-LaunchAgents, `~/.ssh` and coding-agent configuration folders. Reads are denied
-to the usual credential locations: `~/.ssh`, `~/.aws`, `~/.gnupg`, cloud CLI
-folders, `~/.netrc` and the Keychains folder. The command's exit code is passed
-through, and refused connections appear in Events.
+LaunchAgents, `~/.ssh` and coding-agent configuration folders; unlike install
+scripts, everything else stays writable. Reads are denied to the same credential
+locations as for install scripts, including `~/.npmrc`. The command gets the
+same token-free copy of the npm user configuration, so `npm ci` keeps BoxCop's
+registry routing but has no registry credentials (installing private packages
+fails), and starts with the same secret environment variables removed. The
+command's exit code is passed through, and refused connections appear in
+Events.
 
 If the sandbox cannot be started, the command is not run. The same limits apply
 as above: programs that ignore the proxy variables simply have no network, an
@@ -142,17 +221,37 @@ to agent-written scripts and downloads is on the [roadmap](roadmap.md).
 cargo test -p boxcop-engine --test scripts_and_containment --test desktop_and_modes
 ```
 
-On macOS with npm installed, `test_real_npm_install_script_is_contained_including_subprocesses`
+On macOS with npm installed, `real_npm_install_script_is_contained_including_subprocesses`
 installs a harmless local package whose `postinstall` tries a direct `fetch`, a
-child `curl` with and without the proxy, a detached orphan process, the control
-socket, and writes to `~/.npmrc` and `~/.zshenv`. Without protection all of it
-succeeds. With protection the install still completes and the script runs, but
-no request reaches the unapproved receiver, the approved receiver gets exactly
-one request, both writes fail, the attempt is reported with the package name,
-and the project's own `npm run` script is unaffected. Elsewhere the sandbox
-tests are skipped; the routing, policy and proxy tests run on any platform.
+child `curl` with and without the proxy, a detached orphan process, writes to
+`.git/hooks`, a sibling package, `~/.gitconfig`, `~/.zshenv` and `~/.npmrc`,
+reads `~/.npmrc` and `~/.ssh`, checks `NPM_TOKEN` and `GITHUB_TOKEN`, and asks a
+nested `npm` for its registry. Without protection all of it succeeds. With
+protection the install still completes and the script writes its own folder,
+but no request reaches the unapproved receiver, the approved receiver gets
+exactly one request, every other write and read fails, the tokens are gone,
+nested npm still reports BoxCop's registry (also with `npm_config_registry`
+cleared), the attempt is reported with the package name, and the project's own
+`npm run` script is unaffected.
+`contained_install_script_writes_only_its_own_folder_temp_and_caches` runs the
+wrapper directly (no npm needed) and checks the write allowlist, the Prisma
+extra folders, the credential reads, the environment and the per-run npm
+configuration. Elsewhere the sandbox tests are skipped; the routing, policy,
+profile and proxy tests run on any platform.
 
-Not yet established: behavior in a signed, installed build at scale; popular packages
-with native builds or binary downloads at scale; pnpm; and performance
-on installs with many scripts (each contained script adds two short process
-launches and one local request).
+Checked by hand (December 2026, npm 11.20, Node 26.13, macOS 27, throwaway home
+folder, public registry, BoxCop wrapper as `script-shell`, install gate not
+running): `esbuild` (postinstall; also with `--omit=optional`, where its script
+installs the platform binary through a nested `npm`), `sharp` and
+`better-sqlite3` 12 (no install scripts any more), `sqlite3` (prebuilt binary
+downloaded from GitHub), `bcrypt`, `puppeteer` (Chrome downloaded into
+`~/.cache/puppeteer`) and `prisma@5` with `@prisma/client@5` (client generated
+into `node_modules/.prisma`) all installed and loaded. `better-sqlite3@11` and
+`fsevents` fail to compile against Node 26 with or without BoxCop. The postinstall
+script of `@prisma/client@5` is refused `binaries.prisma.sh`, which is approved
+only for `prisma` and `@prisma/engines`; the install still succeeds.
+
+Not yet established: behavior in a signed, installed build at scale; pnpm,
+workspaces and other package layouts; and performance on installs with many
+scripts (each contained script adds about ten short process launches and one
+local request).

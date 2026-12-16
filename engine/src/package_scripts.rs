@@ -1,5 +1,6 @@
 //! Contain dependency install scripts: no network except an allowlisting local proxy.
 
+use crate::containment::{read_denials, write_denials};
 use crate::event_log::EventLog;
 use crate::fs_util::{
     atomic_write, create_private_new, format_iso_utc_secs, home_dir, is_executable,
@@ -75,13 +76,82 @@ pub const GITHUB_RELEASES: &[&str] = &[
     "release-assets.githubusercontent.com",
 ];
 
+/// Folders, relative to the `node_modules` folder that holds the package, that a
+/// package's install script may write besides its own folder. Paths in the home folder
+/// that binary downloaders use (`~/Library/Caches`, `~/.cache`) are allowed for every
+/// package by the profile.
+pub const PACKAGE_EXTRA_WRITES: &[(&[&str], &[&str])] = &[(
+    // `prisma generate` writes the client into `node_modules/.prisma`, and the CLI
+    // downloads engines into `node_modules/@prisma/engines`.
+    &["prisma", "@prisma/client", "@prisma/engines"],
+    &[".prisma", "@prisma"],
+)];
+/// How many `EXTRA_WRITE_<n>` parameters the profile and the wrapper pass.
+pub const EXTRA_WRITE_SLOTS: usize = 2;
+
+pub fn package_extra_writes(package: &str) -> &'static [&'static str] {
+    PACKAGE_EXTRA_WRITES
+        .iter()
+        .find(|(names, _)| names.contains(&package))
+        .map(|(_, paths)| *paths)
+        .unwrap_or(&[])
+}
+
+/// Environment variable names (matched case-insensitively, as POSIX extended regular
+/// expression and Rust regex alike) that are removed before a contained process starts.
+pub const SECRET_ENV_PATTERN: &str = concat!(
+    "^(NPM_TOKEN|NODE_AUTH_TOKEN|GITHUB_TOKEN|GH_TOKEN|AWS_ACCESS_KEY_ID|",
+    "AWS_SECRET_ACCESS_KEY|AWS_SESSION_TOKEN|SSH_AUTH_SOCK)$",
+    "|(_TOKEN|_SECRET|_API_KEY|_APIKEY|_ACCESS_KEY|_PRIVATE_KEY|_PASSWORD|_PASSWD|_PASS|_AUTH)$",
+    "|SECRET|PASSWORD|PASSWD|CREDENTIAL",
+    "|^npm_config_.*(auth|token|password|otp|//)|^npm_config_key$"
+);
+/// Names kept even when they match `SECRET_ENV_PATTERN`: what npm reports about the
+/// package and script being run, which the package itself supplies.
+pub const KEPT_ENV_PATTERN: &str = "^npm_(package|lifecycle)_";
+/// npm configuration lines copied into the token-free user configuration a contained
+/// process sees: registry routing and the script shell, nothing that authenticates.
+pub const NPMRC_KEEP_PATTERN: &str = concat!(
+    "^[[:space:]]*(registry|@[^:=[:space:]]+:registry|script-shell|strict-ssl|cafile|",
+    "replace-registry-host)[[:space:]]*="
+);
+/// Lines whose URL carries credentials (a user name and token before the host) are dropped.
+pub const NPMRC_USERINFO_PATTERN: &str = "://[^/[:space:]]*@";
+
+static SECRET_ENV_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(&format!("(?i){SECRET_ENV_PATTERN}")).unwrap());
+static KEPT_ENV_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(&format!("(?i){KEPT_ENV_PATTERN}")).unwrap());
+static NPMRC_KEEP_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(NPMRC_KEEP_PATTERN).unwrap());
+static NPMRC_USERINFO_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(NPMRC_USERINFO_PATTERN).unwrap());
+
+/// Whether an environment variable is removed before a contained process starts.
+pub fn is_secret_env_name(name: &str) -> bool {
+    SECRET_ENV_RE.is_match(name) && !KEPT_ENV_RE.is_match(name)
+}
+
+/// The npm user configuration a contained process gets in place of the real one: only
+/// the lines that route registries and scripts, without credentials. The install-script
+/// wrapper applies the same two patterns with grep.
+pub fn contained_npmrc(text: &str) -> String {
+    let mut out = String::new();
+    for line in text.lines() {
+        if NPMRC_KEEP_RE.is_match(line) && !NPMRC_USERINFO_RE.is_match(line) {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
 pub fn package_default_hosts(package: &str) -> &'static [&'static str] {
     match package {
         "electron" | "sharp" | "better-sqlite3" | "sqlite3" | "bcrypt" | "canvas" | "keytar"
         | "node-sass" => GITHUB_RELEASES,
         "puppeteer" => &["storage.googleapis.com", "googlechromelabs.github.io"],
         "cypress" => &["download.cypress.io", "cdn.cypress.io"],
-        "prisma" | "@prisma/engines" => &["binaries.prisma.sh"],
+        "prisma" | "@prisma/client" | "@prisma/engines" => &["binaries.prisma.sh"],
         "@sentry/cli" => &["downloads.sentry-cdn.com"],
         _ => &[],
     }
@@ -258,12 +328,43 @@ pub fn with_resolved(path: String) -> Vec<String> {
     }
 }
 
-pub fn wrapper(directory: &Path, port: u16, registry_port: u16) -> String {
+/// The `case` arms that set `x1`..`xN` for packages with extra write folders.
+fn extra_write_cases() -> String {
+    let mut text = String::new();
+    for (names, paths) in PACKAGE_EXTRA_WRITES {
+        let pattern: Vec<String> = names.iter().map(|n| sh_quote(n)).collect();
+        let assignments: Vec<String> = paths
+            .iter()
+            .take(EXTRA_WRITE_SLOTS)
+            .enumerate()
+            .map(|(i, p)| format!("x{}=\"$nm\"/{}", i + 1, sh_quote(p)))
+            .collect();
+        let _ = writeln!(text, "  {}) {};;", pattern.join("|"), assignments.join(" "));
+    }
+    text
+}
+
+pub fn wrapper(home: &Path, directory: &Path, port: u16, registry_port: u16) -> String {
     let dir_q = sh_quote(&directory.to_string_lossy());
+    let home_q = sh_quote(&realpath_best_effort(home));
+    let defaults: Vec<String> = (1..=EXTRA_WRITE_SLOTS)
+        .map(|i| format!("x{i}=$pkg"))
+        .collect();
+    let defaults = defaults.join(" ");
+    let cases = extra_write_cases();
+    let extra_args: Vec<String> = (1..=EXTRA_WRITE_SLOTS)
+        .map(|i| format!("-D \"EXTRA_WRITE_{i}=$x{i}\""))
+        .collect();
+    let extra_args = extra_args.join(" ");
+    let keep = sh_quote(NPMRC_KEEP_PATTERN);
+    let userinfo = sh_quote(NPMRC_USERINFO_PATTERN);
+    let secret = sh_quote(SECRET_ENV_PATTERN);
+    let kept = sh_quote(KEPT_ENV_PATTERN);
     format!(
         "#!/bin/sh\n\
 # Managed by BoxCop install-script protection. Turn it off in BoxCop; do not edit.\n\
 D={dir_q}\n\
+H={home_q}\n\
 contain=\n\
 case \"$npm_lifecycle_event\" in\n\
   preinstall|install|postinstall|preprepare|prepare|postprepare|prepublish|prepack|postpack)\n\
@@ -276,6 +377,30 @@ esac\n\
 # A sandbox cannot be nested. Inside an agent's own sandbox (or one of ours),\n\
 # that outer sandbox already applies to this script and all its children.\n\
 {SANDBOX} -p '(version 1)(allow default)' /usr/bin/true 2>/dev/null || exec /bin/sh \"$@\"\n\
+fail() {{ echo \"BoxCop install-script protection: $1, so the script was not run.\" >&2; exit 1; }}\n\
+# Writes are allowed in the package's own folder (resolved, as the sandbox matches\n\
+# resolved paths), temporary folders and caches; see profile.sb.\n\
+pkg=$(pwd -P) || fail 'the package folder could not be resolved'\n\
+case \"$pkg\" in /?*) ;; *) fail 'the package folder could not be resolved';; esac\n\
+case \"$pkg/\" in */node_modules/*) nm=\"${{pkg%/node_modules/*}}/node_modules\";; *) nm=\"$pkg/node_modules\";; esac\n\
+{defaults}\n\
+case \"$npm_package_name\" in\n\
+{cases}esac\n\
+t=$(CDPATH= cd -P -- \"${{TMPDIR:-/private/tmp}}\" 2>/dev/null && pwd -P)\n\
+case \"$H/\" in \"${{t%/}}\"/*) t=/private/tmp;; esac\n\
+p=${{npm_config_local_prefix:-$INIT_CWD}}\n\
+p=$(CDPATH= cd -P -- \"${{p:-$pkg}}\" 2>/dev/null && pwd -P) || p=$pkg\n\
+run=$(/usr/bin/mktemp -d \"$t/boxcop-script.XXXXXX\") || fail 'a temporary folder could not be created'\n\
+# The user npm configuration holds registry tokens and is unreadable in the sandbox.\n\
+# npm would treat it as empty and fall back to the public registry, so nested npm gets\n\
+# a copy of its routing lines only, and a cache of its own.\n\
+uc=${{npm_config_userconfig:-$HOME/.npmrc}}\n\
+if [ -f \"$uc\" ] && [ -r \"$uc\" ]; then\n\
+  LC_ALL=C /usr/bin/grep -E {keep} -- \"$uc\" | LC_ALL=C /usr/bin/grep -vE {userinfo} > \"$run/npmrc\"\n\
+else\n\
+  : > \"$run/npmrc\"\n\
+fi\n\
+[ -f \"$run/npmrc\" ] || fail 'a temporary file could not be written'\n\
 token=$(/usr/bin/curl -s -m 2 --unix-socket \"$D/control.sock\" \\\n\
   --data-urlencode \"package=$npm_package_name\" --data-urlencode \"version=$npm_package_version\" \\\n\
   --data-urlencode \"event=$npm_lifecycle_event\" --data-urlencode \"project=${{npm_config_local_prefix:-$INIT_CWD}}\" \\\n\
@@ -285,34 +410,47 @@ proxy=\"http://boxcop:$token@127.0.0.1:{port}\"\n\
 export HTTP_PROXY=\"$proxy\" HTTPS_PROXY=\"$proxy\" http_proxy=\"$proxy\" https_proxy=\"$proxy\"\n\
 export npm_config_proxy=\"$proxy\" npm_config_https_proxy=\"$proxy\" NODE_USE_ENV_PROXY=1\n\
 export NO_PROXY=\"127.0.0.1:{registry_port}\" no_proxy=\"127.0.0.1:{registry_port}\" npm_config_noproxy=\"127.0.0.1:{registry_port}\"\n\
-exec {SANDBOX} -f \"$D/profile.sb\" /bin/sh \"$@\"\n"
+export npm_config_userconfig=\"$run/npmrc\" NPM_CONFIG_USERCONFIG=\"$run/npmrc\"\n\
+export npm_config_cache=\"$run/npm-cache\" NPM_CONFIG_CACHE=\"$run/npm-cache\"\n\
+# Remove secrets from the environment. Names are only ever passed as arguments to\n\
+# env -u; a value with a newline can at most add a name to remove.\n\
+s=$(LC_ALL=C /usr/bin/env | LC_ALL=C /usr/bin/sed -n 's/=.*//p' | LC_ALL=C /usr/bin/grep -iE {secret} | LC_ALL=C /usr/bin/grep -viE {kept})\n\
+set -- {SANDBOX} -f \"$D/profile.sb\" -D \"PACKAGE_DIR=$pkg\" {extra_args} -D \"TMP_DIR=$t\" -D \"PROJECT_NPMRC=$p/.npmrc\" /bin/sh \"$@\"\n\
+set -f\n\
+IFS='\n\
+'\n\
+for n in $s; do [ -n \"$n\" ] && set -- -u \"$n\" \"$@\"; done\n\
+exec /usr/bin/env \"$@\"\n"
     )
 }
 
+/// Temporary folders every install script may write (resolved paths).
+pub const SCRIPT_TEMP_FOLDERS: &[&str] =
+    &["/private/tmp", "/private/var/tmp", "/private/var/folders"];
+/// Folders in the home folder every install script may write: caches used by node-gyp
+/// and by packages that download binaries (Cypress, Playwright, Puppeteer, Electron,
+/// Prisma engines).
+pub const SCRIPT_HOME_CACHES: &[&str] = &["Library/Caches", ".cache", ".node-gyp"];
+/// Device nodes scripts open for writing. `/dev/stdout` and `/dev/stderr` resolve to
+/// `/dev/fd/<n>`.
+const SCRIPT_DEVICES: &[&str] = &[
+    "/dev/null",
+    "/dev/zero",
+    "/dev/tty",
+    "/dev/ptmx",
+    "/dev/random",
+    "/dev/urandom",
+    "/dev/dtracehelper",
+];
+
+/// The install-script sandbox profile. The wrapper supplies the per-run parameters:
+/// `PACKAGE_DIR` (the script's own resolved folder), `EXTRA_WRITE_<n>` (folders from
+/// `PACKAGE_EXTRA_WRITES`, or the package folder again), `TMP_DIR` (resolved `$TMPDIR`)
+/// and `PROJECT_NPMRC` (the installing project's `.npmrc`). A missing parameter makes
+/// `sandbox-exec` refuse the profile, so the script fails rather than running unconfined.
 pub fn profile(home: &Path, directory: &Path, port: u16, registry_port: u16) -> String {
     let home_real = realpath_best_effort(home);
     let dir_real = realpath_best_effort(directory);
-    let pkg_dir = Path::new(&dir_real)
-        .parent()
-        .map(|p| p.join("package-protection").to_string_lossy().into_owned())
-        .unwrap_or_else(|| "package-protection".to_string());
-    let files = [
-        ".npmrc",
-        ".zshenv",
-        ".zshrc",
-        ".zprofile",
-        ".zlogin",
-        ".bashrc",
-        ".bash_profile",
-        ".bash_login",
-        ".profile",
-    ];
-    let folders = [
-        dir_real,
-        pkg_dir,
-        format!("{home_real}/Library/LaunchAgents"),
-        format!("{home_real}/.config/fish"),
-    ];
     let mut lines = vec![
         "(version 1)".to_string(),
         "(allow default)".to_string(),
@@ -324,19 +462,35 @@ pub fn profile(home: &Path, directory: &Path, port: u16, registry_port: u16) -> 
         // (`open some.app`, `osascript -e 'tell application ...'`), which would get
         // unrestricted network access.
         ESCAPE_DENIALS.to_string(),
-        "(deny file-write*".to_string(),
+        // Writes: none, then an allowlist, then the explicit denials. The last matching
+        // rule wins, so the denials hold even inside an allowed folder.
+        "(deny file-write*)".to_string(),
+        "(allow file-write*".to_string(),
+        "  (subpath (param \"PACKAGE_DIR\"))".to_string(),
     ];
-    for name in files {
-        for path in with_resolved(format!("{home_real}/{name}")) {
-            lines.push(format!("  (literal {})", sb_quote(&path)));
-        }
+    for i in 1..=EXTRA_WRITE_SLOTS {
+        lines.push(format!("  (subpath (param \"EXTRA_WRITE_{i}\"))"));
     }
-    for folder in folders {
-        for path in with_resolved(folder) {
+    lines.push("  (subpath (param \"TMP_DIR\"))".to_string());
+    for folder in SCRIPT_TEMP_FOLDERS {
+        lines.push(format!("  (subpath {})", sb_quote(folder)));
+    }
+    for name in SCRIPT_HOME_CACHES {
+        for path in with_resolved(format!("{home_real}/{name}")) {
             lines.push(format!("  (subpath {})", sb_quote(&path)));
         }
     }
+    for device in SCRIPT_DEVICES {
+        lines.push(format!("  (literal {})", sb_quote(device)));
+    }
+    lines.push("  (regex #\"^/dev/fd/[0-9]+$\")".to_string());
+    lines.push("  (regex #\"^/dev/ttys[0-9]+$\")".to_string());
     lines.push(")".to_string());
+    lines.push(write_denials(&home_real, &dir_real));
+    lines.push(read_denials(
+        &home_real,
+        &["(literal (param \"PROJECT_NPMRC\"))".to_string()],
+    ));
     lines.push(String::new());
     lines.join("\n")
 }
@@ -1678,7 +1832,9 @@ impl ScriptRuntime {
             .join(format!(".boxcop-script-shell.{}", random_hex(4)));
         let write_res = (|| -> io::Result<()> {
             let mut file = create_private_new(&tmp_shell, 0o700)?;
-            file.write_all(wrapper(&self.directory, self.port, REGISTRY_PORT).as_bytes())?;
+            file.write_all(
+                wrapper(&self.home, &self.directory, self.port, REGISTRY_PORT).as_bytes(),
+            )?;
             file.flush()?;
             file.set_permissions(fs::Permissions::from_mode(0o755))?;
             Ok(())

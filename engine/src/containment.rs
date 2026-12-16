@@ -3,9 +3,9 @@
 use crate::event_log::EventLog;
 use crate::fs_util::{home_dir, private_directory, random_hex};
 use crate::package_scripts::{
-    initiator, is_valid_host, realpath_best_effort, resolve_address, sandbox_available, sb_quote,
-    state_directory, with_resolved, ProxyGuard, ProxyServer, CONTAINMENT_LOG, ESCAPE_DENIALS,
-    SANDBOX,
+    contained_npmrc, initiator, is_secret_env_name, is_valid_host, realpath_best_effort,
+    resolve_address, sandbox_available, sb_quote, state_directory, with_resolved, ProxyGuard,
+    ProxyServer, CONTAINMENT_LOG, ESCAPE_DENIALS, SANDBOX,
 };
 use rustix::process::{kill_process, Pid, Signal};
 use serde_json::{Map, Value};
@@ -56,7 +56,11 @@ pub const WRITE_DENIED_FOLDERS: &[&str] = &[
     ".ssh",
 ];
 
+/// Credentials a contained process must not read. Shared by `--contain` and by install
+/// scripts. `~/.npmrc` holds registry tokens; nested npm is pointed at a copy of its
+/// routing lines instead (see `package_scripts::contained_npmrc`).
 pub const READ_DENIED_FILES: &[&str] = &[
+    ".npmrc",
     ".netrc",
     ".git-credentials",
     ".pypirc",
@@ -74,49 +78,96 @@ pub const READ_DENIED_FOLDERS: &[&str] = &[
     "Library/Keychains",
 ];
 
-pub fn run_profile(home: &Path, state: &Path, port: u16) -> String {
-    let home_real = realpath_best_effort(home);
-    let state_real = realpath_best_effort(state);
-    let pkg_dir = Path::new(&state_real)
+fn push_home_rules(lines: &mut Vec<String>, home_real: &str, files: &[&str], folders: &[&str]) {
+    for name in files {
+        for path in with_resolved(format!("{home_real}/{name}")) {
+            lines.push(format!("  (literal {})", sb_quote(&path)));
+        }
+    }
+    for name in folders {
+        for path in with_resolved(format!("{home_real}/{name}")) {
+            lines.push(format!("  (subpath {})", sb_quote(&path)));
+        }
+    }
+}
+
+/// The `(deny file-write* ...)` rule for persistence and configuration paths in the home
+/// folder and for BoxCop's own state (`state` and its sibling `package-protection`).
+/// Sandbox rules are applied last-match-wins, so a profile places this after any rule
+/// that allows writes.
+pub fn write_denials(home_real: &str, state_real: &str) -> String {
+    let pkg_dir = Path::new(state_real)
         .parent()
         .map(|p| p.join("package-protection").to_string_lossy().into_owned())
         .unwrap_or_else(|| "package-protection".to_string());
+    let mut lines = vec!["(deny file-write*".to_string()];
+    push_home_rules(
+        &mut lines,
+        home_real,
+        WRITE_DENIED_FILES,
+        WRITE_DENIED_FOLDERS,
+    );
+    for folder in [state_real.to_string(), pkg_dir] {
+        for path in with_resolved(folder) {
+            lines.push(format!("  (subpath {})", sb_quote(&path)));
+        }
+    }
+    lines.push(")".to_string());
+    lines.join("\n")
+}
 
-    let mut lines = vec![
+/// The `(deny file-read* ...)` rule for credential locations in the home folder, plus
+/// any further filters (already sandbox syntax) given in `extra`.
+pub fn read_denials(home_real: &str, extra: &[String]) -> String {
+    let mut lines = vec!["(deny file-read*".to_string()];
+    push_home_rules(
+        &mut lines,
+        home_real,
+        READ_DENIED_FILES,
+        READ_DENIED_FOLDERS,
+    );
+    for rule in extra {
+        lines.push(format!("  {rule}"));
+    }
+    lines.push(")".to_string());
+    lines.join("\n")
+}
+
+pub fn run_profile(home: &Path, state: &Path, port: u16) -> String {
+    let home_real = realpath_best_effort(home);
+    let state_real = realpath_best_effort(state);
+    let lines = [
         "(version 1)".to_string(),
         "(allow default)".to_string(),
         "(deny network*)".to_string(),
         format!("(allow network-outbound (remote ip \"localhost:{port}\"))"),
         ESCAPE_DENIALS.to_string(),
-        "(deny file-write*".to_string(),
+        write_denials(&home_real, &state_real),
+        read_denials(&home_real, &[]),
+        String::new(),
     ];
-    for name in WRITE_DENIED_FILES {
-        for path in with_resolved(format!("{home_real}/{name}")) {
-            lines.push(format!("  (literal {})", sb_quote(&path)));
-        }
-    }
-    for name in WRITE_DENIED_FOLDERS {
-        for path in with_resolved(format!("{home_real}/{name}")) {
-            lines.push(format!("  (subpath {})", sb_quote(&path)));
-        }
-    }
-    lines.push(format!("  (subpath {})", sb_quote(&state_real)));
-    lines.push(format!("  (subpath {})", sb_quote(&pkg_dir)));
-    lines.push(")".to_string());
-    lines.push("(deny file-read*".to_string());
-    for name in READ_DENIED_FILES {
-        for path in with_resolved(format!("{home_real}/{name}")) {
-            lines.push(format!("  (literal {})", sb_quote(&path)));
-        }
-    }
-    for name in READ_DENIED_FOLDERS {
-        for path in with_resolved(format!("{home_real}/{name}")) {
-            lines.push(format!("  (subpath {})", sb_quote(&path)));
-        }
-    }
-    lines.push(")".to_string());
-    lines.push(String::new());
     lines.join("\n")
+}
+
+/// The npm user configuration a `--contain` run would have read: the copy given to the
+/// contained command keeps only its registry routing lines (see `contained_npmrc`).
+fn npm_userconfig(env: &HashMap<String, String>, home: &Path) -> PathBuf {
+    ["npm_config_userconfig", "NPM_CONFIG_USERCONFIG"]
+        .iter()
+        .find_map(|key| env.get(*key).filter(|v| !v.is_empty()))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".npmrc"))
+}
+
+fn read_limited(path: &Path, limit: u64) -> String {
+    use std::io::Read as _;
+    let mut bytes = Vec::new();
+    if let Ok(file) = fs::File::open(path) {
+        if file.metadata().is_ok_and(|m| m.is_file()) {
+            let _ = file.take(limit).read_to_end(&mut bytes);
+        }
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
 }
 
 pub fn parse_host(value: &str) -> Result<(String, Option<u16>), String> {
@@ -350,8 +401,19 @@ pub fn run(
 
     let address = format!("http://boxcop:{}@127.0.0.1:{port}", guard.token);
     let mut env: HashMap<String, String> = opts.env.unwrap_or_else(|| std::env::vars().collect());
+    // `~/.npmrc` is unreadable inside the sandbox. npm treats an unreadable user
+    // configuration as empty and would quietly fall back to the public registry, so the
+    // command gets a token-free copy of the routing lines instead.
+    let npmrc_path = temp_dir.path().join("npmrc");
+    let npmrc = contained_npmrc(&read_limited(&npm_userconfig(&env, &home), 1024 * 1024));
+    fs::write(&npmrc_path, npmrc).map_err(|e| e.to_string())?;
+    env.retain(|name, _| !is_secret_env_name(name));
     for key in ["NO_PROXY", "no_proxy", "npm_config_noproxy"] {
         env.remove(key);
+    }
+    let npmrc_value = npmrc_path.to_string_lossy().into_owned();
+    for key in ["npm_config_userconfig", "NPM_CONFIG_USERCONFIG"] {
+        env.insert(key.to_string(), npmrc_value.clone());
     }
     for key in [
         "HTTP_PROXY",

@@ -91,8 +91,14 @@ uncontained `npm` or `npx` would use.
 variables, `SSH_AUTH_SOCK`, npm authentication settings (`npm_config_*` with
 `auth`, `token`, `password` or `otp`) and any variable whose name ends in
 `_TOKEN`, `_SECRET`, `_API_KEY`, `_PASSWORD` (and similar) or contains
-`SECRET`, `PASSWORD` or `CREDENTIAL` (`SECRET_ENV_PATTERN`). npm's own
-`npm_package_*` and `npm_lifecycle_*` variables are kept.
+`SECRET`, `PASSWORD` or `CREDENTIAL` (`SECRET_ENV_PATTERN`). An npm registry
+setting whose URL carries a user name or password is removed as well. npm's own
+`npm_package_*` and `npm_lifecycle_*` variables are kept. If the wrapper cannot
+list the environment, or cannot copy the npm configuration, the script is not
+run.
+
+A project `.npmrc` that is a link is unreadable under both its own name and the
+name of the file it points to.
 
 ## What the developer sees
 
@@ -163,7 +169,11 @@ folder; remove the marked block from `~/.npmrc` to stop using it.
   later honor the variables through `NODE_USE_ENV_PROXY`.
 - **Existing sandboxes.** macOS does not allow nested sandboxes. Inside an
   agent's own sandbox (Codex, or Claude Code with sandboxing on) the wrapper
-  passes the script through and that outer sandbox's rules apply instead.
+  still removes secret environment variables, then passes the script through,
+  and that outer sandbox's file and network rules apply instead of BoxCop's.
+  The wrapper cannot tell an outer sandbox from any other reason the sandbox
+  will not start, so in either case the script runs with secrets removed and
+  without BoxCop's file and network rules.
 - **Overrides.** A project `.npmrc`, an `npm_config_script_shell` environment
   variable or `--script-shell` replaces the user setting. A dependency cannot do
   this; a repository or the person running npm can. An existing user

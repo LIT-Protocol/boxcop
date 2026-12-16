@@ -59,8 +59,10 @@ enum CredentialFileIndex {
     private static func entries(home: String, folder: String) -> [String] {
         var names: [String] = []
         let depth = folder == ".config/gcloud/legacy_credentials" ? 2 : 1
-        guard let enumerator = FileManager.default.enumerator(at: URL(fileURLWithPath: home + "/" + folder),
-                                                              includingPropertiesForKeys: nil) else { return [] }
+        // A folder that is itself a link (`~/.ssh` kept in a dotfiles checkout) enumerates
+        // as empty unless resolved first. Names stay relative to the logical folder.
+        let root = URL(fileURLWithPath: home + "/" + folder).resolvingSymlinksInPath()
+        guard let enumerator = FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil) else { return [] }
         while let url = enumerator.nextObject() as? URL, names.count < 1024 {
             if enumerator.level >= depth { enumerator.skipDescendants() }
             names.append(folder + "/" + url.pathComponents.suffix(enumerator.level).joined(separator: "/"))

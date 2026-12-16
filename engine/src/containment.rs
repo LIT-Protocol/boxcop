@@ -3,7 +3,7 @@
 use crate::event_log::EventLog;
 use crate::fs_util::{home_dir, private_directory, random_hex};
 use crate::package_scripts::{
-    contained_npmrc, initiator, is_secret_env_name, is_valid_host, realpath_best_effort,
+    contained_npmrc, initiator, is_secret_env, is_valid_host, realpath_best_effort,
     resolve_address, sandbox_available, sb_quote, state_directory, with_resolved, ProxyGuard,
     ProxyServer, CONTAINMENT_LOG, ESCAPE_DENIALS, SANDBOX,
 };
@@ -162,6 +162,10 @@ fn npm_userconfig(env: &HashMap<String, String>, home: &Path) -> PathBuf {
 fn read_limited(path: &Path, limit: u64) -> String {
     use std::io::Read as _;
     let mut bytes = Vec::new();
+    // Checked before opening: opening a FIFO with no writer would block forever.
+    if !fs::metadata(path).is_ok_and(|m| m.is_file()) {
+        return String::new();
+    }
     if let Ok(file) = fs::File::open(path) {
         if file.metadata().is_ok_and(|m| m.is_file()) {
             let _ = file.take(limit).read_to_end(&mut bytes);
@@ -407,7 +411,7 @@ pub fn run(
     let npmrc_path = temp_dir.path().join("npmrc");
     let npmrc = contained_npmrc(&read_limited(&npm_userconfig(&env, &home), 1024 * 1024));
     fs::write(&npmrc_path, npmrc).map_err(|e| e.to_string())?;
-    env.retain(|name, _| !is_secret_env_name(name));
+    env.retain(|name, value| !is_secret_env(name, value));
     for key in ["NO_PROXY", "no_proxy", "npm_config_noproxy"] {
         env.remove(key);
     }

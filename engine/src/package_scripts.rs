@@ -106,6 +106,11 @@ pub const SECRET_ENV_PATTERN: &str = concat!(
     "|SECRET|PASSWORD|PASSWD|CREDENTIAL",
     "|^npm_config_.*(auth|token|password|otp|//)|^npm_config_key$"
 );
+/// npm also exports its registry settings to scripts. One whose URL carries credentials
+/// (a user name and token before the host) is removed by value: `NAME=value` lines
+/// matching this.
+pub const REGISTRY_USERINFO_ENV_PATTERN: &str =
+    "^npm_config_[^=]*registry[^=]*=.*://[^/[:space:]]*@";
 /// Names kept even when they match `SECRET_ENV_PATTERN`: what npm reports about the
 /// package and script being run, which the package itself supplies.
 pub const KEPT_ENV_PATTERN: &str = "^npm_(package|lifecycle)_";
@@ -125,15 +130,23 @@ static KEPT_ENV_RE: LazyLock<Regex> =
 static NPMRC_KEEP_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(NPMRC_KEEP_PATTERN).unwrap());
 static NPMRC_USERINFO_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(NPMRC_USERINFO_PATTERN).unwrap());
+static REGISTRY_USERINFO_ENV_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(&format!("(?i){REGISTRY_USERINFO_ENV_PATTERN}")).unwrap());
 
 /// Whether an environment variable is removed before a contained process starts.
 pub fn is_secret_env_name(name: &str) -> bool {
     SECRET_ENV_RE.is_match(name) && !KEPT_ENV_RE.is_match(name)
 }
 
+/// Whether an environment variable is removed before a contained process starts, by its
+/// name or because it is an npm registry setting whose URL carries credentials.
+pub fn is_secret_env(name: &str, value: &str) -> bool {
+    is_secret_env_name(name) || REGISTRY_USERINFO_ENV_RE.is_match(&format!("{name}={value}"))
+}
+
 /// The npm user configuration a contained process gets in place of the real one: only
 /// the lines that route registries and scripts, without credentials. The install-script
-/// wrapper applies the same two patterns with grep.
+/// wrapper applies the same two patterns with sed.
 pub fn contained_npmrc(text: &str) -> String {
     let mut out = String::new();
     for line in text.lines() {
@@ -356,8 +369,9 @@ pub fn wrapper(home: &Path, directory: &Path, port: u16, registry_port: u16) -> 
         .map(|i| format!("-D \"EXTRA_WRITE_{i}=$x{i}\""))
         .collect();
     let extra_args = extra_args.join(" ");
-    let keep = sh_quote(NPMRC_KEEP_PATTERN);
-    let userinfo = sh_quote(NPMRC_USERINFO_PATTERN);
+    let keep = sh_quote(&format!("/{NPMRC_KEEP_PATTERN}/p"));
+    let userinfo = sh_quote(&format!("\\#{NPMRC_USERINFO_PATTERN}#d"));
+    let registry_env = sh_quote(REGISTRY_USERINFO_ENV_PATTERN);
     let secret = sh_quote(SECRET_ENV_PATTERN);
     let kept = sh_quote(KEPT_ENV_PATTERN);
     format!(
@@ -374,10 +388,24 @@ case \"$npm_lifecycle_event\" in\n\
     fi;;\n\
 esac\n\
 [ -n \"$contain\" ] || exec /bin/sh \"$@\"\n\
-# A sandbox cannot be nested. Inside an agent's own sandbox (or one of ours),\n\
-# that outer sandbox already applies to this script and all its children.\n\
-{SANDBOX} -p '(version 1)(allow default)' /usr/bin/true 2>/dev/null || exec /bin/sh \"$@\"\n\
 fail() {{ echo \"BoxCop install-script protection: $1, so the script was not run.\" >&2; exit 1; }}\n\
+# Secrets to remove from the environment: by name, and npm registry settings whose URL\n\
+# carries credentials. Each pipeline also sees a marker of its own; a missing marker\n\
+# means the pipeline failed, and the script is not run with secrets left in place.\n\
+s=$(BOXCOP_CHECK_TOKEN=1 LC_ALL=C /usr/bin/env | LC_ALL=C /usr/bin/sed -n 's/=.*//p' | LC_ALL=C /usr/bin/grep -iE {secret} | LC_ALL=C /usr/bin/grep -viE {kept}\n\
+  npm_config_boxcop_check_registry=x://c@c LC_ALL=C /usr/bin/env | LC_ALL=C /usr/bin/grep -iE {registry_env} | LC_ALL=C /usr/bin/sed -n 's/=.*//p')\n\
+case \"$s\" in *BOXCOP_CHECK_TOKEN*npm_config_boxcop_check_registry*) ;; *) fail 'the environment could not be checked for secrets';; esac\n\
+nl='\n\
+'\n\
+# A sandbox cannot be nested. Inside an agent's own sandbox (or one of ours), that\n\
+# outer sandbox applies to this script and all its children; only secrets are removed.\n\
+if ! {SANDBOX} -p '(version 1)(allow default)' /usr/bin/true 2>/dev/null; then\n\
+  set -- /bin/sh \"$@\"\n\
+  set -f\n\
+  IFS=$nl\n\
+  for n in $s; do [ -n \"$n\" ] && set -- -u \"$n\" \"$@\"; done\n\
+  exec /usr/bin/env \"$@\"\n\
+fi\n\
 # Writes are allowed in the package's own folder (resolved, as the sandbox matches\n\
 # resolved paths), temporary folders and caches; see profile.sb.\n\
 pkg=$(pwd -P) || fail 'the package folder could not be resolved'\n\
@@ -390,17 +418,19 @@ t=$(CDPATH= cd -P -- \"${{TMPDIR:-/private/tmp}}\" 2>/dev/null && pwd -P)\n\
 case \"$H/\" in \"${{t%/}}\"/*) t=/private/tmp;; esac\n\
 p=${{npm_config_local_prefix:-$INIT_CWD}}\n\
 p=$(CDPATH= cd -P -- \"${{p:-$pkg}}\" 2>/dev/null && pwd -P) || p=$pkg\n\
+# The project npm configuration may be a link; the sandbox matches the file it names.\n\
+pr=$(/bin/realpath -q -- \"$p/.npmrc\" 2>/dev/null)\n\
+case \"$pr\" in /?*) ;; *) pr=$p/.npmrc;; esac\n\
 run=$(/usr/bin/mktemp -d \"$t/boxcop-script.XXXXXX\") || fail 'a temporary folder could not be created'\n\
 # The user npm configuration holds registry tokens and is unreadable in the sandbox.\n\
 # npm would treat it as empty and fall back to the public registry, so nested npm gets\n\
 # a copy of its routing lines only, and a cache of its own.\n\
 uc=${{npm_config_userconfig:-$HOME/.npmrc}}\n\
 if [ -f \"$uc\" ] && [ -r \"$uc\" ]; then\n\
-  LC_ALL=C /usr/bin/grep -E {keep} -- \"$uc\" | LC_ALL=C /usr/bin/grep -vE {userinfo} > \"$run/npmrc\"\n\
+  LC_ALL=C /usr/bin/sed -n -E -e {userinfo} -e {keep} -- \"$uc\" > \"$run/npmrc\" || fail 'the npm configuration could not be copied'\n\
 else\n\
-  : > \"$run/npmrc\"\n\
+  : > \"$run/npmrc\" || fail 'a temporary file could not be written'\n\
 fi\n\
-[ -f \"$run/npmrc\" ] || fail 'a temporary file could not be written'\n\
 token=$(/usr/bin/curl -s -m 2 --unix-socket \"$D/control.sock\" \\\n\
   --data-urlencode \"package=$npm_package_name\" --data-urlencode \"version=$npm_package_version\" \\\n\
   --data-urlencode \"event=$npm_lifecycle_event\" --data-urlencode \"project=${{npm_config_local_prefix:-$INIT_CWD}}\" \\\n\
@@ -412,13 +442,11 @@ export npm_config_proxy=\"$proxy\" npm_config_https_proxy=\"$proxy\" NODE_USE_EN
 export NO_PROXY=\"127.0.0.1:{registry_port}\" no_proxy=\"127.0.0.1:{registry_port}\" npm_config_noproxy=\"127.0.0.1:{registry_port}\"\n\
 export npm_config_userconfig=\"$run/npmrc\" NPM_CONFIG_USERCONFIG=\"$run/npmrc\"\n\
 export npm_config_cache=\"$run/npm-cache\" NPM_CONFIG_CACHE=\"$run/npm-cache\"\n\
-# Remove secrets from the environment. Names are only ever passed as arguments to\n\
-# env -u; a value with a newline can at most add a name to remove.\n\
-s=$(LC_ALL=C /usr/bin/env | LC_ALL=C /usr/bin/sed -n 's/=.*//p' | LC_ALL=C /usr/bin/grep -iE {secret} | LC_ALL=C /usr/bin/grep -viE {kept})\n\
-set -- {SANDBOX} -f \"$D/profile.sb\" -D \"PACKAGE_DIR=$pkg\" {extra_args} -D \"TMP_DIR=$t\" -D \"PROJECT_NPMRC=$p/.npmrc\" /bin/sh \"$@\"\n\
+# Secret names are only ever passed as arguments to env -u; a value with a newline can\n\
+# at most add a name to remove.\n\
+set -- {SANDBOX} -f \"$D/profile.sb\" -D \"PACKAGE_DIR=$pkg\" {extra_args} -D \"TMP_DIR=$t\" -D \"PROJECT_NPMRC=$p/.npmrc\" -D \"PROJECT_NPMRC_REAL=$pr\" /bin/sh \"$@\"\n\
 set -f\n\
-IFS='\n\
-'\n\
+IFS=$nl\n\
 for n in $s; do [ -n \"$n\" ] && set -- -u \"$n\" \"$@\"; done\n\
 exec /usr/bin/env \"$@\"\n"
     )
@@ -446,7 +474,8 @@ const SCRIPT_DEVICES: &[&str] = &[
 /// The install-script sandbox profile. The wrapper supplies the per-run parameters:
 /// `PACKAGE_DIR` (the script's own resolved folder), `EXTRA_WRITE_<n>` (folders from
 /// `PACKAGE_EXTRA_WRITES`, or the package folder again), `TMP_DIR` (resolved `$TMPDIR`)
-/// and `PROJECT_NPMRC` (the installing project's `.npmrc`). A missing parameter makes
+/// and `PROJECT_NPMRC` / `PROJECT_NPMRC_REAL` (the installing project's `.npmrc` and the
+/// file it names when it is a link). A missing parameter makes
 /// `sandbox-exec` refuse the profile, so the script fails rather than running unconfined.
 pub fn profile(home: &Path, directory: &Path, port: u16, registry_port: u16) -> String {
     let home_real = realpath_best_effort(home);
@@ -489,7 +518,10 @@ pub fn profile(home: &Path, directory: &Path, port: u16, registry_port: u16) -> 
     lines.push(write_denials(&home_real, &dir_real));
     lines.push(read_denials(
         &home_real,
-        &["(literal (param \"PROJECT_NPMRC\"))".to_string()],
+        &[
+            "(literal (param \"PROJECT_NPMRC\"))".to_string(),
+            "(literal (param \"PROJECT_NPMRC_REAL\"))".to_string(),
+        ],
     ));
     lines.push(String::new());
     lines.join("\n")

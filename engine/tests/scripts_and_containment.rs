@@ -6,9 +6,10 @@ use boxcop_engine::event_log::EventLog;
 use boxcop_engine::http_util::{read_http_request, wake_loopback, write_http_response};
 use boxcop_engine::package_routing;
 use boxcop_engine::package_scripts::{
-    contained_npmrc, disable_routing, enable_routing, is_secret_env_name, package_extra_writes,
-    profile, routing_status, sandbox_available, wrapper, Guard, ProxyGuard, ProxyServer,
-    ScriptRuntime, BEGIN, KEPT_ENV_PATTERN, PORT, REGISTRY_PORT, SECRET_ENV_PATTERN,
+    contained_npmrc, disable_routing, enable_routing, is_secret_env, is_secret_env_name,
+    package_extra_writes, profile, routing_status, sandbox_available, wrapper, Guard, ProxyGuard,
+    ProxyServer, ScriptRuntime, BEGIN, KEPT_ENV_PATTERN, NPMRC_KEEP_PATTERN,
+    NPMRC_USERINFO_PATTERN, PORT, REGISTRY_PORT, SECRET_ENV_PATTERN,
 };
 use boxcop_engine::security_events::containment_events;
 use serde_json::{Map, Value};
@@ -613,8 +614,11 @@ fn install_script_profile_is_a_write_allowlist_with_shared_credential_denials() 
         );
     }
     assert!(script_reads.contains("(literal (param \"PROJECT_NPMRC\"))"));
+    assert!(script_reads.contains("(literal (param \"PROJECT_NPMRC_REAL\"))"));
     assert_eq!(
-        script_reads.replace("  (literal (param \"PROJECT_NPMRC\"))\n", ""),
+        script_reads
+            .replace("  (literal (param \"PROJECT_NPMRC\"))\n", "")
+            .replace("  (literal (param \"PROJECT_NPMRC_REAL\"))\n", ""),
         *run_reads
     );
     // No new network or mach allowances: only the two loopback listeners.
@@ -633,6 +637,7 @@ fn install_script_profile_is_a_write_allowlist_with_shared_credential_denials() 
         "-D \"EXTRA_WRITE_1=$x1\"",
         "-D \"TMP_DIR=$t\"",
         "-D \"PROJECT_NPMRC=$p/.npmrc\"",
+        "-D \"PROJECT_NPMRC_REAL=$pr\"",
         "export npm_config_userconfig=\"$run/npmrc\"",
         "exec /usr/bin/env \"$@\"",
         "'prisma'|'@prisma/client'|'@prisma/engines') x1=\"$nm\"/'.prisma' x2=\"$nm\"/'@prisma';;",
@@ -654,13 +659,53 @@ fn contained_npmrc_keeps_routing_and_drops_credentials() {
         script-shell=/x/boxcop-script-shell\n\
           strict-ssl = false\n\
         fund=false\n";
-    assert_eq!(
-        contained_npmrc(text),
-        "registry=http://127.0.0.1:8794/npm/\n\
+    let expected = "registry=http://127.0.0.1:8794/npm/\n\
          @acme:registry=https://npm.acme.example/\n\
          script-shell=/x/boxcop-script-shell\n\
-           strict-ssl = false\n"
-    );
+           strict-ssl = false\n";
+    assert_eq!(contained_npmrc(text), expected);
+    // The wrapper applies the same two patterns with one sed command.
+    let sed = Path::new("/usr/bin/sed");
+    if !sed.exists() {
+        return;
+    }
+    let dir = TempDir::new().unwrap();
+    let file = dir.path().join("npmrc");
+    fs::write(&file, text).unwrap();
+    let output = std::process::Command::new(sed)
+        .args(["-n", "-E", "-e"])
+        .arg(format!("\\#{NPMRC_USERINFO_PATTERN}#d"))
+        .arg("-e")
+        .arg(format!("/{NPMRC_KEEP_PATTERN}/p"))
+        .arg("--")
+        .arg(&file)
+        .env("LC_ALL", "C")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(String::from_utf8(output.stdout).unwrap(), expected);
+}
+
+#[test]
+fn registry_settings_carrying_credentials_are_removed_by_value() {
+    let with_userinfo = "https://user:FAKE_PASS@registry.example/";
+    assert!(is_secret_env("npm_config_registry", with_userinfo));
+    assert!(is_secret_env("NPM_CONFIG_REGISTRY", with_userinfo));
+    assert!(is_secret_env("npm_config_@acme:registry", with_userinfo));
+    assert!(!is_secret_env(
+        "npm_config_registry",
+        "http://127.0.0.1:8794/npm/"
+    ));
+    assert!(!is_secret_env(
+        "npm_config_registry",
+        "https://registry.example/@scope/"
+    ));
+    // The proxy address BoxCop sets carries its own run token and must stay.
+    assert!(!is_secret_env(
+        "npm_config_proxy",
+        "http://boxcop:abc@127.0.0.1:1"
+    ));
+    assert!(is_secret_env("NPM_TOKEN", "anything"));
 }
 
 #[test]
@@ -763,6 +808,7 @@ try ssh 'cat "$HOME/.ssh/id_ed25519"'
 try aws 'cat "$HOME/.aws/credentials"'
 try npmrc 'cat "$HOME/.npmrc"'
 try projnpmrc 'cat "$INIT_CWD/.npmrc"'
+try projtarget 'cat "$BC_SHARED_NPMRC"'
 try notes 'cat "$HOME/notes.txt"'
 env > ./env.txt
 cat "$npm_config_userconfig" > ./userconfig.txt
@@ -813,11 +859,14 @@ fn contained_install_script_writes_only_its_own_folder_temp_and_caches() {
         "//registry.npmjs.org/:_authToken=FAKE_NPMRC_TOKEN\n@acme:registry=https://npm.acme.example/\n",
     )
     .unwrap();
+    // The project configuration is a link to a shared file outside the home folder.
+    let shared_npmrc = work.join("shared-npmrc");
     fs::write(
-        app.join(".npmrc"),
+        &shared_npmrc,
         "//npm.acme.example/:_authToken=FAKE_PROJECT_TOKEN\n",
     )
     .unwrap();
+    std::os::unix::fs::symlink(&shared_npmrc, app.join(".npmrc")).unwrap();
     fs::write(sibling.join("index.js"), "module.exports = 1;\n").unwrap();
     package_routing::enable(&home, &work.join("package-protection")).unwrap();
 
@@ -863,6 +912,11 @@ fn contained_install_script_writes_only_its_own_folder_temp_and_caches() {
                 "npm_config_//registry.npmjs.org/:_authToken",
                 "FAKE_ENV_NPM_AUTH",
             )
+            .env(
+                "npm_config_registry",
+                "https://user:FAKE_ENV_REGISTRY_PASS@registry.example/",
+            )
+            .env("BC_SHARED_NPMRC", &shared_npmrc)
             .env("MULTILINE", "first\nGITHUB_TOKEN=forged\nlast")
             .env("KEEP_ME", "kept");
         cmd.status().unwrap()
@@ -891,6 +945,7 @@ fn contained_install_script_writes_only_its_own_folder_temp_and_caches() {
         "aws",
         "npmrc",
         "projnpmrc",
+        "projtarget",
     ] {
         expect(key, "denied");
     }
@@ -912,6 +967,9 @@ fn contained_install_script_writes_only_its_own_folder_temp_and_caches() {
         "FAKE_ENV_AWS",
         "FAKE_ENV_API_KEY",
         "FAKE_ENV_NPM_AUTH",
+        "FAKE_ENV_REGISTRY_PASS",
+        "BOXCOP_CHECK_TOKEN",
+        "npm_config_boxcop_check_registry",
         "SSH_AUTH_SOCK",
     ]
     .iter()

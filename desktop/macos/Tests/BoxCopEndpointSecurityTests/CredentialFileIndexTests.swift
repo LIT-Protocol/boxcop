@@ -64,6 +64,17 @@ final class CredentialFileIndexTests: XCTestCase {
         XCTAssertEqual(index.count, expected.count)
     }
 
+    func testSymlinkedCredentialFolderIsStillIndexed() throws {
+        // `~/.ssh` kept elsewhere (a dotfiles checkout) and linked into the home folder.
+        let key = try write("dotfiles/ssh/work_github")
+        let publicKey = try write("dotfiles/ssh/work_github.pub")
+        try FileManager.default.createSymbolicLink(at: root.appendingPathComponent(".ssh"),
+                                                   withDestinationURL: root.appendingPathComponent("dotfiles/ssh"))
+        let index = CredentialFileIndex.load(homes: [root.path])
+        XCTAssertEqual(index[identity(key)], "SSH private key")
+        XCTAssertNil(index[identity(publicKey)])
+    }
+
     func testFileKindComesFromStatMode() {
         XCTAssertEqual(CredentialProtectionPolicy.FileKind(mode: S_IFREG | 0o600), .regular)
         XCTAssertEqual(CredentialProtectionPolicy.FileKind(mode: S_IFDIR | 0o700), .directory)

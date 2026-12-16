@@ -40,6 +40,17 @@ final class CredentialAuthorizerTests: XCTestCase {
 
     // MARK: Exceptions (A3)
 
+    func testOnlyTheOldestBlockIsForgottenWhenTheStoreIsFull() {
+        var exceptions = CredentialExceptions()
+        let ids = (0..<51).map { _ in UUID() }
+        for (index, id) in ids.enumerated() {
+            exceptions.record(id, access: .init(executable: ssh, file: .init(device: 1, inode: UInt64(100 + index)), operation: .open))
+        }
+        XCTAssertFalse(exceptions.approve(ids[0], now: now), "The oldest block was evicted")
+        XCTAssertTrue(exceptions.approve(ids[49], now: now), "A recent block stays approvable after the 51st")
+        XCTAssertTrue(exceptions.approve(ids[50], now: now))
+    }
+
     func testExceptionCoversRetriesOfTheSameExecutableOnTheSameFileOnly() {
         var exceptions = CredentialExceptions()
         let id = UUID()

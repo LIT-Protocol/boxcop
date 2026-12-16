@@ -706,6 +706,10 @@ fn registry_settings_carrying_credentials_are_removed_by_value() {
         "http://boxcop:abc@127.0.0.1:1"
     ));
     assert!(is_secret_env("NPM_TOKEN", "anything"));
+    assert!(is_secret_env(
+        "npm_config_registry",
+        "\nhttps://user:FAKE_PASS@registry.example/"
+    ));
 }
 
 #[test]
@@ -916,6 +920,10 @@ fn contained_install_script_writes_only_its_own_folder_temp_and_caches() {
                 "npm_config_registry",
                 "https://user:FAKE_ENV_REGISTRY_PASS@registry.example/",
             )
+            .env(
+                "npm_config_@acme:registry",
+                "\nhttps://user:FAKE_ENV_NEWLINE_PASS@registry.example/",
+            )
             .env("BC_SHARED_NPMRC", &shared_npmrc)
             .env("MULTILINE", "first\nGITHUB_TOKEN=forged\nlast")
             .env("KEEP_ME", "kept");
@@ -968,6 +976,7 @@ fn contained_install_script_writes_only_its_own_folder_temp_and_caches() {
         "FAKE_ENV_API_KEY",
         "FAKE_ENV_NPM_AUTH",
         "FAKE_ENV_REGISTRY_PASS",
+        "FAKE_ENV_NEWLINE_PASS",
         "BOXCOP_CHECK_TOKEN",
         "npm_config_boxcop_check_registry",
         "SSH_AUTH_SOCK",
@@ -991,6 +1000,25 @@ fn contained_install_script_writes_only_its_own_folder_temp_and_caches() {
     assert!(userconfig.contains("@acme:registry=https://npm.acme.example/"));
     assert!(userconfig.contains(&format!("script-shell={}", shell.display())));
     assert!(!userconfig.contains("FAKE"), "{userconfig}");
+
+    // A variable whose name holds a newline cannot be removed by name, so the script is
+    // refused instead of being run with it.
+    let odd = work.join("odd");
+    fs::create_dir_all(odd.join("node_modules/fixture")).unwrap();
+    let refused = std::process::Command::new(&shell)
+        .args(["-c", "echo ran > ./ran.txt"])
+        .current_dir(odd.join("node_modules/fixture"))
+        .env_clear()
+        .env("HOME", &home)
+        .env("PATH", "/usr/bin:/bin")
+        .env("npm_lifecycle_event", "postinstall")
+        .env("npm_package_name", "fixture")
+        .env("SAFE\nHIDDEN_TOKEN", "FAKE_ENV_HIDDEN")
+        .output()
+        .unwrap();
+    assert!(!refused.status.success());
+    assert!(!odd.join("node_modules/fixture/ran.txt").exists());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("could not be checked for secrets"));
 
     // A package on the extra-write list may write its listed node_modules folders only.
     assert!(run(&prisma, "@prisma/client", true).success());

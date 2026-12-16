@@ -162,11 +162,14 @@ fn npm_userconfig(env: &HashMap<String, String>, home: &Path) -> PathBuf {
 fn read_limited(path: &Path, limit: u64) -> String {
     use std::io::Read as _;
     let mut bytes = Vec::new();
-    // Checked before opening: opening a FIFO with no writer would block forever.
-    if !fs::metadata(path).is_ok_and(|m| m.is_file()) {
-        return String::new();
-    }
-    if let Ok(file) = fs::File::open(path) {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    // Opening a FIFO with no writer would block forever, so it is opened without
+    // blocking and only read once the open file is known to be a regular one.
+    let opened = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NONBLOCK)
+        .open(path);
+    if let Ok(file) = opened {
         if file.metadata().is_ok_and(|m| m.is_file()) {
             let _ = file.take(limit).read_to_end(&mut bytes);
         }

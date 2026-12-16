@@ -131,7 +131,7 @@ static NPMRC_KEEP_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(NPMRC_KEEP_P
 static NPMRC_USERINFO_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(NPMRC_USERINFO_PATTERN).unwrap());
 static REGISTRY_USERINFO_ENV_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(&format!("(?i){REGISTRY_USERINFO_ENV_PATTERN}")).unwrap());
+    LazyLock::new(|| Regex::new(&format!("(?is){REGISTRY_USERINFO_ENV_PATTERN}")).unwrap());
 
 /// Whether an environment variable is removed before a contained process starts.
 pub fn is_secret_env_name(name: &str) -> bool {
@@ -372,6 +372,8 @@ pub fn wrapper(home: &Path, directory: &Path, port: u16, registry_port: u16) -> 
     let keep = sh_quote(&format!("/{NPMRC_KEEP_PATTERN}/p"));
     let userinfo = sh_quote(&format!("\\#{NPMRC_USERINFO_PATTERN}#d"));
     let registry_env = sh_quote(REGISTRY_USERINFO_ENV_PATTERN);
+    // One variable per line: NUL-separated output with newlines turned into 0x01.
+    let list = "LC_ALL=C /usr/bin/env -0 | LC_ALL=C /usr/bin/tr '\\n\\000' '\\001\\n'";
     let secret = sh_quote(SECRET_ENV_PATTERN);
     let kept = sh_quote(KEPT_ENV_PATTERN);
     format!(
@@ -389,14 +391,20 @@ case \"$npm_lifecycle_event\" in\n\
 esac\n\
 [ -n \"$contain\" ] || exec /bin/sh \"$@\"\n\
 fail() {{ echo \"BoxCop install-script protection: $1, so the script was not run.\" >&2; exit 1; }}\n\
-# Secrets to remove from the environment: by name, and npm registry settings whose URL\n\
-# carries credentials. Each pipeline also sees a marker of its own; a missing marker\n\
-# means the pipeline failed, and the script is not run with secrets left in place.\n\
-s=$(BOXCOP_CHECK_TOKEN=1 LC_ALL=C /usr/bin/env | LC_ALL=C /usr/bin/sed -n 's/=.*//p' | LC_ALL=C /usr/bin/grep -iE {secret} | LC_ALL=C /usr/bin/grep -viE {kept}\n\
-  npm_config_boxcop_check_registry=x://c@c LC_ALL=C /usr/bin/env | LC_ALL=C /usr/bin/grep -iE {registry_env} | LC_ALL=C /usr/bin/sed -n 's/=.*//p')\n\
-case \"$s\" in *BOXCOP_CHECK_TOKEN*npm_config_boxcop_check_registry*) ;; *) fail 'the environment could not be checked for secrets';; esac\n\
 nl='\n\
 '\n\
+# Secrets to remove from the environment: by name, and npm registry settings whose URL\n\
+# carries credentials. The environment is listed one variable per line (a newline\n\
+# inside a variable becomes the byte 0x01). Each pipeline also sees a marker of its\n\
+# own. A missing marker means the pipeline failed, and a name holding a newline cannot\n\
+# be removed by name; in either case the script is not run with secrets left in place.\n\
+odd=$({list} | LC_ALL=C /usr/bin/sed -n 's/=.*//p' | LC_ALL=C /usr/bin/grep -c \"$(printf '\\001')\")\n\
+s1=$(BOXCOP_CHECK_TOKEN=1 {list} | LC_ALL=C /usr/bin/sed -n 's/=.*//p' | LC_ALL=C /usr/bin/grep -iE {secret} | LC_ALL=C /usr/bin/grep -viE {kept})\n\
+s2=$(npm_config_boxcop_check_registry=x://c@c {list} | LC_ALL=C /usr/bin/grep -iE {registry_env} | LC_ALL=C /usr/bin/sed -n 's/=.*//p')\n\
+[ \"$odd\" = 0 ] || fail 'the environment could not be checked for secrets'\n\
+case \"$nl$s1$nl\" in *\"${{nl}}BOXCOP_CHECK_TOKEN$nl\"*) ;; *) fail 'the environment could not be checked for secrets';; esac\n\
+case \"$nl$s2$nl\" in *\"${{nl}}npm_config_boxcop_check_registry$nl\"*) ;; *) fail 'the environment could not be checked for secrets';; esac\n\
+s=$s1$nl$s2\n\
 # A sandbox cannot be nested. Inside an agent's own sandbox (or one of ours), that\n\
 # outer sandbox applies to this script and all its children; only secrets are removed.\n\
 if ! {SANDBOX} -p '(version 1)(allow default)' /usr/bin/true 2>/dev/null; then\n\
@@ -408,7 +416,9 @@ if ! {SANDBOX} -p '(version 1)(allow default)' /usr/bin/true 2>/dev/null; then\n
 fi\n\
 # Writes are allowed in the package's own folder (resolved, as the sandbox matches\n\
 # resolved paths), temporary folders and caches; see profile.sb.\n\
-pkg=$(pwd -P) || fail 'the package folder could not be resolved'\n\
+# A folder name may end in a newline, which command substitution would drop.\n\
+pkg=$(pwd -P && echo x) || fail 'the package folder could not be resolved'\n\
+pkg=${{pkg%x}}; pkg=${{pkg%\"$nl\"}}\n\
 case \"$pkg\" in /?*) ;; *) fail 'the package folder could not be resolved';; esac\n\
 case \"$pkg/\" in */node_modules/*) nm=\"${{pkg%/node_modules/*}}/node_modules\";; *) nm=\"$pkg/node_modules\";; esac\n\
 {defaults}\n\
@@ -417,9 +427,10 @@ case \"$npm_package_name\" in\n\
 t=$(CDPATH= cd -P -- \"${{TMPDIR:-/private/tmp}}\" 2>/dev/null && pwd -P)\n\
 case \"$H/\" in \"${{t%/}}\"/*) t=/private/tmp;; esac\n\
 p=${{npm_config_local_prefix:-$INIT_CWD}}\n\
-p=$(CDPATH= cd -P -- \"${{p:-$pkg}}\" 2>/dev/null && pwd -P) || p=$pkg\n\
+if q=$(CDPATH= cd -P -- \"${{p:-$pkg}}\" 2>/dev/null && pwd -P && echo x); then q=${{q%x}}; p=${{q%\"$nl\"}}; else p=$pkg; fi\n\
 # The project npm configuration may be a link; the sandbox matches the file it names.\n\
-pr=$(/bin/realpath -q -- \"$p/.npmrc\" 2>/dev/null)\n\
+pr=$(/bin/realpath -q -- \"$p/.npmrc\" 2>/dev/null && echo x)\n\
+pr=${{pr%x}}; pr=${{pr%\"$nl\"}}\n\
 case \"$pr\" in /?*) ;; *) pr=$p/.npmrc;; esac\n\
 run=$(/usr/bin/mktemp -d \"$t/boxcop-script.XXXXXX\") || fail 'a temporary folder could not be created'\n\
 # The user npm configuration holds registry tokens and is unreadable in the sandbox.\n\

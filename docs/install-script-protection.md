@@ -94,7 +94,8 @@ variables, `SSH_AUTH_SOCK`, npm authentication settings (`npm_config_*` with
 `SECRET`, `PASSWORD` or `CREDENTIAL` (`SECRET_ENV_PATTERN`). An npm registry
 setting whose URL carries a user name or password is removed as well. npm's own
 `npm_package_*` and `npm_lifecycle_*` variables are kept. If the wrapper cannot
-list the environment, or cannot copy the npm configuration, the script is not
+list the environment, finds a variable whose name contains a newline (it could
+not be removed by name), or cannot copy the npm configuration, the script is not
 run.
 
 A project `.npmrc` that is a link is unreadable under both its own name and the

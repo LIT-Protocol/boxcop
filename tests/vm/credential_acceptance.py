@@ -182,8 +182,9 @@ console.log(JSON.stringify({output,times,blocked,churnBlocked}));
             observed = json.loads(probe.stdout)
             for op, actual in zip(operations, observed['output']):
                 if op['mode'] == 'npm':
-                    wanted = 'http://127.0.0.1:8794' if op['key'] == 'registry' else 'boxcop-script-shell'
-                    record(op['name'], actual['error'] is None and wanted in actual['value'], value=actual['value'], error=actual['error'])
+                    if op['key'] == 'registry': right = actual['value'] == 'http://127.0.0.1:8794/npm/'
+                    else: right = actual['value'] == str(Path.home() / 'Library/Application Support/BoxCop/script-protection/boxcop-script-shell')
+                    record(op['name'], actual['error'] is None and right, value=actual['value'], error=actual['error'])
                     continue
                 expected = op['deny'] and args.expected == 'deny'
                 if op['mode'] == 'fileop':
@@ -195,9 +196,10 @@ console.log(JSON.stringify({output,times,blocked,churnBlocked}));
                                             reason='copyfile(2) is not available to this process', **details))
                     elif expected:
                         record(op['name'], actual['denied'] and actual['sourceKept'] and not actual['copied'], **details)
-                    elif op['verb'] in ('exchangedata-call', 'copyfile-call') and not op['deny']:
-                        # The file system may not support these calls at all; an ordinary file only must not be refused by BoxCop.
-                        record(op['name'], not actual['denied'], **details)
+                    elif op['verb'] == 'exchangedata-call' and actual['errno'] == 45:
+                        # ENOTSUP: this file system has no exchangedata for an ordinary file, so there is no
+                        # working control. The protected file's EPERM (checked above) comes before that.
+                        results.append(dict(check=op['name'], status='SKIP', reason='exchangedata is not supported on this file system', **details))
                     else:
                         record(op['name'], actual['denied'] == expected and actual['sourceKept'] and (expected or actual['status'] == 0), **details)
                     continue
@@ -216,11 +218,12 @@ console.log(JSON.stringify({output,times,blocked,churnBlocked}));
             record('unscoped process can link and rename a synthetic credential', linked and renamed, linked=linked, renamed=renamed)
             # The service keeps the last 50 events, so repeat the copy and link attempts alone and read them back.
             again = [op for op in operations if op['mode'] == 'fileop' and op['deny'] and op['verb'] != 'copyfile-call']
-            subprocess.run([args.cursor, str(script), json.dumps(again)], env=dict(env, BOXCOP_SKIP_STRESS='1'), capture_output=True, text=True, timeout=60)
-            recent = (status() or {}).get('events', [])[-len(again) - 2:]
+            known = {e.get('id') for e in (status() or {}).get('events', [])}
+            repeat = subprocess.run([args.cursor, str(script), json.dumps(again)], env=dict(env, BOXCOP_SKIP_STRESS='1'), capture_output=True, text=True, timeout=60)
+            recent = [e for e in (status() or {}).get('events', []) if e.get('id') not in known]
             verbs = sorted({e.get('operation') for e in recent if e.get('operation')})
             wanted = {'rename', 'link', 'clone', 'exchangedata', 'open'}
-            record('events name the operation', args.expected != 'deny' or wanted <= set(verbs), operations=verbs,
+            record('events name the operation', args.expected != 'deny' or (repeat.returncode == 0 and wanted <= set(verbs)), operations=verbs, new_events=len(recent),
                    processes=sorted({os.path.basename(e.get('process', '')) for e in recent}))
             record('200 repeated reads', observed['blocked'] == (200 if args.expected == 'deny' else 0), blocked=observed['blocked'], median_ms=statistics.median(observed['times']), p95_ms=sorted(observed['times'])[189])
             record('50 short-lived descendants', observed['churnBlocked'] == (50 if args.expected == 'deny' else 0), blocked=observed['churnBlocked'])

@@ -96,9 +96,10 @@ A local read-only registry proxy (`127.0.0.1:8794`) that checks package requests
 Routes npm dependency lifecycle scripts (`preinstall`, `install`, `postinstall`, `prepare`) inside `node_modules` through a `script-shell` wrapper that runs them under macOS `sandbox-exec`.
 
 - Denies all direct network access for the script and any child/detached processes it spawns, forcing outbound traffic through a loopback allowlist proxy (`127.0.0.1:8795`) that verifies TLS SNI on `CONNECT` tunnels (rejecting ECH and port-80 `CONNECT`) and rewrites HTTP `Host` headers.
-- Blocks writes to `~/.npmrc`, shell startup files, and `~/Library/LaunchAgents` (including resolved symlink targets), and denies `lsopen` and Apple Events to prevent launching unsandboxed apps.
+- Allows writes only to the package's own folder, temp folders, and download caches (`~/Library/Caches`, `~/.cache`, `~/.node-gyp`), so a script cannot plant `.git/hooks`, `~/.gitconfig`, shell startup files, `~/Library/LaunchAgents`, or code in sibling packages. Denies `lsopen` and Apple Events to prevent launching unsandboxed apps.
+- Denies reads of `~/.npmrc`, `~/.ssh`, `~/.aws`, `~/.gnupg`, cloud CLI configs, `~/.netrc`, and Keychains, and removes token-like environment variables (`NPM_TOKEN`, `GITHUB_TOKEN`, `AWS_*`, `*_TOKEN`, `*_SECRET`, …) before the script starts. Nested `npm` gets a token-free copy of the registry routing lines.
 - Logs refused destinations with the package name and the coding agent in the process ancestry, with one-click per-package host allowlisting when a legitimate native build needs a download host.
-- Apply the same sandbox to any one-off command via CLI (`--contain` also blocks reads from `~/.ssh`, `~/.aws`, `~/.gnupg`, cloud CLI configs, `~/.netrc`, and Keychains):
+- Apply the same sandbox to any one-off command via CLI (`--contain` applies the same credential read denials and environment scrub; its write rules remain a denylist):
 
 ```sh
 ENGINE=/Applications/BoxCop.app/Contents/Resources/engine/boxcop-engine
@@ -106,16 +107,16 @@ $ENGINE --contain --allow-host registry.npmjs.org -- npm ci
 $ENGINE --contain -- ./untrusted-script.sh   # no network at all
 ```
 
-*Limits:* Automatic containment applies to npm install scripts at install time only, uses a default-allow filesystem profile, and relies on Apple's deprecated `sandbox-exec`. Details in [docs/install-script-protection.md](docs/install-script-protection.md).
+*Limits:* Automatic containment applies to npm install scripts at install time only; install scripts that legitimately write outside the allowlist fail with a permission error that BoxCop cannot yet report; caches and temp folders are writable by every script; secrets in environment variables with unrecognized names pass through; and it relies on Apple's deprecated `sandbox-exec`. Details in [docs/install-script-protection.md](docs/install-script-protection.md).
 
 ### 3. Outbound control *(signed release builds)*
 
 A macOS Network Extension (`NEFilterDataProvider`) that sees new outgoing connections from every process on the machine before payload transfer.
 
-- Blocks exact hostnames matching a bundled snapshot of [HaGeZi Threat Intelligence Feeds](https://github.com/hagezi/dns-blocklists#tifmini), plus optional custom user block rules supporting exact hosts (`example.test`) and explicit subdomain wildcards (`*.example.test`, covering subdomains only and not the bare domain).
+- Blocks hostnames that are on, or are subdomains of a domain on, a bundled snapshot of [HaGeZi Threat Intelligence Feeds](https://github.com/hagezi/dns-blocklists#tifmini), plus optional custom user block rules supporting exact hosts (`example.test`) and explicit subdomain wildcards (`*.example.test`, covering subdomains only and not the bare domain).
 - Records connection metadata (process path, ancestry, code-signing identity, destination) locally in a bounded, AES-256-GCM encrypted journal (key stored in the macOS Keychain).
 
-*Limits:* The bundled threat list matches exact hostnames only (custom rules support explicit `*.domain` wildcards for subdomains only); direct-IP blocking, per-app rules, and TLS/payload inspection are not supported. The bundled threat list updates with app releases. Details in [docs/outgoing-connections.md](docs/outgoing-connections.md).
+*Limits:* Matching is by hostname only (a listed domain covers its subdomains; custom rules are exact unless written as `*.domain`); direct-IP blocking, per-app rules, and TLS/payload inspection are not supported. The bundled threat list updates with app releases. Details in [docs/outgoing-connections.md](docs/outgoing-connections.md).
 
 ### 4. Machine health
 
@@ -130,10 +131,10 @@ Read-only background scan of `/Applications`, Homebrew, Python, npm, and common 
 
 Built into the same system extension via Apple's Endpoint Security framework (`ES_EVENT_TYPE_AUTH_OPEN`), and off by default under **Protections** (not shown in onboarding, Overview, Events, or `BoxCop --status`).
 
-- Denies read opens of conventional SSH private keys, `~/.aws/credentials`, AWS SSO caches, gcloud application default credentials, `~/.npmrc`, `~/.pypirc`, and `~/.netrc` for four hardcoded signed binaries (Claude Desktop, Claude Code, Codex CLI, and Cursor) and their tracked descendants (matched by kernel-verified Team ID + signing identifier and tracked across `fork`/`exec`/`exit` via full audit tokens).
+- Denies read opens, and moving, hard-linking, cloning, copying or swapping, of SSH private keys, AWS credentials and SSO caches, gcloud, Azure CLI, GitHub CLI, Kubernetes, Docker and Git credential files, GnuPG private keys, `~/.pypirc`, and `~/.netrc` for four hardcoded signed binaries (Claude Desktop, Claude Code, Codex CLI, and Cursor) and their tracked descendants (matched by kernel-verified Team ID + signing identifier and tracked across `fork`/`exec`/`exit` via full audit tokens).
 - Requires Full Disk Access for **BoxCop Network Filter** and an agent restart.
 
-*Limits & current status:* Early opt-in beta with major open gaps in [docs/credential-protection.md](docs/credential-protection.md) and [docs/security-audit.md](docs/security-audit.md): hooks `AUTH_OPEN` only (does not intercept `clonefile`/`rename`/`link`/`copyfile`, environment variables, Keychain/`ssh-agent` APIs, or inherited file descriptors); does not recognize npm/Homebrew-installed CLIs or other agents; uses an unmuted serial ES callback across system file opens; temporary 5-minute exceptions are keyed to the blocked process incarnation so retried short-lived commands (`git`, `ssh`) block again; denials appear only as the last 5 in-memory lines on the Protections card; blocking `~/.npmrc` can conflict with agent-run npm commands; and live VM acceptance has only been run once against a synthetic Cursor probe (not live interactive sessions across all four agents, and not re-run since recent extension refactors).
+*Limits & current status:* Early opt-in beta with major open gaps in [docs/credential-protection.md](docs/credential-protection.md) and [docs/security-audit.md](docs/security-audit.md): the rename/link/clone/copyfile/exchangedata hooks and the wider credential list are unit-tested and compiled but not yet validated against a live signed extension; does not cover environment variables, Keychain/`ssh-agent` APIs, inherited file descriptors, or `~/.npmrc` (npm silently abandons BoxCop's registry routing when it cannot read that file, so it is deliberately left readable); with protection on, agents cannot use their own `gh`, `docker`, `kubectl`, `az` or `gcloud` logins unless you allow the block (a 5-minute exception covers the same program, so retried `git`/`ssh`/`gh` commands work); does not recognize npm/Homebrew-installed CLIs or other agents; uses an unmuted serial ES callback across system file opens; denials appear only as the last 5 in-memory lines on the Protections card; and live VM acceptance has only been run once against a synthetic Cursor probe (not live interactive sessions across all four agents, and not re-run since recent extension refactors).
 
 See [docs/layers.md](docs/layers.md) for a fuller breakdown of how all layers fit together and how BoxCop credits open-source reference tools (LuLu, Santa, sandbox-runtime, nono, OSV-Scanner, SkillSpector).
 
@@ -176,10 +177,10 @@ Measured on Apple Silicon with the release Rust engine (`boxcop-engine`, synchro
 
 Before launch we wrote up the [threat model](docs/threat-model.md) and ran a full source review documenting both the fixes and the remaining open issues in [docs/security-audit.md](docs/security-audit.md) (see also [docs/roadmap.md](docs/roadmap.md)). Good areas for PRs:
 
-- **Default-deny write containment:** Switch the `sandbox-exec` profile from default-allow to a write allowlist (package directory, cache, temp) so contained install scripts cannot write `.git/hooks`, `~/.gitconfig`, or sibling packages in `node_modules`.
+- **Containment follow-ups:** Report sandbox write denials to the user, give `--contain` the same write allowlist install scripts now have, and grow the per-package write and host tables.
 - **Broader automatic containment:** Extend install-script containment beyond npm to pnpm, Yarn, Bun, and Python installers, and add automatic containment for MCP servers and agent-written scripts.
 - **Install gate improvements:** Extend opt-in minimum release age to PyPI, add first-class app routing for `pip`/`uv`/Yarn/Bun/Cargo, and two-source corroboration or top-package safeguards so a single bad upstream record cannot break widely used packages.
-- **Stronger Endpoint Security coverage:** Subscribe to `AUTH_CLONE`, `AUTH_RENAME`, `AUTH_LINK`, `AUTH_EXCHANGEDATA`, and `AUTH_COPYFILE` alongside `AUTH_OPEN`; mute uninteresting system paths/processes to eliminate unnecessary ES callback volume; improve temporary exceptions so retried short-lived commands (`git`, `ssh`) do not immediately re-block.
+- **Stronger Endpoint Security coverage:** Validate the new rename/link/clone/copyfile/exchangedata hooks against a live signed extension across all recognized agents; mute uninteresting system paths/processes to eliminate unnecessary ES callback volume; surface denials in Events and `BoxCop --status`.
 - **Richer outbound control:** Per-app rules keyed to code-signing identity, out-of-band threat-list updates between app releases, and restricting connection-history reads (which include process arguments) to the signed app.
 - **Expanded machine health:** General OSV vulnerability matching alongside reviewed advisories, embedded Electron/Chromium/Tauri runtime checks, and a local plaintext-secret scanner.
 - **Local hardening & publisher integrity:** Replace fixed unauthenticated localhost ports (`8794`/`8795`) with authenticated or ephemeral bindings, and hash-chain unsigned publisher cache state on the `package-feed-v2` branch against the last signed feed.

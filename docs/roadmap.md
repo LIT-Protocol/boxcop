@@ -10,24 +10,21 @@ broader ecosystem coverage, then optional team workflows.
 
 ## Steps
 
-1. **Harden containment and generalize it.** Switch the `sandbox-exec` profile
-   from default-allow to a write allowlist (package directory, cache, temp), and
+1. **Generalize containment.** Give `--contain` the write allowlist install
+   scripts now have, report sandbox write denials, and
    extend automatic containment beyond npm install scripts to pnpm, Yarn, Bun,
    Python installers, agent-written scripts, downloaded executables, and MCP
    servers. Use sandbox-runtime and nono as the reference for scope.
-2. **Finish the install gate.** Minimum release age (cooldown window for new
-   releases), first-class app routing for pip, uv, Yarn, Bun, and Cargo,
-   conditional HTTP requests (`ETag`) for feed refreshes, two-source
+2. **Finish the install gate.** Minimum release age for PyPI (npm has it,
+   opt-in), first-class app routing for pip, uv, Yarn, Bun, and Cargo, two-source
    corroboration / top-package safeguards, wider skill checks, and local
    discovery of MCP servers.
-3. **Expand Endpoint Security coverage.** Subscribe to `AUTH_CLONE`,
-   `AUTH_RENAME`, `AUTH_LINK`, `AUTH_EXCHANGEDATA`, and `AUTH_COPYFILE`
-   alongside `AUTH_OPEN`; mute uninteresting system paths/processes; add
-   execution and persistence protection (`AUTH_EXEC`, shell profiles,
-   `LaunchAgents`); improve temporary exceptions so retried short-lived commands
-   (`git`, `ssh`) do not immediately re-block; validate live interactive
-   workflows across all recognized agents.
-4. **Strengthen outbound control.** Subdomain/wildcard matching, per-app rules
+3. **Expand Endpoint Security coverage.** Validate the rename, link, clone,
+   copyfile and exchangedata hooks and live interactive workflows across all
+   recognized agents against a signed extension; mute uninteresting system
+   paths/processes; add execution and persistence protection (`AUTH_EXEC`, shell
+   profiles, `LaunchAgents`); show denials in Events and `BoxCop --status`.
+4. **Strengthen outbound control.** Per-app rules
    keyed to code-signing identity, out-of-band threat-list updates between app
    releases, and restricting connection-history reads to the signed app.
 5. **Broaden machine health.** General OSV vulnerability matching alongside

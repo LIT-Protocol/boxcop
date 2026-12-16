@@ -114,17 +114,19 @@ BoxCop does **not** claim to stop:
    package executes *after* install (when your app imports it) are not gated by
    the install gate or automatic npm containment. Use `boxcop-engine --contain`
    for untrusted one-off commands.
-4. **Zero-day malicious packages not yet in any feed.** Until minimum release age
-   (cooldown) is implemented, a brand-new malicious package passes the install
-   gate, though its npm install scripts are still contained by Layer 2.
-5. **Credential access outside `AUTH_OPEN`.** Credential protection currently
-   hooks `ES_EVENT_TYPE_AUTH_OPEN` only. It does not intercept `clonefile`,
-   `rename`, `link`, `copyfile`, already-open inherited file descriptors,
+4. **Zero-day malicious packages not yet in any feed.** Minimum release age
+   (cooldown) is opt-in and npm only. Without it, a brand-new malicious package
+   passes the install gate, though its npm install scripts are still contained
+   by Layer 2.
+5. **Credential access outside file authorization events.** Credential
+   protection hooks open, rename, link, clone, copyfile and exchangedata (the
+   last five are not yet validated against a live signed extension). It does not
+   intercept already-open inherited file descriptors, `~/.npmrc`,
    environment variables (`AWS_SECRET_ACCESS_KEY`, `GITHUB_TOKEN`), `ssh-agent`
    sockets, or macOS Keychain APIs. See [credential-protection.md](credential-protection.md).
 6. **Payload/secret inspection and IP-only / subdomain C2.** Outbound control
-   matches exact hostnames from HaGeZi TIF Mini only. Direct-IP connections,
-   unlisted subdomains, encrypted DNS/VPN tunnels, and exfiltration over allowed
+   matches hostnames against HaGeZi TIF Mini domains and their subdomains only.
+   Direct-IP connections, encrypted DNS/VPN tunnels, and exfiltration over allowed
    hosts (such as `github.com` or `api.anthropic.com`) are not blocked.
 7. **Prompt injection inside agent context.** BoxCop enforces deterministic OS
    and network boundaries around agents; it does not inspect LLM prompts or
@@ -153,6 +155,6 @@ BoxCop does **not** claim to stop:
 
 A bypass **within** a layer's documented coverage is a security vulnerability;
 please report it privately via [SECURITY.md](../SECURITY.md). Closing a
-documented limit (for example, adding `AUTH_CLONE`/`AUTH_RENAME` or default-deny
-write sandboxing) is very welcome as an issue or pull request — see
+documented limit (for example, per-app outbound rules or a write allowlist for
+`--contain`) is very welcome as an issue or pull request — see
 [CONTRIBUTING.md](../CONTRIBUTING.md).

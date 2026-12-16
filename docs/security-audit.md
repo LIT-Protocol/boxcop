@@ -78,23 +78,36 @@ Each fix has a regression test unless noted.
 | Low | The Pillow wheel URL from pip's report was only loosely checked before the approved hash was appended. | The URL must be a plain `files.pythonhosted.org` wheel path. |
 | Low | Removing an agent hook rewrote the agent's config even when the backup could not be written. | Removal stops and leaves the config untouched. |
 
+## Fixed after the audit
+
+A follow-up review in mid-December 2026 found two interactions between layers
+and closed several of the open findings below. Each fix has unit or integration
+tests; the Endpoint Security changes have not yet run in a live signed
+extension.
+
+| Severity | Finding | Fix |
+| --- | --- | --- |
+| High | Credential protection denied agents reading `~/.npmrc`. npm treats an unreadable user config as empty, exits 0 and falls back to the public registry with no `script-shell`, so turning credential protection on silently turned the install gate and containment off for agent-run npm. Reproduced with npm 11.20. | `~/.npmrc` is no longer denied by credential protection. Its token is not covered by that layer. |
+| High | Contained install scripts could read every credential, including the npm token, and inherited token environment variables, while `registry.npmjs.org` is an approved host for every package. A script could publish with the stolen token. | The install-script profile shares `--contain`'s credential read denials, `~/.npmrc` included. Token-like environment variables are removed. Nested npm gets a token-free copy of the routing lines. |
+| High | The bundled threat list matched exact hostnames, although its source format lists domains meant to cover their subdomains. | A hostname matches when it or a parent domain of at least two labels is listed. The refresh guard also rejects any listed parent of a host BoxCop needs. |
+| High | Credential protection watched opens only. | Rename, link, clone, copyfile and exchangedata of a protected file, or of a folder holding one, are denied for agent trees. Unit-tested and compiled; not yet validated live. |
+| Medium | The install-script sandbox allowed writes by default. | Writes are allowed only in the package's folder, temp folders and download caches, with the existing denials applied last. `--contain` still uses a denylist. |
+| Medium | "Allow for five minutes" was keyed to the blocked process, so a retried `git` or `ssh` was blocked again. | The exception covers the same program (by signing identity, else code hash), operation and file. |
+| Medium | Credential protection covered fewer files than `--contain`. | Added GitHub CLI, Git, Docker, Kubernetes, Azure CLI, further gcloud files, GnuPG private keys, and SSH keys with any name. Keychain files are deliberately excluded. |
+| Low | The bundled threat list was five weeks old. | Refreshed to the 2026-12-16 snapshot. It still updates only with app releases. |
+
 ## Open findings
 
 These are not fixed. Most are design limits that need more than a patch.
 
 ### High
 
-- **Credential protection watches opens only.** The Endpoint Security client
-  subscribes to `AUTH_OPEN`. Cloning or renaming a protected file and reading
-  the copy, or asking a process outside the agent's tree to read it, is not
-  seen. Needs `AUTH_CLONE`, `AUTH_RENAME`, `AUTH_LINK`, `AUTH_EXCHANGEDATA` and
-  `AUTH_COPYFILE`. Not yet reproduced on a live system.
-- **The bundled threat list matches exact hostnames only.** A listed domain in
-  the bundled threat list does not cover its subdomains (custom user outbound
-  rules now support explicit `*.domain` wildcards for subdomains only), and
-  flows that macOS reports without a hostname (connections by IP address, some
-  raw-socket clients) are never matched. This is documented behaviour, and it is
-  a real limit.
+- **Credential protection's new file-operation hooks are unproven live.** They
+  are unit-tested and compiled, but no signed extension has run them. Asking a
+  process outside the agent's tree to read a credential is still not seen.
+- **Outbound control matches hostnames only.** Flows that macOS reports without
+  a hostname (connections by IP address, some raw-socket clients) are never
+  matched. This is documented behaviour, and it is a real limit.
 - **One upstream record can block a popular package for everyone.** Up to 100
   new records per hour pass the publisher's review gate, and a confirmed-malware
   record cannot be overridden locally. Needs a protected-names list or
@@ -102,10 +115,12 @@ These are not fixed. Most are design limits that need more than a patch.
 
 ### Medium
 
-- **The containment sandbox allows by default.** A contained script can write
-  `.git/hooks`, other packages in `node_modules` or `~/.gitconfig`, and that code
-  later runs uncontained. Needs a write allowlist: package directory, cache and
-  temp.
+- **Contained scripts share writable caches and temp folders.** A script can
+  plant files there for something else to run later. Sandbox write denials are
+  not reported to the user, so a legitimate script that writes elsewhere fails
+  without a BoxCop notice. `--contain` still allows writes by default.
+- **Contained scripts keep secrets in unrecognized environment variables** (for
+  example `DATABASE_URL`), and can read files outside the credential locations.
 - **Feed integrity also depends on the `package-feed-v2` branch.** The publisher's
   cached state on that branch is unsigned and is folded into the next signed
   feed. Anyone who can push the branch can add block records. Needs a hash check
@@ -116,8 +131,9 @@ These are not fixed. Most are design limits that need more than a patch.
 - **Outbound control fails open** if the threat list cannot be loaded or the
   preference file is unreadable. If the extension's local service fails to
   start, credential protection does not start either.
-- **"Allow for five minutes"** on a credential block is keyed to the blocked
-  process, so a retried `git` or `ssh`, being a new process, is blocked again.
+- **"Allow for five minutes"** on a credential block covers the program, so
+  approving an interpreter (`python3`, `node`) covers any script it runs for an
+  agent until expiry.
 - **Fixed local ports.** The install gate and containment proxy listen on
   `127.0.0.1:8794` and `:8795` without authentication. Another local user who
   binds the port first receives the routed requests.

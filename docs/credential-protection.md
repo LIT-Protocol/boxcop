@@ -229,25 +229,28 @@ additional acceptance work.
 ## Recorded VM acceptance (2026-12-16)
 
 [Machine-readable evidence](evidence/credential-protection-2026-12-16.json) records
-the signed and notarized build of commit `e256ca7` (build 1797453628) in the same
-VM (macOS 14.6.1, SIP enabled). It replaced the installed extension without a new
-approval. With protection active, `credential_acceptance.py --expected deny`
-passed 46 checks and skipped 3, with zero response failures and zero unresolved
-paths after 846 blocked actions.
+the signed and notarized build of commit `2e64c86` (build 1797458269) in the same
+VM (macOS 14.6.1, SIP enabled). With protection active,
+`credential_acceptance.py --expected deny` passed 45 checks and skipped 4, with
+zero response failures and zero unresolved paths; the run itself caused 288 blocked
+actions. Seen by hand and not in the report: the build replaced the installed
+extension without a new macOS approval.
 
 | What changed in December | What was checked, as a descendant of the signed Cursor executable | Result |
 | --- | --- | --- |
-| Copy and link events | `cp -c`, `mv`, `ln`, `cp`, and direct `clonefile` and `exchangedata` calls on a synthetic AWS SSO token each failed with "Operation not permitted", left the source in place and copied nothing. `mv` and `cp -cR` of the Google Cloud `legacy_credentials` folder failed the same way. The same commands on an ordinary file succeeded, and an unrelated process could link and rename the token. The service reported the blocks as `rename`, `link`, `clone`, `exchangedata` and `open`. | Pass |
+| Copy and link events | `cp -c`, `mv`, `ln`, `cp`, and direct `clonefile` and `exchangedata` calls on a synthetic AWS SSO token each failed with "Operation not permitted", left the source in place and copied nothing. `mv` and `cp -cR` of the Google Cloud `legacy_credentials` folder failed the same way. `cp -c`, `mv`, `ln`, `cp` and `clonefile` on an ordinary file succeeded (`exchangedata` is unsupported for an ordinary file on this file system, so it has no control), and an unrelated process could link and rename the token. The service reported the blocks as `rename`, `link`, `clone`, `exchangedata` and `open`. | Pass |
 | Wider credential list | Reads of synthetic `gh` `hosts.yml`, `.kube/config`, `.docker/config.json`, `.git-credentials` and an SSH key with an unconventional name were denied. | Pass |
 | Credential folder that is a link | A key inside `~/.gnupg/private-keys-v1.d`, made a link to another folder, was denied. | Pass |
 | `~/.npmrc` no longer denied | The agent could read `~/.npmrc`, and its `npm config get registry` and `npm config get script-shell` returned BoxCop's values. | Pass |
-| Per-executable exception | After **Allow for 5 minutes** on a block, the same Cursor process and a second Cursor process could read that file; `/bin/cat` and a different file stayed denied; the read was denied again 300 seconds later. | Pass, by hand |
+| Per-executable exception | After **Allow for 5 minutes** on a block, the same Cursor process and a second Cursor process could read that file; `/bin/cat` and a different file stayed denied; the read was allowed for 299.6 seconds and denied again after that. | Pass, by hand |
 | copyfile event | The raw `copyfile` system call returns `EINVAL` for any file on this macOS and file system, so the event was never produced. | Not shown |
 
-One defect was seen. The first approval after the build was installed showed "The
-extension did not answer." in the app although the exception took effect; a second
-approval was answered normally. The extension checks the app's signature before a
-change, and the app stops waiting after two seconds.
+One defect was seen, once. On an earlier build of this branch the same day
+(`e256ca7`), the first approval after install showed "The extension did not
+answer." in the app although the exception took effect; a second approval was
+answered normally, and so was the first approval on the build recorded here. The
+extension checks the app's signature before a change and the app stops waiting
+after two seconds, which is the likely cause; it was not confirmed.
 
 Still not covered: pause and resume, Full Disk Access revocation, upgrade races,
 sustained deadline stress, and any agent other than the synthetic Cursor probe.

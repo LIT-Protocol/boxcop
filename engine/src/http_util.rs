@@ -116,9 +116,14 @@ pub fn read_http_request<R: Read>(reader: &mut BufReader<R>) -> io::Result<Optio
         .filter(|s| !s.is_empty())
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Invalid request line"))?
         .to_string();
-    let version = parts.next().unwrap_or("HTTP/1.0").to_string();
+    let version = parts
+        .next()
+        .filter(|v| matches!(*v, "HTTP/1.0" | "HTTP/1.1"))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Invalid HTTP version"))?
+        .to_string();
 
     let mut headers = Vec::new();
+    let mut saw_terminator = false;
     for _ in 0..128 {
         let mut hline = String::new();
         let hn = read_bounded_line(reader, &mut hline, 16384)?;
@@ -127,16 +132,30 @@ pub fn read_http_request<R: Read>(reader: &mut BufReader<R>) -> io::Result<Optio
         }
         let htrimmed = hline.trim_end_matches(['\r', '\n']);
         if htrimmed.is_empty() {
+            saw_terminator = true;
             break;
         }
         if let Some((k, v)) = htrimmed.split_once(':') {
-            headers.push((k.trim().to_string(), v.trim().to_string()));
+            let name = k.trim();
+            if name.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Malformed header",
+                ));
+            }
+            headers.push((name.to_string(), v.trim().to_string()));
         } else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "Malformed header",
             ));
         }
+    }
+    if !saw_terminator {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Incomplete or oversized HTTP headers",
+        ));
     }
     Ok(Some(HttpRequest {
         method,

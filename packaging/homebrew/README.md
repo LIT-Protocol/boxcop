@@ -26,11 +26,13 @@ with `brew trust lit-protocol/tap`.)*
 ### Upgrade and uninstall
 
 - **In-app updates:** BoxCop includes Ed25519-signed Sparkle updates
-  (`auto_updates true`), so `brew upgrade` leaves in-app updates alone unless
-  `--greedy` is passed.
+  (`auto_updates true`), so `brew upgrade` skips BoxCop (Sparkle updates it
+  in-app) unless `--greedy` is passed.
 - **Uninstall (preserves user data):** Before uninstalling, open **BoxCop →
-  Settings → Remove BoxCop's integrations** so `~/.npmrc`, agent hooks, and the
-  macOS network filter are cleanly restored, then run:
+  Settings → Remove BoxCop's integrations** and wait until BoxCop reports
+  `You can now delete BoxCop.` so `~/.npmrc`, agent hooks, and the macOS
+  network filter are cleanly restored (keep BoxCop installed and retry if
+  removal reports an error). Then run:
   ```sh
   brew uninstall --cask boxcop
   ```
@@ -47,33 +49,46 @@ with `brew trust lit-protocol/tap`.)*
 
 ## Updating the cask for a new release
 
-After `.github/workflows/release.yml` publishes `v<VERSION>`, download its
-`SHA256SUMS` asset and regenerate `Casks/boxcop.rb`:
+After `.github/workflows/release.yml` publishes `v$VERSION`, download its
+`SHA256SUMS` asset into a private temporary directory and regenerate
+`Casks/boxcop.rb`:
 
 ```sh
-curl -fsSL "https://github.com/LIT-Protocol/boxcop/releases/download/v1.1.1/SHA256SUMS" -o /tmp/SHA256SUMS
-python3.12 packaging/homebrew/render_cask.py --version 1.1.1 --checksums /tmp/SHA256SUMS
+VERSION=1.1.2
+tmp="$(mktemp -d)"
+curl -fsSL "https://github.com/LIT-Protocol/boxcop/releases/download/v${VERSION}/SHA256SUMS" -o "$tmp/SHA256SUMS"
+curl -fsSL "https://github.com/LIT-Protocol/boxcop/releases/download/v${VERSION}/BoxCop-${VERSION}-arm64.dmg" -o "$tmp/BoxCop-${VERSION}-arm64.dmg"
+(cd "$tmp" && grep "  BoxCop-${VERSION}-arm64.dmg\$" SHA256SUMS | shasum -a 256 -c -)
+python3.12 packaging/homebrew/render_cask.py --version "$VERSION" --checksums "$tmp/SHA256SUMS"
+rm -rf "$tmp"
 ```
 
-Copy the updated `packaging/homebrew/Casks/boxcop.rb` to `Casks/boxcop.rb` in
-`LIT-Protocol/homebrew-tap` and push.
+Audit the rendered cask in a local tap before publishing, then copy
+`packaging/homebrew/Casks/boxcop.rb` to `Casks/boxcop.rb` in
+`LIT-Protocol/homebrew-tap`, push, and verify the published tap with
+`brew tap lit-protocol/tap && brew update && brew style lit-protocol/tap && brew audit --cask --strict --online lit-protocol/tap/boxcop && brew livecheck --cask lit-protocol/tap/boxcop`.
 
-## Verification notes (`v1.1.1`)
+## Verification notes (`v1.1.2`)
 
-Validated on Apple Silicon macOS (`arm64`) against tagged release `v1.1.1`
-(`BoxCop-1.1.1-arm64.dmg`, SHA-256
-`43c61bd7a505df273736fa7adda385085ba0893bf637ea10acd9ea9978989821`):
+Validated on Apple Silicon macOS (`arm64`) against non-prerelease GitHub
+release `v1.1.2` (`build-evidence.json` channel `beta`, matching
+`.github/workflows/release.yml`; `BoxCop-1.1.2-arm64.dmg`, SHA-256
+`cde00dd47da0ae694056f1abafaf72c64ba8ceb4aac6a4254091818cd4f4cd65`):
 
-- `brew style lit-protocol/tap`: 0 offenses
-- `brew audit --cask --strict --online lit-protocol/tap/boxcop`: passed
-  (downloaded, checksum-verified, and extracted `BoxCop-1.1.1-arm64.dmg`)
-- `brew livecheck --cask lit-protocol/tap/boxcop`: `boxcop: 1.1.1 ==> 1.1.1`
-- `brew info --cask lit-protocol/tap/boxcop`: `arm64 architecture ✔, macOS >= 14 ✔`
-- Extracted `BoxCop.app` verified with `codesign --verify --deep --strict`,
+- `brew style <local-tap>/Casks/boxcop.rb`: 0 offenses
+- `brew audit --cask --strict --online <local-tap>/boxcop`: passed
+  (downloaded, checksum-verified, and extracted `BoxCop-1.1.2-arm64.dmg`)
+- `brew livecheck --cask <local-tap>/boxcop`: `boxcop: 1.1.2 ==> 1.1.2`
+- `brew info --cask <local-tap>/boxcop`: `arm64 architecture ✔, macOS >= 14 ✔`
+- `BoxCop.app` inside the read-only mounted `BoxCop-1.1.2-arm64.dmg` verified
+  with `codesign --verify --deep --strict` (`valid on disk`,
+  `satisfies its Designated Requirement`),
   `spctl --assess --type execute -vv` (`source=Notarized Developer ID`),
   `BoxCop --check-updater-startup` (`UPDATER_STARTUP_PASS`), and
-  `BoxCop --status --json`.
+  `BoxCop --status --json` (read-only status probe against the running host instance).
 - Clean full-cycle `brew install` / GUI launch / `brew uninstall` (confirming
-  `~/Library/Application Support/BoxCop` persists across uninstall) should be
-  run on a clean Mac or disposable VM (`docs/vm-lab.md`) where BoxCop is not
-  already installed in `/Applications/BoxCop.app`.
+  `~/Library/Application Support/BoxCop` persists across uninstall) was not run
+  on this host because `BoxCop 1.1.2` is actively running in
+  `/Applications/BoxCop.app` and `uninstall quit: "local.sentinel.endpoint"`
+  would stop it; run that cycle on a clean Mac or disposable VM
+  (`docs/vm-lab.md`) where BoxCop is not already installed.

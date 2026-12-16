@@ -1,18 +1,19 @@
-//! Run one command contained: `--contain [--allow-host H]... -- <command> [args...]`.
+//! Run one command contained: `--contain [--allow-host H]... [--allow-write DIR]... -- <command> [args...]`.
 
 use crate::event_log::EventLog;
 use crate::fs_util::{home_dir, private_directory, random_hex};
 use crate::package_scripts::{
-    initiator, is_valid_host, realpath_best_effort, resolve_address, sandbox_available, sb_quote,
-    state_directory, with_resolved, ProxyGuard, ProxyServer, CONTAINMENT_LOG, ESCAPE_DENIALS,
-    SANDBOX,
+    append_device_write_allows, constant_time_eq, initiator, is_inside_project_metadata,
+    is_safe_write_root, is_valid_host, realpath_best_effort, resolve_address,
+    resolve_existing_or_ancestor, sandbox_available, sb_quote, state_directory, with_resolved,
+    ProxyDecision, ProxyGuard, ProxyServer, CONTAINMENT_LOG, ESCAPE_DENIALS, SANDBOX,
 };
 use rustix::process::{kill_process, Pid, Signal};
 use serde_json::{Map, Value};
 use signal_hook::consts::signal::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::flag::register_conditional_default;
 use signal_hook::iterator::{Handle as SignalHandle, Signals};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::net::SocketAddr;
@@ -75,7 +76,17 @@ pub const READ_DENIED_FOLDERS: &[&str] = &[
 ];
 
 pub fn run_profile(home: &Path, state: &Path, port: u16) -> String {
+    run_profile_with_writes(home, state, port, &[])
+}
+
+pub fn run_profile_with_writes(
+    home: &Path,
+    state: &Path,
+    port: u16,
+    allow_writes: &[PathBuf],
+) -> String {
     let home_real = realpath_best_effort(home);
+    let home_real_path = Path::new(&home_real);
     let state_real = realpath_best_effort(state);
     let pkg_dir = Path::new(&state_real)
         .parent()
@@ -88,21 +99,66 @@ pub fn run_profile(home: &Path, state: &Path, port: u16) -> String {
         "(deny network*)".to_string(),
         format!("(allow network-outbound (remote ip \"localhost:{port}\"))"),
         ESCAPE_DENIALS.to_string(),
-        "(deny file-write*".to_string(),
+        "(deny file-write*)".to_string(),
     ];
+    append_device_write_allows(&mut lines);
+    let mut allowed: BTreeSet<String> = BTreeSet::new();
+    for raw in allow_writes {
+        if let Some(resolved) = resolve_existing_or_ancestor(raw) {
+            if is_safe_write_root(&resolved, home_real_path) {
+                allowed.insert(resolved.to_string_lossy().into_owned());
+            }
+        }
+    }
+    if !allowed.is_empty() {
+        lines.push("(allow file-write*".to_string());
+        for path in &allowed {
+            lines.push(format!("  (subpath {})", sb_quote(path)));
+        }
+        lines.push(")".to_string());
+    }
+    let allowed_paths: Vec<&Path> = allowed.iter().map(Path::new).collect();
+    let mut pinned_ancestors: BTreeSet<String> = BTreeSet::new();
+    let mut record_ancestors = |target: &str| {
+        let mut cur = Path::new(target).parent();
+        while let Some(parent) = cur {
+            if allowed_paths.iter().any(|root| parent.starts_with(root)) {
+                pinned_ancestors.insert(parent.to_string_lossy().into_owned());
+            } else {
+                break;
+            }
+            cur = parent.parent();
+        }
+    };
+    lines.push("(deny file-write*".to_string());
     for name in WRITE_DENIED_FILES {
         for path in with_resolved(format!("{home_real}/{name}")) {
+            record_ancestors(&path);
             lines.push(format!("  (literal {})", sb_quote(&path)));
         }
     }
     for name in WRITE_DENIED_FOLDERS {
         for path in with_resolved(format!("{home_real}/{name}")) {
+            record_ancestors(&path);
             lines.push(format!("  (subpath {})", sb_quote(&path)));
         }
     }
-    lines.push(format!("  (subpath {})", sb_quote(&state_real)));
-    lines.push(format!("  (subpath {})", sb_quote(&pkg_dir)));
+    for folder in [state_real, pkg_dir] {
+        for path in with_resolved(folder) {
+            record_ancestors(&path);
+            lines.push(format!("  (subpath {})", sb_quote(&path)));
+        }
+    }
     lines.push(")".to_string());
+    // Prevent renaming an ancestor directory inside an allowed root to move a symlinked
+    // denied target (such as a dotfiles repo) out from under its literal deny rule.
+    if !pinned_ancestors.is_empty() {
+        lines.push("(deny file-write-unlink file-write-create".to_string());
+        for anc in pinned_ancestors {
+            lines.push(format!("  (literal {})", sb_quote(&anc)));
+        }
+        lines.push(")".to_string());
+    }
     lines.push("(deny file-read*".to_string());
     for name in READ_DENIED_FILES {
         for path in with_resolved(format!("{home_real}/{name}")) {
@@ -184,11 +240,16 @@ impl ProxyGuard for RunGuard {
         "BoxCop blocked this destination for a contained run. Allow the host for this run if it is expected."
     }
 
-    fn decide(&self, token: Option<&str>, host_raw: &str, port: u16) -> bool {
+    fn check_request(&self, token: Option<&str>, host_raw: &str, port: u16) -> ProxyDecision {
+        let token_ok = token.is_some_and(|t| {
+            t.len() == self.token.len() && constant_time_eq(t.as_bytes(), self.token.as_bytes())
+        });
+        if !token_ok {
+            return ProxyDecision::Unauthenticated;
+        }
         let host = host_raw.to_ascii_lowercase();
         let host = host.trim_end_matches('.');
-        let allowed = token == Some(self.token.as_str())
-            && is_valid_host(host)
+        let allowed = is_valid_host(host)
             && (self.allowed.contains(&(host.to_string(), Some(port)))
                 || (matches!(port, 80 | 443) && self.allowed.contains(&(host.to_string(), None))));
         if !allowed {
@@ -219,7 +280,15 @@ impl ProxyGuard for RunGuard {
                 log.append(entry, Some(&repeat_key));
             }
         }
-        allowed
+        if allowed {
+            ProxyDecision::Allow
+        } else {
+            ProxyDecision::Denied
+        }
+    }
+
+    fn decide(&self, token: Option<&str>, host_raw: &str, port: u16) -> bool {
+        self.check_request(token, host_raw, port) == ProxyDecision::Allow
     }
 
     fn resolve(&self, host: &str, port: u16) -> io::Result<SocketAddr> {
@@ -294,6 +363,20 @@ impl Drop for SignalForwarder {
     }
 }
 
+fn validate_explicit_writes(paths: &[PathBuf], home_real: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut resolved_list = Vec::with_capacity(paths.len());
+    for explicit in paths {
+        let Some(resolved) = resolve_existing_or_ancestor(explicit) else {
+            return Err("Allowed write paths must be absolute without '..' segments".into());
+        };
+        if !is_safe_write_root(&resolved, home_real) {
+            return Err("Refusing to allow writes to a broad system, temp, or home root".into());
+        }
+        resolved_list.push(resolved);
+    }
+    Ok(resolved_list)
+}
+
 #[derive(Default)]
 pub struct RunOptions<'a> {
     pub home: Option<&'a Path>,
@@ -301,6 +384,7 @@ pub struct RunOptions<'a> {
     pub allow_private: bool,
     pub env: Option<HashMap<String, String>>,
     pub cwd: Option<&'a Path>,
+    pub allow_writes: Vec<PathBuf>,
 }
 
 pub fn run(
@@ -316,6 +400,8 @@ pub fn run(
         .map(|h| parse_host(h))
         .collect::<Result<_, _>>()?;
     let home = opts.home.map(PathBuf::from).unwrap_or_else(home_dir);
+    let home_real = PathBuf::from(realpath_best_effort(&home));
+    let mut allow_writes = validate_explicit_writes(&opts.allow_writes, &home_real)?;
     let directory = opts
         .directory
         .map(PathBuf::from)
@@ -341,15 +427,55 @@ pub fn run(
     let proxy = ProxyServer::start(guard.clone(), 0).map_err(|e| e.to_string())?;
     let port = proxy.port;
 
+    let mut env: HashMap<String, String> = opts.env.unwrap_or_else(|| std::env::vars().collect());
+    let cwd_resolved = opts
+        .cwd
+        .map(PathBuf::from)
+        .or_else(|| std::env::current_dir().ok())
+        .and_then(|cwd| resolve_existing_or_ancestor(&cwd))
+        .filter(|resolved| is_safe_write_root(resolved, &home_real));
+    if let Some(ref resolved) = cwd_resolved {
+        allow_writes.push(resolved.clone());
+    }
+    let cache_candidate = env
+        .get("npm_config_cache")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".npm"));
+    if let Some(resolved) = resolve_existing_or_ancestor(&cache_candidate) {
+        let widens_cwd = cwd_resolved
+            .as_ref()
+            .is_some_and(|cwd| cwd != &resolved && cwd.starts_with(&resolved));
+        if is_safe_write_root(&resolved, &home_real)
+            && !is_inside_project_metadata(&resolved)
+            && !widens_cwd
+        {
+            allow_writes.push(resolved);
+        }
+    }
+
     let temp_dir = Builder::new()
         .prefix("boxcop-contain-")
         .tempdir()
         .map_err(|e| e.to_string())?;
+    let run_tmp = temp_dir.path().join("tmp");
+    fs::create_dir(&run_tmp).map_err(|e| e.to_string())?;
+    let run_tmp_real = resolve_existing_or_ancestor(&run_tmp).unwrap_or(run_tmp);
+    if is_safe_write_root(&run_tmp_real, &home_real) {
+        let run_tmp_str = run_tmp_real.to_string_lossy().into_owned();
+        for key in ["TMPDIR", "TMP", "TEMP"] {
+            env.insert(key.to_string(), run_tmp_str.clone());
+        }
+        allow_writes.push(run_tmp_real);
+    }
     let profile_path = temp_dir.path().join("profile.sb");
-    fs::write(&profile_path, run_profile(&home, &directory, port)).map_err(|e| e.to_string())?;
+    fs::write(
+        &profile_path,
+        run_profile_with_writes(&home, &directory, port, &allow_writes),
+    )
+    .map_err(|e| e.to_string())?;
 
     let address = format!("http://boxcop:{}@127.0.0.1:{port}", guard.token);
-    let mut env: HashMap<String, String> = opts.env.unwrap_or_else(|| std::env::vars().collect());
     for key in ["NO_PROXY", "no_proxy", "npm_config_noproxy"] {
         env.remove(key);
     }
@@ -400,13 +526,21 @@ pub fn run(
 
 pub fn main_args(arguments: &[String]) -> i32 {
     let mut hosts = Vec::new();
+    let mut allow_writes = Vec::new();
     let mut index = 0;
     while index < arguments.len() && arguments[index] != "--" {
-        if arguments[index] != "--allow-host" || index + 1 >= arguments.len() {
+        if index + 1 >= arguments.len() {
             break;
         }
-        hosts.push(arguments[index + 1].clone());
-        index += 2;
+        if arguments[index] == "--allow-host" {
+            hosts.push(arguments[index + 1].clone());
+            index += 2;
+        } else if arguments[index] == "--allow-write" {
+            allow_writes.push(PathBuf::from(&arguments[index + 1]));
+            index += 2;
+        } else {
+            break;
+        }
     }
     let command = if index < arguments.len() && arguments[index] == "--" {
         &arguments[index + 1..]
@@ -414,7 +548,7 @@ pub fn main_args(arguments: &[String]) -> i32 {
         &[]
     };
     if command.is_empty() {
-        eprintln!("Usage: --contain [--allow-host HOST[:PORT]]... -- COMMAND [ARGUMENTS...]");
+        eprintln!("Usage: --contain [--allow-host HOST[:PORT]]... [--allow-write DIR]... -- COMMAND [ARGUMENTS...]");
         return 2;
     }
     for value in &hosts {
@@ -423,7 +557,19 @@ pub fn main_args(arguments: &[String]) -> i32 {
             return 2;
         }
     }
-    match run(command, &hosts, RunOptions::default()) {
+    let home_real = PathBuf::from(realpath_best_effort(&home_dir()));
+    if let Err(err) = validate_explicit_writes(&allow_writes, &home_real) {
+        eprintln!("{err}");
+        return 2;
+    }
+    match run(
+        command,
+        &hosts,
+        RunOptions {
+            allow_writes,
+            ..Default::default()
+        },
+    ) {
         Ok(code) => code,
         Err(err) => {
             eprintln!("{err}");

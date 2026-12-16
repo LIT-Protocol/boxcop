@@ -47,4 +47,67 @@ final class CredentialProtectionPolicyTests: XCTestCase {
         let invalid = CredentialProtectionPolicy(homeDirectories: ["/", "", "Users/alice", "/Users/alice/.."])
         XCTAssertEqual(invalid.evaluate(path: "/.netrc", reads: true, scope: .installer), .allow)
     }
+
+    func testAncestorDirectoriesBlockedOnlyForFileOperations() {
+        let ancestors = [
+            "/",
+            "/Users",
+            "/Users/alice",
+            "/Users/alice/.aws",
+            "/Users/alice/.aws/sso",
+            "/Users/alice/.aws/sso/cache",
+            "/Users/alice/.ssh",
+            "/Users/alice/.config",
+            "/Users/alice/.config/gcloud",
+        ]
+        for path in ancestors {
+            XCTAssertEqual(policy.evaluate(path: path, reads: true, scope: .agent), .allow,
+                           "AUTH_OPEN must keep allowing directory open on \(path)")
+            guard case .deny = policy.evaluate(path: path, reads: true, scope: .agent, includeAncestors: true) else {
+                XCTFail("Expected file-operation denial for ancestor \(path)")
+                continue
+            }
+        }
+        for unrelated in ["/Users/alice/.aws2", "/Users/alice/.config/git", "/Users/alice/.ssh-backup",
+                          "/Users/alice2", "/Users/alice/.ssh/known_hosts", "/Users/alice/project"] {
+            XCTAssertEqual(policy.evaluate(path: unrelated, reads: true, scope: .agent, includeAncestors: true), .allow,
+                           "Unexpected denial for \(unrelated)")
+        }
+    }
+
+    func testCredentialBlockEventDecodesLegacyPayloadAndFormatsActionVerb() throws {
+        let legacy = #"{"id":"11111111-1111-1111-1111-111111111111","date":0,"process":"/bin/cat","credential":"AWS credentials"}"#
+        let decoded = try JSONDecoder().decode(CredentialBlockEvent.self, from: Data(legacy.utf8))
+        XCTAssertNil(decoded.operation)
+        XCTAssertNil(decoded.allowable)
+        XCTAssertTrue(decoded.canAllowTemporarily)
+        XCTAssertEqual(decoded.actionVerb, "reading")
+
+        XCTAssertFalse(CredentialBlockEvent(process: "/bin/cp", credential: "AWS credentials", operation: "clone").canAllowTemporarily)
+        XCTAssertFalse(CredentialBlockEvent(process: "/bin/mv", credential: "AWS credential folder", operation: "rename", allowable: false).canAllowTemporarily)
+        XCTAssertTrue(CredentialBlockEvent(process: "/bin/cat", credential: "AWS credentials", operation: "open", allowable: true).canAllowTemporarily)
+
+        var exceptions = CredentialExceptions()
+        let id = UUID()
+        let openAccess = CredentialExceptions.Access(process: Data([1]), device: 7, inode: 9, operation: "open")
+        let cloneAccess = CredentialExceptions.Access(process: Data([1]), device: 7, inode: 9, operation: "clone")
+        exceptions.record(id, access: openAccess)
+        XCTAssertTrue(exceptions.approve(id))
+        XCTAssertTrue(exceptions.allows(openAccess))
+        XCTAssertFalse(exceptions.allows(cloneAccess))
+
+        let expected: [(String?, String)] = [
+            (nil, "reading"),
+            ("open", "reading"),
+            ("clone", "cloning"),
+            ("rename", "renaming"),
+            ("link", "linking"),
+            ("copyfile", "copying"),
+            ("exchangedata", "exchanging"),
+            ("future_op", "accessing"),
+        ]
+        for (op, verb) in expected {
+            XCTAssertEqual(CredentialBlockEvent(process: "/bin/cp", credential: "SSH private key", operation: op).actionVerb, verb)
+        }
+    }
 }

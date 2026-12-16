@@ -123,6 +123,37 @@ The workflow is manual only. It:
 
 Tags and releases are never overwritten, and versions must increase.
 
+### Update the Homebrew cask
+
+After `v$VERSION` is published, update the checked-in cask using the release's
+`SHA256SUMS` asset in a private temporary directory, verify the DMG digest, and
+publish the updated cask to `LIT-Protocol/homebrew-tap`:
+
+```sh
+VERSION=1.1.2
+tmp="$(mktemp -d)"
+curl -fsSL "https://github.com/LIT-Protocol/boxcop/releases/download/v${VERSION}/SHA256SUMS" -o "$tmp/SHA256SUMS"
+curl -fsSL "https://github.com/LIT-Protocol/boxcop/releases/download/v${VERSION}/BoxCop-${VERSION}-arm64.dmg" -o "$tmp/BoxCop-${VERSION}-arm64.dmg"
+(cd "$tmp" && grep "  BoxCop-${VERSION}-arm64.dmg\$" SHA256SUMS | shasum -a 256 -c -)
+python3.12 packaging/homebrew/render_cask.py --version "$VERSION" --checksums "$tmp/SHA256SUMS"
+rm -rf "$tmp"
+```
+
+Run `brew style` and `brew audit --cask --strict --online` against the
+candidate in a local tap before pushing. Then copy
+`packaging/homebrew/Casks/boxcop.rb` to `Casks/boxcop.rb` in
+`LIT-Protocol/homebrew-tap`, push, and verify the published tap:
+
+```sh
+brew tap lit-protocol/tap
+brew update
+brew style lit-protocol/tap
+brew audit --cask --strict --online lit-protocol/tap/boxcop
+brew livecheck --cask lit-protocol/tap/boxcop
+```
+
+See [packaging/homebrew/README.md](../packaging/homebrew/README.md).
+
 ### Required secrets
 
 Settings → Secrets and variables → Actions → Secrets:

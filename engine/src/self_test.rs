@@ -18,8 +18,6 @@ use crate::store::Store;
 use ed25519_dalek::SigningKey;
 use rand::{rngs::SysRng, TryRng};
 use serde_json::{json, Value};
-use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -224,29 +222,6 @@ pub fn registry_listening(port: u16) -> bool {
         .is_some_and(|o| o.contains_key("unknown_policy") && o.contains_key("blocked_requests"))
 }
 
-pub fn scripts_listening(port: u16) -> bool {
-    let addr: SocketAddr = ([127, 0, 0, 1], port).into();
-    let Ok(mut conn) = TcpStream::connect_timeout(&addr, Duration::from_secs(2)) else {
-        return false;
-    };
-    let _ = conn.set_read_timeout(Some(Duration::from_secs(2)));
-    let _ = conn.set_write_timeout(Some(Duration::from_secs(2)));
-    if conn.write_all(b"GET / HTTP/1.0\r\n\r\n").is_err() {
-        return false;
-    }
-    let mut data = Vec::new();
-    let mut buf = [0u8; 4096];
-    while data.len() < 4096 {
-        match conn.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => data.extend_from_slice(&buf[..n]),
-            Err(_) => break,
-        }
-    }
-    data.windows(b"BOXCOP_INSTALL_SCRIPT_NETWORK".len())
-        .any(|w| w == b"BOXCOP_INSTALL_SCRIPT_NETWORK")
-}
-
 pub fn protection_status_value(
     arguments: &[String],
     home: Option<&Path>,
@@ -260,9 +235,8 @@ pub fn protection_status_value(
         return Err(2);
     }
     let home_path = home.map(PathBuf::from).unwrap_or_else(home_dir);
-    let shell = Path::new(&arguments[1])
-        .join("script-protection")
-        .join("boxcop-script-shell");
+    let script_dir = Path::new(&arguments[1]).join("script-protection");
+    let shell = script_dir.join("boxcop-script-shell");
     let configured = bundled_channel().ok().flatten().is_some();
     let package_routed = package_routing::status(&home_path)
         .map(|s| s.managed)
@@ -270,6 +244,10 @@ pub fn protection_status_value(
     let scripts_routed = package_scripts::routing_status(&home_path, &shell)
         .map(|(managed, _)| managed)
         .unwrap_or(true);
+    let scripts_up = match script_port {
+        Some(port) => package_scripts::verify_script_endpoint_on(&script_dir, port),
+        None => package_scripts::verify_script_endpoint(&script_dir),
+    };
     Ok(json!({
         "schema": "boxcop.protection-status.v1",
         "package": {
@@ -279,7 +257,7 @@ pub fn protection_status_value(
         },
         "scripts": {
             "routed": scripts_routed,
-            "listening": scripts_listening(script_port.unwrap_or(package_scripts::PORT)),
+            "listening": scripts_up,
         },
     }))
 }

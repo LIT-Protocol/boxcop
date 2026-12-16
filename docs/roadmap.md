@@ -10,9 +10,10 @@ broader ecosystem coverage, then optional team workflows.
 
 ## Steps
 
-1. **Harden containment and generalize it.** Switch the `sandbox-exec` profile
-   from default-allow to a write allowlist (package directory, cache, temp), and
-   extend automatic containment beyond npm install scripts to pnpm, Yarn, Bun,
+1. **Harden containment and generalize it.** Now that both npm install scripts
+   and `--contain` use a default-deny write allowlist (package or working
+   directory, npm cache, isolated per-run temp), add read restrictions for
+   install scripts and extend automatic containment beyond npm install scripts to pnpm, Yarn, Bun,
    Python installers, agent-written scripts, downloaded executables, and MCP
    servers. Use sandbox-runtime and nono as the reference for scope.
 2. **Finish the install gate.** Minimum release age (cooldown window for new
@@ -20,9 +21,9 @@ broader ecosystem coverage, then optional team workflows.
    conditional HTTP requests (`ETag`) for feed refreshes, two-source
    corroboration / top-package safeguards, wider skill checks, and local
    discovery of MCP servers.
-3. **Expand Endpoint Security coverage.** Subscribe to `AUTH_CLONE`,
-   `AUTH_RENAME`, `AUTH_LINK`, `AUTH_EXCHANGEDATA`, and `AUTH_COPYFILE`
-   alongside `AUTH_OPEN`; mute uninteresting system paths/processes; add
+3. **Expand Endpoint Security coverage.** Re-run signed VM acceptance for the
+   `AUTH_CLONE`, `AUTH_RENAME`, `AUTH_LINK`, `AUTH_EXCHANGEDATA`, and
+   `AUTH_COPYFILE` handlers added alongside `AUTH_OPEN`; mute uninteresting system paths/processes; add
    execution and persistence protection (`AUTH_EXEC`, shell profiles,
    `LaunchAgents`); improve temporary exceptions so retried short-lived commands
    (`git`, `ssh`) do not immediately re-block; validate live interactive
@@ -33,8 +34,11 @@ broader ecosystem coverage, then optional team workflows.
 5. **Broaden machine health.** General OSV vulnerability matching alongside
    reviewed advisories, embedded Electron/Chromium/Tauri runtime checks, and a
    local plaintext-secret scan.
-6. **Local hardening & publisher integrity.** Replace fixed unauthenticated
-   localhost ports (`8794`/`8795`) with authenticated or ephemeral bindings, and
+6. **Local hardening & publisher integrity.** Replace the remaining fixed
+   unauthenticated localhost port (`8794`, the install gate; the containment
+   proxy now uses an ephemeral port with Unix-socket discovery, HMAC-SHA256
+   service identity, and mandatory per-run tokens — see
+   [local-service-discovery.md](local-service-discovery.md)) and
    hash-chain unsigned publisher cache state on `package-feed-v2` against the
    last signed feed.
 7. **Optional team workflows**, if enough individual users and teams ask for it:

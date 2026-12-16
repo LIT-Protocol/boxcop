@@ -92,9 +92,16 @@ connect only to allowed destinations.
 
 **How.** npm's `script-shell` setting points at a BoxCop wrapper. The wrapper
 re-executes dependency install scripts under `sandbox-exec` with a profile that
-denies all network access except BoxCop's loopback listeners, and denies writes to
-shell startup files, `~/.npmrc` and LaunchAgents. A local proxy on
-`127.0.0.1:8795` allows a destination only if it is on the built-in list or
+denies all network access except BoxCop's loopback listeners, and denies all
+filesystem writes except an allowlist (the active package directory, npm cache,
+an isolated per-run `TMPDIR`, and standard `/dev/*` devices) with a trailing deny
+on shell startup files, `~/.npmrc`, `~/.gitconfig`, `~/.ssh`, agent configs,
+LaunchAgents, and BoxCop's state folders. An ephemeral loopback proxy
+(bound on `127.0.0.1` with `:0`, discovered over an owner-only Unix socket and verified via a
+port-bound HMAC-SHA256 challenge-response; see
+[local-service-discovery.md](local-service-discovery.md)) requires a valid
+per-run token for every request and allows a destination only if it is on the
+built-in list or
 allowed by the user for that package. Refused connections are recorded with the
 package name and the agent that started the install. The engine's `--contain`
 mode applies the same sandbox and proxy to one command given on the command line.
@@ -105,9 +112,9 @@ mode applies the same sandbox and proxy to one command given on the command line
 | Contained single command | `engine/src/containment.rs` |
 | Docs | [install-script-protection.md](install-script-protection.md) |
 
-**Limits.** Automatic containment covers npm install scripts only. It limits
-outbound connections and a few write paths; a contained script can still read
-files and can misuse a host that is allowed. It applies at install time, so code
+**Limits.** Automatic containment covers npm install scripts only. It restricts
+outbound connections and enforces a default-deny write allowlist; a contained
+script can still read files, shares the npm cache, and can misuse a host that is allowed. It applies at install time, so code
 a package leaves behind runs normally later. `sandbox-exec` is deprecated by
 Apple. Not yet exercised in a signed, installed build at scale.
 
@@ -187,10 +194,11 @@ whose patterns are shared with outbound secret detection.
 
 **What it does.** Optionally blocks four recognized signed AI coding agent
 binaries (Claude Desktop, Claude Code, Codex CLI, and Cursor) and their tracked
-descendants from reading common local credential files.
+descendants from reading, copying, cloning, linking, renaming, or exchanging common local credential files.
 
 **How.** Built into the same Developer ID signed system extension using Apple's
-Endpoint Security framework (`ES_EVENT_TYPE_AUTH_OPEN`). Agent identity is
+Endpoint Security framework (`AUTH_OPEN`, `AUTH_CLONE`, `AUTH_RENAME`,
+`AUTH_LINK`, `AUTH_COPYFILE`, and `AUTH_EXCHANGEDATA`). Agent identity is
 matched against kernel-supplied Team ID and signing identifier (never paths or
 process names), and tracked across `fork`/`exec`/`exit` via full audit tokens.
 A metadata-only file-identity index catches existing symlinks and hard links by
@@ -207,9 +215,9 @@ incarnation and file.
 
 **Limits.** Off by default under Protections (not in onboarding, Overview,
 Events, or `BoxCop --status`); requires the signed release build, Full Disk
-Access for **BoxCop Network Filter**, and an agent restart. Hooks `AUTH_OPEN`
-only (does not intercept `clonefile`/`rename`/`link`/`copyfile`, environment
-variables, Keychain or `ssh-agent` APIs, or inherited file descriptors). Uses
+Access for **BoxCop Network Filter**, and an agent restart. Does not intercept
+environment variables, Keychain or `ssh-agent` APIs, or inherited file
+descriptors. Uses
 an unmuted serial ES callback across system file opens, temporary 5-minute
 exceptions do not carry across retried short-lived commands (`git`, `ssh`),
 blocking `~/.npmrc` can conflict with agent-run npm commands, and signed VM

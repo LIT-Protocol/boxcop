@@ -127,7 +127,7 @@
         <p>Read-only metadata inventory of <code>/Applications</code>, Homebrew, Python, npm, and version managers (never executes inspected binaries) with hand-reviewed findings and guided Homebrew/Pillow updates.</p>
       </li>
     </ol>
-    <p class="note"><b>Experimental (off by default):</b> Signed builds also include an opt-in <b>Credential protection</b> toggle under Protections using Apple Endpoint Security (<code>AUTH_OPEN</code>) to deny read opens of common SSH, AWS, gcloud, and registry credential files by signed Claude, Codex, and Cursor processes. It requires Full Disk Access and an agent restart, and has important limits listed below.</p>
+    <p class="note"><b>Experimental (off by default):</b> Signed builds also include an opt-in <b>Credential protection</b> toggle under Protections using Apple Endpoint Security (<code>AUTH_OPEN</code> plus <code>AUTH_CLONE</code>/<code>AUTH_RENAME</code>/<code>AUTH_LINK</code>/<code>AUTH_COPYFILE</code>/<code>AUTH_EXCHANGEDATA</code>) to deny reads, copies, links, and renames of common SSH, AWS, gcloud, and registry credential files by signed Claude, Codex, and Cursor processes. It requires Full Disk Access and an agent restart, and has important limits listed below.</p>
   </div>
 </section>
 
@@ -168,8 +168,8 @@
           </tr>
           <tr>
             <th scope="row">2. Containment</th>
-            <td data-label="Built today">npm dependency install scripts run under <code>sandbox-exec</code> with a loopback allowlist proxy (TLS SNI + HTTP Host verification) and persistence-path write denials. One-off CLI mode via <code>boxcop-engine --contain</code>.</td>
-            <td data-label="Current limits">Automatic containment covers npm install scripts at install time only (not pnpm, Yarn, Bun, Python, or MCP servers yet). Default-allow filesystem profile; relies on Apple's deprecated <code>sandbox-exec</code>.</td>
+            <td data-label="Built today">npm dependency install scripts run under <code>sandbox-exec</code> with a loopback allowlist proxy (TLS SNI + HTTP Host verification) and a default-deny write allowlist (package directory, npm cache, isolated per-run <code>TMPDIR</code>, plus trailing persistence denies). One-off CLI mode via <code>boxcop-engine --contain</code>.</td>
+            <td data-label="Current limits">Automatic containment covers npm install scripts at install time only (not pnpm, Yarn, Bun, Python, or MCP servers yet). Reads remain allowed for install scripts (use <code>--contain</code> to deny credential reads), and strict write scoping can affect packages writing outside their folder or to <code>~/Library/Caches/</code>; relies on Apple's deprecated <code>sandbox-exec</code>.</td>
           </tr>
           <tr>
             <th scope="row">3. Outbound control</th>
@@ -183,8 +183,8 @@
           </tr>
           <tr>
             <th scope="row">Credential protection <span class="badge-beta">Experimental</span></th>
-            <td data-label="Built today">Off-by-default Endpoint Security (<code>AUTH_OPEN</code>) toggle under Protections in signed builds, denying reads of conventional SSH/AWS/gcloud/registry credential files by four signed binaries (Claude Desktop, Claude Code, Codex CLI, Cursor) and tracked descendants.</td>
-            <td data-label="Current limits">Requires Full Disk Access and agent restart; not in onboarding, Overview, Events, or <code>--status</code>. Hooks <code>AUTH_OPEN</code> only (no <code>clonefile</code>/<code>rename</code>/<code>link</code>, env vars, Keychain/<code>ssh-agent</code>, or inherited FDs), unmuted serial callback, 5-minute exceptions do not carry across retried CLI commands, and only VM-tested once against a synthetic Cursor probe.</td>
+            <td data-label="Built today">Off-by-default Endpoint Security (<code>AUTH_OPEN</code> plus <code>AUTH_CLONE</code>/<code>AUTH_RENAME</code>/<code>AUTH_LINK</code>/<code>AUTH_COPYFILE</code>/<code>AUTH_EXCHANGEDATA</code>) toggle under Protections in signed builds, denying reads, copies, links, and renames of conventional SSH/AWS/gcloud/registry credential files by four signed binaries (Claude Desktop, Claude Code, Codex CLI, Cursor) and tracked descendants.</td>
+            <td data-label="Current limits">Requires Full Disk Access and agent restart; not in onboarding, Overview, Events, or <code>--status</code>. Does not intercept env vars, Keychain/<code>ssh-agent</code>, or inherited FDs; unmuted serial callback; 5-minute exceptions do not carry across retried CLI commands; and live VM acceptance has only been run once against a synthetic Cursor probe for <code>AUTH_OPEN</code> (added copy/link/rename events are unit-tested only).</td>
           </tr>
         </tbody>
       </table>

@@ -16,7 +16,7 @@ event format the app shows, and the files BoxCop writes.
 | `--package-setup status\|disable` | Reports or removes package routing without the app. |
 | `--software-inventory [--cache] [--root PATH]` | Scans installed software and prints the inventory. |
 | `--software-remediation prepare\|apply` | Prepares or applies a guided update. |
-| `--contain [--allow-host HOST[:PORT]]... -- COMMAND` | Runs one command contained. |
+| `--contain [--allow-host HOST[:PORT]]... [--allow-write DIR]... -- COMMAND` | Runs one command contained. |
 
 `--self-test` output:
 

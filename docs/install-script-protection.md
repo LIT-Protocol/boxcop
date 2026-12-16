@@ -26,28 +26,64 @@ interception, so it also works in a limited-development build.
    the project's own scripts) is passed straight to `/bin/sh`.
 3. **Containment.** A contained script is re-executed under `sandbox-exec` with
    a profile that denies all network access except BoxCop's two loopback
-   listeners. The kernel applies the profile to every descendant, including
+   listeners, denies `lsopen` and Apple Events, and denies all filesystem writes
+   (`(deny file-write*)`) except an explicit allowlist passed per run via
+   `sandbox-exec -D`:
+   - the active package directory (`$PWD`, resolved and verified to stay inside
+     `node_modules/<pkg>` or `npm_config_cache`, rejecting symlinks that resolve
+     elsewhere, `/` and system roots, and `$HOME` or its ancestors),
+   - npm's cache directory (`$npm_config_cache`, defaulting to `~/.npm`, rejected
+     if it overlaps `node_modules`, `.git`, or an ancestor of the active
+     `node_modules` package), excluding `<cache>/_npx` (which is explicitly
+     denied so install scripts cannot tamper with cached `npx` binaries),
+   - a private, per-run temporary directory (`mktemp -d`) bound to `TMPDIR`,
+     `TMP`, and `TEMP` and removed when the script exits or receives
+     `SIGINT`/`SIGTERM`/`SIGHUP` (which the wrapper forwards to the sandboxed
+     child; `SIGKILL` cannot run cleanup traps and may leave an empty
+     `boxcop-script.*` directory behind), and
+   - standard character devices (`/dev/null`, `/dev/zero`, `/dev/random`,
+     `/dev/urandom`, `/dev/tty`, `/dev/dtracehelper`, `/dev/fd/*`, `/dev/ttys*`).
+   The kernel applies the profile to every descendant, including
    detached processes that outlive npm, and a process cannot remove it.
-4. **Approved destinations.** The wrapper sets the standard proxy variables to
-   BoxCop's loopback proxy (`127.0.0.1:8795`). The proxy allows a destination
+4. **Approved destinations.** The wrapper discovers BoxCop's ephemeral loopback
+   proxy port (bound on `127.0.0.1` with `:0`) over `control.sock`, verifies its per-start
+   HMAC-SHA256 identity proof on `/_boxcop/identity` before exporting any proxy
+   credentials or passing `-D PROXY_PORT=` into `sandbox-exec`, and then sets
+   the standard proxy variables. The proxy requires a valid, unexpired per-run
+   token on every request (including default hosts) and allows a destination
    only if it is on the built-in list for all packages (`registry.npmjs.org`,
    `nodejs.org`), on the built-in list for that package, or approved by the user
    for that package. Otherwise it refuses and records the attempt. It never
    connects to loopback, private or link-local addresses. For HTTPS it reads the
    unencrypted TLS server name and closes the tunnel unless it equals the
    approved host; plain HTTP requests are sent with the approved host as `Host`.
-5. **Verified context.** Before sandboxing, the wrapper registers the run with
-   the engine over a Unix socket that the sandbox cannot reach, and receives a
-   random token that it places in the proxy URL. The package name, version and
-   event come from npm before the script has run, so a script cannot claim
-   another package's approvals. The coding agent label (Claude Code, Codex,
-   Cursor) is read from the live process ancestry at that moment and is used for
-   display only.
+5. **Verified context and service identity.** Before sandboxing, the wrapper
+   checks `lstat` ownership and mode on the `script-protection` directory
+   (`0700`) and `control.sock` (`0600`), sends a fresh 128-bit random nonce over
+   that Unix socket (which verifies the caller's UID via `LOCAL_PEERCRED`), and
+   receives the active ephemeral port, a random per-run token, and a port-bound
+   HMAC-SHA256 proof derived from the engine's in-memory per-start key. If
+   `control.sock` is absent or untrusted, or the proxy fails the proof check,
+   the wrapper discards the token, unsets all proxy variables (including
+   `NO_PROXY`), and leaves `PROXY_PORT` empty so the script runs with all
+   network access denied — including `127.0.0.1:8794` (fail closed). Note that
+   when discovery succeeds, `localhost:8794` remains permitted for the install
+   gate until its follow-up lands, and installs run as `root` (`sudo npm`) fail
+   closed because `control.sock` requires an exact UID match.
+   The package name, version and event come from npm before the script has run,
+   so a script cannot claim another package's approvals. The coding agent label
+   (Claude Code, Codex, Cursor) is read from the live process ancestry at that
+   moment and is used for display only. See
+   [local-service-discovery.md](local-service-discovery.md) for the full
+   protocol and lifecycle details.
 
-The profile also denies writes to `~/.npmrc`, shell startup files,
-`~/Library/LaunchAgents` and BoxCop's own script-protection folder, so a
-contained script cannot turn the protection off or schedule itself to run later
-through those paths.
+As defense in depth, a trailing `(deny file-write* ...)` block also denies writes
+to `~/.npmrc`, `~/.gitconfig`, shell startup files, `~/.ssh`, coding-agent
+configuration folders, `~/Library/LaunchAgents`, and BoxCop's own
+`script-protection` and `package-protection` folders (including resolved symlink
+targets), so even an overlapping or misconfigured cache path cannot modify them.
+Unrelated sibling packages in `node_modules`, `.git/hooks`, the consuming
+project's files, and directories outside the allowlist are not writable.
 
 ## What the developer sees
 
@@ -74,10 +110,11 @@ folder; remove the marked block from `~/.npmrc` to stop using it.
 
 ## Limits
 
-- **Outbound connections only.** A contained script can still read files, change
-  the project, and use any approved destination, including to upload data. Hosts
-  that accept uploads from anyone, such as GitHub, are approved only for named
-  packages for that reason.
+- **Reads are still allowed for install scripts.** A contained npm install script
+  can still read files on disk (unlike `boxcop-engine --contain`, which also
+  denies reads of common credential folders) and can use any approved destination,
+  including to upload data. Hosts that accept uploads from anyone, such as GitHub,
+  are approved only for named packages for that reason.
 - **Install time only.** Code that a package leaves behind runs with normal
   access when the project later imports or executes it.
 - **Declared identity.** The package name is the one in the installed manifest.
@@ -99,11 +136,44 @@ folder; remove the marked block from `~/.npmrc` to stop using it.
   connection (domain fronting) is stopped only if the hosting provider refuses
   the mismatch. Connections that use Encrypted Client Hello are refused, and so
   are tunnels to port 80.
-- **Other escapes.** The sandbox allows by default and denies specific things.
-  Launching apps through LaunchServices and sending Apple Events are denied, and
-  the protected paths stay protected when they are symlinks. A contained script
-  can still write other files that something later executes uncontained, such
-  as `.git/hooks`, other packages in `node_modules` or `~/.gitconfig`.
+- **Write-allowlist compatibility (workspaces, native packages, caches, `/tmp`).**
+  - *Workspaces and symlinked dependencies:* npm runs a workspace package's own
+    lifecycle scripts from the workspace folder (outside `node_modules`), so they
+    are not wrapped. Third-party dependencies inside `node_modules/<pkg>` or
+    `packages/<w>/node_modules/<pkg>` can write only inside their own package
+    folder, not into the repository root, `.git/hooks`, `node_modules/.cache`, or
+    sibling packages. Packages whose install scripts intentionally write outside
+    their own folder (for example `husky` installing git hooks from `node_modules`)
+    will fail with `EPERM`. Symlinked `node_modules/<pkg>` entries resolving
+    outside `node_modules` and `npm_config_cache` (such as some `file:` or
+    `npm link` setups if invoked via `node_modules/`) do not receive a
+    `PACKAGE_DIR` write grant.
+  - *Native packages and external binary caches:* `node-gyp` defaults its `devdir`
+    for downloaded Node headers to `~/Library/Caches/node-gyp`, and packages such
+    as `electron`, `playwright`, `puppeteer`, and `cypress` cache binaries under
+    `~/Library/Caches/`. Those paths are not on the write allowlist. Set
+    `npm_config_devdir` inside `$TMPDIR` or the npm cache (or keep a pre-populated
+    cache, since reads remain allowed) when building from source, or run with
+    `--allow-write` in `--contain` mode. `prebuild-install` caches under
+    `~/.npm/_prebuilds`, which is already inside the npm cache.
+  - *Shared `/tmp` vs `TMPDIR`:* Blanket `/tmp` (`/private/tmp`) and `/var/tmp`
+    are intentionally **not** allowlisted so projects cloned under `/tmp` stay
+    protected from sibling writes and scripts cannot share `/tmp` state. Tools
+    that honor `TMPDIR`/`TMP`/`TEMP` (`os.tmpdir()`, `clang`, `make`, `node-gyp`,
+    `mktemp`) use the script's isolated per-run temp directory; scripts that
+    hardcode `/tmp/...` fail with `EPERM`.
+- **Other escapes.** Launching apps through LaunchServices and sending Apple
+  Events are denied, and the sandbox matches resolved paths so symlinks cannot
+  escape the write allowlist or trailing deny list (in `--contain`, ancestor
+  directories of resolved denied targets inside an allowed root are also pinned
+  against `unlink`/`create` so renaming a parent directory inside a dotfiles
+  repo cannot bypass a literal deny rule). Because the profile starts from
+  `(allow default)` for non-write, non-network operations, scripts still share
+  the npm cache (`$npm_config_cache/_cacache`, though `<cache>/_npx` is denied
+  for install scripts; tampering with `_cacache/index-v5` can still affect
+  later installs without a lockfile), can read files outside the package
+  directory, and can leave code inside their own package directory that runs
+  uncontained once imported.
 - **Coverage.** Tested with npm 11. pnpm documents the same setting but is not
   yet tested. Yarn, Bun and Python installers are not covered.
 - **Built-in package list.** `package_default_hosts` in `engine/src/package_scripts.rs` is a
@@ -119,16 +189,28 @@ The engine can apply the same sandbox and proxy to a single command:
 ```sh
 ENGINE=/Applications/BoxCop.app/Contents/Resources/engine/boxcop-engine
 $ENGINE --contain --allow-host registry.npmjs.org -- npm ci
+$ENGINE --contain --allow-write /path/to/output -- ./build.sh
 $ENGINE --contain -- ./downloaded-script.sh        # no network at all
 ```
 
 The command and everything it starts can reach only the hosts named with
 `--allow-host` (`host` allows ports 80 and 443; `host:port` allows that port).
-Writes are denied to shell startup files, npm and git configuration,
-LaunchAgents, `~/.ssh` and coding-agent configuration folders. Reads are denied
-to the usual credential locations: `~/.ssh`, `~/.aws`, `~/.gnupg`, cloud CLI
-folders, `~/.netrc` and the Keychains folder. The command's exit code is passed
-through, and refused connections appear in Events.
+Filesystem writes are denied by default and allowed only to the current working
+directory (when it is not `/`, a broad system/temp root such as `/var/folders`,
+`/Users/Shared`, `/usr/local`, `/opt/homebrew`, `$HOME`, an ancestor of `$HOME`,
+or `~/Library` — note that running from a broad subfolder such as `~/Documents`
+still makes that subfolder writable), npm's cache (`$npm_config_cache` or
+`~/.npm`, rejected if it widens `cwd` or sits under `node_modules`/`.git`), an
+isolated per-run `TMPDIR`/`TMP`/`TEMP` subdirectory (separate from the generated
+`profile.sb`),
+any extra directories passed via repeatable `--allow-write DIR` (absolute,
+no `..`, and not a broad system/temp/home root), and standard `/dev/*` devices.
+A trailing deny keeps shell startup files, npm and git configuration,
+LaunchAgents, `~/.ssh`, coding-agent configuration folders, and BoxCop's own
+state folders unwritable even if an allowed directory overlaps them. Reads are
+denied to the usual credential locations: `~/.ssh`, `~/.aws`, `~/.gnupg`, cloud
+CLI folders, `~/.netrc` and the Keychains folder. The command's exit code is
+passed through, and refused connections appear in Events.
 
 If the sandbox cannot be started, the command is not run. The same limits apply
 as above: programs that ignore the proxy variables simply have no network, an
@@ -142,15 +224,19 @@ to agent-written scripts and downloads is on the [roadmap](roadmap.md).
 cargo test -p boxcop-engine --test scripts_and_containment --test desktop_and_modes
 ```
 
-On macOS with npm installed, `test_real_npm_install_script_is_contained_including_subprocesses`
-installs a harmless local package whose `postinstall` tries a direct `fetch`, a
-child `curl` with and without the proxy, a detached orphan process, the control
-socket, and writes to `~/.npmrc` and `~/.zshenv`. Without protection all of it
-succeeds. With protection the install still completes and the script runs, but
-no request reaches the unapproved receiver, the approved receiver gets exactly
-one request, both writes fail, the attempt is reported with the package name,
-and the project's own `npm run` script is unaffected. Elsewhere the sandbox
-tests are skipped; the routing, policy and proxy tests run on any platform.
+On macOS with npm installed, `npm_install_script_write_allowlist_builds_fixture_and_blocks_siblings`
+packs inert unscoped and scoped local tarballs, installs them through an enabled
+`ScriptRuntime`, and verifies that `postinstall` can write inside its own package
+directory, its isolated per-run `TMPDIR`, and `npm_config_cache`, while writes
+(including symlink escapes, `rename`, and `link`) to a sibling package in
+`node_modules`, `.git/hooks`, the consumer's `package.json`, an outside sibling
+directory, `~/.gitconfig`, `~/.zshrc`, `~/.npmrc`, and BoxCop's state directory
+are refused, the per-run temp directory is removed on exit, and a symlinked
+`node_modules` entry pointing outside `node_modules` receives no `PACKAGE_DIR`
+grant. `contained_run_blocks_sibling_writes_and_honors_allow_write` exercises
+the matching default-deny write allowlist for `containment::run` (`--contain`).
+Elsewhere the sandbox tests are skipped; the routing, write-root validation,
+policy and proxy tests run on any platform.
 
 Not yet established: behavior in a signed, installed build at scale; popular packages
 with native builds or binary downloads at scale; pnpm; and performance

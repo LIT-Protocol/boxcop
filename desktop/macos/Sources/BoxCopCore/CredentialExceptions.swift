@@ -1,13 +1,14 @@
 import Foundation
 
-/// Exceptions are per process incarnation AND file identity, never interpreter-wide.
+/// Exceptions are per process incarnation, file identity, and operation, never interpreter-wide.
 public struct CredentialExceptions {
     public struct Access: Hashable {
         public let process: Data
         public let device: Int32
         public let inode: UInt64
-        public init(process: Data, device: Int32, inode: UInt64) {
-            self.process = process; self.device = device; self.inode = inode
+        public let operation: String
+        public init(process: Data, device: Int32, inode: UInt64, operation: String = "open") {
+            self.process = process; self.device = device; self.inode = inode; self.operation = operation
         }
     }
     private var blocked: [UUID: Access] = [:]

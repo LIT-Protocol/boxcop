@@ -84,11 +84,14 @@ These are not fixed. Most are design limits that need more than a patch.
 
 ### High
 
-- **Credential protection watches opens only.** The Endpoint Security client
-  subscribes to `AUTH_OPEN`. Cloning or renaming a protected file and reading
-  the copy, or asking a process outside the agent's tree to read it, is not
-  seen. Needs `AUTH_CLONE`, `AUTH_RENAME`, `AUTH_LINK`, `AUTH_EXCHANGEDATA` and
-  `AUTH_COPYFILE`. Not yet reproduced on a live system.
+- **Credential protection copy/link coverage is awaiting live VM acceptance.**
+  The Endpoint Security client now subscribes to `AUTH_CLONE`, `AUTH_RENAME`
+  (both source and `existing_file` to cover `RENAME_SWAP`), `AUTH_LINK`,
+  `AUTH_COPYFILE`, and `AUTH_EXCHANGEDATA` alongside `AUTH_OPEN`, plus
+  protected ancestor directories on those whole-entry operations. Covered by
+  synthetic-fixture unit tests (`swift test`), not yet verified on a live signed
+  VM. Asking an untracked process outside the agent's tree to read a credential,
+  or reading via inherited FDs/env vars/Keychain, remains outside this boundary.
 - **The bundled threat list matches exact hostnames only.** A listed domain in
   the bundled threat list does not cover its subdomains (custom user outbound
   rules now support explicit `*.domain` wildcards for subdomains only), and
@@ -102,10 +105,16 @@ These are not fixed. Most are design limits that need more than a patch.
 
 ### Medium
 
-- **The containment sandbox allows by default.** A contained script can write
-  `.git/hooks`, other packages in `node_modules` or `~/.gitconfig`, and that code
-  later runs uncontained. Needs a write allowlist: package directory, cache and
-  temp.
+- **The containment sandbox allows reads and shared npm-cache writes.**
+  Both the npm install-script profile and `boxcop-engine --contain` now use
+  default-deny `(deny file-write*)` with a write allowlist (package directory or
+  working directory, npm cache, isolated per-run temp directory, and standard
+  `/dev/*` devices, plus trailing persistence denies), blocking writes to
+  `.git/hooks`, sibling packages in `node_modules`, and `~/.gitconfig`. Automatic
+  install-script containment still allows file reads (unlike `--contain`, which
+  denies credential reads) and keeps the shared npm cache writable (excluding
+  `<cache>/_npx`, though `_cacache` remains writable and can affect later
+  installs without a lockfile).
 - **Feed integrity also depends on the `package-feed-v2` branch.** The publisher's
   cached state on that branch is unsigned and is folded into the next signed
   feed. Anyone who can push the branch can add block records. Needs a hash check
@@ -118,9 +127,21 @@ These are not fixed. Most are design limits that need more than a patch.
   start, credential protection does not start either.
 - **"Allow for five minutes"** on a credential block is keyed to the blocked
   process, so a retried `git` or `ssh`, being a new process, is blocked again.
-- **Fixed local ports.** The install gate and containment proxy listen on
-  `127.0.0.1:8794` and `:8795` without authentication. Another local user who
-  binds the port first receives the routed requests.
+- **Fixed local port for the install gate (`127.0.0.1:8794`).** The containment
+  proxy now binds an ephemeral loopback port (bound with `127.0.0.1:0`), is
+  discovered via an owner-only `control.sock` (`0600` in a verified `0700`
+  directory with `LOCAL_PEERCRED` / `SO_PEERCRED` UID checks and an exclusive
+  `control.lock` `flock`), proves its per-start identity with a port-bound
+  HMAC-SHA256 challenge-response before receiving a token or opening the port in
+  `sandbox-exec`, and requires a valid per-run token (stored as a keyed HMAC tag
+  and constant-time checked) for every host including `DEFAULT_HOSTS`. Note that
+  a port-reuse window remains for the lifetime of an already-started script
+  after any engine stop, crash, or restart (see
+  [local-service-discovery.md](local-service-discovery.md)). The registry proxy
+  (install gate) still listens on `127.0.0.1:8794` without authentication (and
+  remains reachable inside the sandbox when containment discovery succeeds), so
+  another local user who binds `8794` first can still receive routed package
+  requests.
 - **The Endpoint Security handler is serial and unmuted.** Every file open on
   the machine passes through it (non-agent and write-only opens now take a
   zero-lock fast path, but kernel-level path/process muting is still needed to

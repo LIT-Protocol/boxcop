@@ -54,6 +54,10 @@ impl FileStat {
         self.file_type == FileType::Symlink
     }
 
+    pub fn is_socket(&self) -> bool {
+        self.file_type == FileType::Socket
+    }
+
     /// Permission bits (`st_mode & 0o7777`), including setuid/setgid/sticky.
     pub fn permissions(&self) -> u32 {
         self.mode & 0o7777

@@ -58,7 +58,7 @@ BoxCop runs entirely on your Mac across three local privilege boundaries, with z
     │                                  └─ Ed25519-signed malware feed,
     │                                     marks blocked releases deprecated/yanked
     │
-    ├── npm postinstall scripts ───► sandbox-exec + 127.0.0.1:8795  Containment (Rust)
+    ├── npm postinstall scripts ───► sandbox-exec + ephemeral proxy Containment (Rust)
     │   (or `boxcop-engine --contain`) └─ Denies direct net + default-deny writes;
     │                                     verifies TLS ClientHello SNI + HTTP Host
     │
@@ -95,7 +95,7 @@ A local read-only registry proxy (`127.0.0.1:8794`) that checks package requests
 
 Routes npm dependency lifecycle scripts (`preinstall`, `install`, `postinstall`, `prepare`) inside `node_modules` through a `script-shell` wrapper that runs them under macOS `sandbox-exec`.
 
-- Denies all direct network access for the script and any child/detached processes it spawns, forcing outbound traffic through a loopback allowlist proxy (`127.0.0.1:8795`) that verifies TLS SNI on `CONNECT` tunnels (rejecting ECH and port-80 `CONNECT`) and rewrites HTTP `Host` headers.
+- Denies all direct network access for the script and any child/detached processes it spawns, forcing outbound traffic through an ephemeral loopback allowlist proxy (bound on `127.0.0.1` with `:0`, discovered over an owner-only Unix socket with HMAC-SHA256 identity verification and mandatory per-run tokens; see [docs/local-service-discovery.md](docs/local-service-discovery.md)) that verifies TLS SNI on `CONNECT` tunnels (rejecting ECH and port-80 `CONNECT`) and rewrites HTTP `Host` headers.
 - Uses a default-deny write allowlist (only the active package directory, npm cache, an isolated per-run `TMPDIR`, and standard `/dev/*` devices are writable) with a trailing deny on `~/.npmrc`, `~/.gitconfig`, shell startup files, `~/.ssh`, coding-agent configs, `~/Library/LaunchAgents`, and BoxCop's state folders (including resolved symlink targets), and denies `lsopen` and Apple Events to prevent launching unsandboxed apps.
 - Logs refused destinations with the package name and the coding agent in the process ancestry, with one-click per-package host allowlisting when a legitimate native build needs a download host.
 - Apply the same sandbox to any one-off command via CLI (`--contain` also blocks reads from `~/.ssh`, `~/.aws`, `~/.gnupg`, cloud CLI configs, `~/.netrc`, and Keychains):
@@ -182,7 +182,7 @@ Before launch we wrote up the [threat model](docs/threat-model.md) and ran a ful
 - **Stronger Endpoint Security coverage:** Re-run signed VM acceptance for the newly added `AUTH_CLONE`/`AUTH_RENAME`/`AUTH_LINK`/`AUTH_EXCHANGEDATA`/`AUTH_COPYFILE` handlers; mute uninteresting system paths/processes to eliminate unnecessary ES callback volume; improve temporary exceptions so retried short-lived commands (`git`, `ssh`) do not immediately re-block.
 - **Richer outbound control:** Per-app rules keyed to code-signing identity, out-of-band threat-list updates between app releases, and restricting connection-history reads (which include process arguments) to the signed app.
 - **Expanded machine health:** General OSV vulnerability matching alongside reviewed advisories, embedded Electron/Chromium/Tauri runtime checks, and a local plaintext-secret scanner.
-- **Local hardening & publisher integrity:** Replace fixed unauthenticated localhost ports (`8794`/`8795`) with authenticated or ephemeral bindings, and hash-chain unsigned publisher cache state on the `package-feed-v2` branch against the last signed feed.
+- **Local hardening & publisher integrity:** Replace the remaining fixed unauthenticated install-gate port (`8794`; the containment proxy now uses ephemeral UDS + HMAC discovery per [docs/local-service-discovery.md](docs/local-service-discovery.md)) and hash-chain unsigned publisher cache state on the `package-feed-v2` branch against the last signed feed.
 - **Bug reports & false blocks:** Reproducible tests with inert fixtures for any false positive, workflow friction, or missed threat.
 
 Found a security vulnerability or bypass within a layer's documented coverage? Please report it privately via [SECURITY.md](SECURITY.md).

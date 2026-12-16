@@ -45,21 +45,37 @@ interception, so it also works in a limited-development build.
      `/dev/urandom`, `/dev/tty`, `/dev/dtracehelper`, `/dev/fd/*`, `/dev/ttys*`).
    The kernel applies the profile to every descendant, including
    detached processes that outlive npm, and a process cannot remove it.
-4. **Approved destinations.** The wrapper sets the standard proxy variables to
-   BoxCop's loopback proxy (`127.0.0.1:8795`). The proxy allows a destination
+4. **Approved destinations.** The wrapper discovers BoxCop's ephemeral loopback
+   proxy port (bound on `127.0.0.1` with `:0`) over `control.sock`, verifies its per-start
+   HMAC-SHA256 identity proof on `/_boxcop/identity` before exporting any proxy
+   credentials or passing `-D PROXY_PORT=` into `sandbox-exec`, and then sets
+   the standard proxy variables. The proxy requires a valid, unexpired per-run
+   token on every request (including default hosts) and allows a destination
    only if it is on the built-in list for all packages (`registry.npmjs.org`,
    `nodejs.org`), on the built-in list for that package, or approved by the user
    for that package. Otherwise it refuses and records the attempt. It never
    connects to loopback, private or link-local addresses. For HTTPS it reads the
    unencrypted TLS server name and closes the tunnel unless it equals the
    approved host; plain HTTP requests are sent with the approved host as `Host`.
-5. **Verified context.** Before sandboxing, the wrapper registers the run with
-   the engine over a Unix socket that the sandbox cannot reach, and receives a
-   random token that it places in the proxy URL. The package name, version and
-   event come from npm before the script has run, so a script cannot claim
-   another package's approvals. The coding agent label (Claude Code, Codex,
-   Cursor) is read from the live process ancestry at that moment and is used for
-   display only.
+5. **Verified context and service identity.** Before sandboxing, the wrapper
+   checks `lstat` ownership and mode on the `script-protection` directory
+   (`0700`) and `control.sock` (`0600`), sends a fresh 128-bit random nonce over
+   that Unix socket (which verifies the caller's UID via `LOCAL_PEERCRED`), and
+   receives the active ephemeral port, a random per-run token, and a port-bound
+   HMAC-SHA256 proof derived from the engine's in-memory per-start key. If
+   `control.sock` is absent or untrusted, or the proxy fails the proof check,
+   the wrapper discards the token, unsets all proxy variables (including
+   `NO_PROXY`), and leaves `PROXY_PORT` empty so the script runs with all
+   network access denied — including `127.0.0.1:8794` (fail closed). Note that
+   when discovery succeeds, `localhost:8794` remains permitted for the install
+   gate until its follow-up lands, and installs run as `root` (`sudo npm`) fail
+   closed because `control.sock` requires an exact UID match.
+   The package name, version and event come from npm before the script has run,
+   so a script cannot claim another package's approvals. The coding agent label
+   (Claude Code, Codex, Cursor) is read from the live process ancestry at that
+   moment and is used for display only. See
+   [local-service-discovery.md](local-service-discovery.md) for the full
+   protocol and lifecycle details.
 
 As defense in depth, a trailing `(deny file-write* ...)` block also denies writes
 to `~/.npmrc`, `~/.gitconfig`, shell startup files, `~/.ssh`, coding-agent

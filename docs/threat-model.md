@@ -56,7 +56,7 @@ BoxCop runs across three privilege levels:
 +------------------------------------v------------------------------------+
 | Local Rust Engine (boxcop-engine, unprivileged user, ~8 MB binary)      |
 |  - Registry proxy (127.0.0.1:8794): verifies Ed25519 feed, filters meta |
-|  - Containment proxy (127.0.0.1:8795): TLS SNI check + Host rewrite     |
+|  - Containment proxy (ephemeral 127.0.0.1): UDS + HMAC + SNI/Host       |
 |  - sandbox-exec wrapper: denies direct net + default-deny write allowlist|
 |  - Read-only software inventory (never executes inspected binaries)     |
 +-------------------------------------------------------------------------+
@@ -90,7 +90,7 @@ upgrades for existing installations.
 | Layer | Enforcement boundary | When BoxCop app is quit | When config/data fails |
 | --- | --- | --- | --- |
 | **Install gate** | `~/.npmrc` -> `127.0.0.1:8794` | **Fails closed**: routed npm/pnpm installs fail rather than bypassing the check. | Stale feed (>24 h) keeps enforcing and warns; bad signatures are rejected. |
-| **Containment** | `script-shell` -> `sandbox-exec` + `127.0.0.1:8795` | **Fails closed (network)**: scripts still run sandboxed with zero network access. | Unreachable Unix registration socket denies non-default hosts. |
+| **Containment** | `script-shell` -> `sandbox-exec` + ephemeral `127.0.0.1` proxy (UDS + HMAC verified) | **Fails closed (network)**: newly started scripts run sandboxed with all network denied (including `8794`). | Unreachable/untrusted `control.sock` or failed HMAC check leaves `PROXY_PORT` empty and denies all network access. |
 | **Outbound control** | `NEFilterDataProvider` (root sysext) | **Keeps enforcing**: runs independently of the GUI app. | Missing/corrupt threat list or preference file **fails open** to logging-only and reports `Needs setup`. |
 | **Credential protection** *(opt-in beta)* | Endpoint Security `AUTH_OPEN` + copy/link/rename events (root sysext) | **Keeps enforcing**: runs independently of the GUI app. | Unresolved paths / unknown scope **fail open** to avoid wedging the OS; gaps and failures surface as `degraded`. |
 | **Machine health** | Read-only filesystem metadata scan | Stops scheduled scans until reopened. | Unreadable roots mark coverage incomplete rather than claiming "safe". |
@@ -131,10 +131,19 @@ BoxCop does **not** claim to stop:
 7. **Prompt injection inside agent context.** BoxCop enforces deterministic OS
    and network boundaries around agents; it does not inspect LLM prompts or
    guarantee an agent won't take destructive actions within your project folder.
-8. **Multi-user Macs with untrusted local users.** The install gate (`127.0.0.1:8794`)
-   and containment proxy (`127.0.0.1:8795`) bind fixed unauthenticated localhost
-   ports; on a shared multi-user Mac, another local user could bind those ports
-   first (tracked in [security-audit.md](security-audit.md#medium)).
+8. **Multi-user Macs with untrusted local users.** The containment proxy now
+   uses an ephemeral loopback port discovered over an owner-only Unix socket
+   (`LOCAL_PEERCRED`/`SO_PEERCRED`), verified via a port-bound per-start
+   HMAC-SHA256 challenge-response, with mandatory per-run `Proxy-Authorization`
+   tokens on all hosts. Because `HTTP_PROXY` clients speak plaintext TCP and the
+   sandbox keeps `localhost:$PROXY_PORT` open for the whole run, a port-reuse
+   TOCTOU window remains for the full lifetime of an already-started script
+   (including detached descendants) after any engine stop, crash, or restart.
+   The install gate (`127.0.0.1:8794`) still binds a fixed unauthenticated
+   localhost port (and remains reachable inside the sandbox while containment
+   discovery succeeds); another local user could bind `8794` first (tracked in
+   [security-audit.md](security-audit.md#medium) and designed in
+   [local-service-discovery.md](local-service-discovery.md)).
 
 ## Supply-chain integrity of BoxCop itself
 

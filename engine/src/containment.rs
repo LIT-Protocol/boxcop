@@ -3,10 +3,10 @@
 use crate::event_log::EventLog;
 use crate::fs_util::{home_dir, private_directory, random_hex};
 use crate::package_scripts::{
-    append_device_write_allows, initiator, is_inside_project_metadata, is_safe_write_root,
-    is_valid_host, realpath_best_effort, resolve_address, resolve_existing_or_ancestor,
-    sandbox_available, sb_quote, state_directory, with_resolved, ProxyGuard, ProxyServer,
-    CONTAINMENT_LOG, ESCAPE_DENIALS, SANDBOX,
+    append_device_write_allows, constant_time_eq, initiator, is_inside_project_metadata,
+    is_safe_write_root, is_valid_host, realpath_best_effort, resolve_address,
+    resolve_existing_or_ancestor, sandbox_available, sb_quote, state_directory, with_resolved,
+    ProxyDecision, ProxyGuard, ProxyServer, CONTAINMENT_LOG, ESCAPE_DENIALS, SANDBOX,
 };
 use rustix::process::{kill_process, Pid, Signal};
 use serde_json::{Map, Value};
@@ -240,11 +240,16 @@ impl ProxyGuard for RunGuard {
         "BoxCop blocked this destination for a contained run. Allow the host for this run if it is expected."
     }
 
-    fn decide(&self, token: Option<&str>, host_raw: &str, port: u16) -> bool {
+    fn check_request(&self, token: Option<&str>, host_raw: &str, port: u16) -> ProxyDecision {
+        let token_ok = token.is_some_and(|t| {
+            t.len() == self.token.len() && constant_time_eq(t.as_bytes(), self.token.as_bytes())
+        });
+        if !token_ok {
+            return ProxyDecision::Unauthenticated;
+        }
         let host = host_raw.to_ascii_lowercase();
         let host = host.trim_end_matches('.');
-        let allowed = token == Some(self.token.as_str())
-            && is_valid_host(host)
+        let allowed = is_valid_host(host)
             && (self.allowed.contains(&(host.to_string(), Some(port)))
                 || (matches!(port, 80 | 443) && self.allowed.contains(&(host.to_string(), None))));
         if !allowed {
@@ -275,7 +280,15 @@ impl ProxyGuard for RunGuard {
                 log.append(entry, Some(&repeat_key));
             }
         }
-        allowed
+        if allowed {
+            ProxyDecision::Allow
+        } else {
+            ProxyDecision::Denied
+        }
+    }
+
+    fn decide(&self, token: Option<&str>, host_raw: &str, port: u16) -> bool {
+        self.check_request(token, host_raw, port) == ProxyDecision::Allow
     }
 
     fn resolve(&self, host: &str, port: u16) -> io::Result<SocketAddr> {

@@ -580,6 +580,19 @@ fn retired_hook_cli_self_test_and_protection_status_modes() {
     // Probe recorded nothing blocked
     assert_eq!(scripts.status()["blocked"], json!([]));
 
+    // Passing script_port = None discovers the ephemeral port via control.sock and HMAC proof.
+    let status_auto = protection_status_value(
+        &[
+            "--data-dir".to_string(),
+            data.to_string_lossy().into_owned(),
+        ],
+        Some(&home),
+        Some(registry.port),
+        None,
+    )
+    .unwrap();
+    assert_eq!(status_auto["scripts"]["listening"], true);
+
     // Random non-BoxCop listener is NOT reported as listening
     let decoy = TcpListener::bind("127.0.0.1:0").unwrap();
     let decoy_port = decoy.local_addr().unwrap().port();

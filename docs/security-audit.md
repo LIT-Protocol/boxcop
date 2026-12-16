@@ -127,9 +127,21 @@ These are not fixed. Most are design limits that need more than a patch.
   start, credential protection does not start either.
 - **"Allow for five minutes"** on a credential block is keyed to the blocked
   process, so a retried `git` or `ssh`, being a new process, is blocked again.
-- **Fixed local ports.** The install gate and containment proxy listen on
-  `127.0.0.1:8794` and `:8795` without authentication. Another local user who
-  binds the port first receives the routed requests.
+- **Fixed local port for the install gate (`127.0.0.1:8794`).** The containment
+  proxy now binds an ephemeral loopback port (bound with `127.0.0.1:0`), is
+  discovered via an owner-only `control.sock` (`0600` in a verified `0700`
+  directory with `LOCAL_PEERCRED` / `SO_PEERCRED` UID checks and an exclusive
+  `control.lock` `flock`), proves its per-start identity with a port-bound
+  HMAC-SHA256 challenge-response before receiving a token or opening the port in
+  `sandbox-exec`, and requires a valid per-run token (stored as a keyed HMAC tag
+  and constant-time checked) for every host including `DEFAULT_HOSTS`. Note that
+  a port-reuse window remains for the lifetime of an already-started script
+  after any engine stop, crash, or restart (see
+  [local-service-discovery.md](local-service-discovery.md)). The registry proxy
+  (install gate) still listens on `127.0.0.1:8794` without authentication (and
+  remains reachable inside the sandbox when containment discovery succeeds), so
+  another local user who binds `8794` first can still receive routed package
+  requests.
 - **The Endpoint Security handler is serial and unmuted.** Every file open on
   the machine passes through it (non-agent and write-only opens now take a
   zero-lock fast path, but kernel-level path/process muting is still needed to

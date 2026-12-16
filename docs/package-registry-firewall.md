@@ -14,7 +14,10 @@ installs fail until BoxCop is running again or routing is turned off. That is
 deliberate: the gate does not silently step aside. No launchd job is installed,
 and no TLS interception is involved.
 
-The registry firewall decides which releases may be downloaded. What an allowed
+The registry firewall decides which releases may be downloaded. The proxy
+currently binds `127.0.0.1:8794`; the follow-up design for authenticated/ephemeral
+local discovery is documented in
+[local-service-discovery.md](local-service-discovery.md). What an allowed
 package's install scripts may connect to is covered by
 [install script protection](install-script-protection.md).
 

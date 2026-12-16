@@ -2,23 +2,27 @@
 
 use base64::Engine as _;
 use boxcop_engine::containment::{
-    self, main_args, parse_host, run_profile, run_profile_with_writes, RunOptions,
+    self, main_args, parse_host, run_profile, run_profile_with_writes, RunGuard, RunOptions,
 };
 use boxcop_engine::event_log::EventLog;
 use boxcop_engine::http_util::{read_http_request, wake_loopback, write_http_response};
 use boxcop_engine::package_routing;
 use boxcop_engine::package_scripts::{
-    disable_routing, enable_routing, is_safe_write_root, profile, resolve_existing_or_ancestor,
-    routing_status, sandbox_available, wrapper, Guard, ProxyGuard, ProxyServer, ScriptRuntime,
-    BEGIN, PORT, REGISTRY_PORT,
+    compute_identity_proof, constant_time_eq, disable_routing, enable_routing, is_safe_write_root,
+    is_valid_nonce, probe_control_socket, profile, resolve_existing_or_ancestor, routing_status,
+    sandbox_available, verify_proxy_identity, verify_script_endpoint, verify_script_endpoint_on,
+    wrapper, ControlServer, Guard, ProxyDecision, ProxyGuard, ProxyIdentity, ProxyServer,
+    ScriptRuntime, BEGIN, CONTAINMENT_LOG, PORT, REGISTRY_PORT,
 };
 use boxcop_engine::security_events::containment_events;
 use rustix::process::{kill_process, Pid, Signal};
-use serde_json::{Map, Value};
+use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::fs;
 use std::io::{BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1163,4 +1167,844 @@ fs.writeFileSync(path.join(__dirname, 'build', 'report.json'), JSON.stringify(ou
     assert_eq!(rt.proxy_port(), Some(port_before));
 
     rt.close();
+}
+
+#[test]
+fn containment_proxy_discovery_identity_auth_decoy_and_restart() {
+    assert_eq!(ScriptRuntime::default().port, 0);
+    assert!(constant_time_eq(b"abc", b"abc"));
+    assert!(!constant_time_eq(b"abc", b"abd"));
+    assert!(!constant_time_eq(b"abc", b"abcd"));
+    assert!(is_valid_nonce(&"a1".repeat(16)));
+    assert!(!is_valid_nonce("short"));
+    assert!(!is_valid_nonce(&"A1".repeat(16)));
+
+    // Guard requires a valid active token even for DEFAULT_HOSTS and does not log unauthenticated probes.
+    let g_dir = TempDir::new().unwrap();
+    let g_log = EventLog::new(g_dir.path().join(CONTAINMENT_LOG));
+    let guard = Guard::new(g_dir.path(), false, vec![80, 443], Some(g_log.clone()));
+    assert!(!guard.decide(None, "registry.npmjs.org", 443));
+    assert!(!guard.decide(Some("forged"), "registry.npmjs.org", 443));
+    assert!(!guard.decide(Some(""), "nodejs.org", 443));
+    assert!(g_log.read().is_empty());
+    assert!(guard.snapshot().0.is_empty());
+
+    let root_guard = tempfile::Builder::new()
+        .prefix("bc-disc-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let root = fs::canonicalize(root_guard.path()).unwrap();
+    let home = root.join("home");
+    let state = root.join("state");
+    fs::create_dir_all(&home).unwrap();
+    fs::write(home.join(".npmrc"), "audit=false\n").unwrap();
+
+    // Unavailable before start.
+    assert!(!verify_script_endpoint(&state));
+
+    let rt = ScriptRuntime::new(
+        Some(home.clone()),
+        Some(state.clone()),
+        0,
+        true,
+        vec![80, 443],
+        Some(Arc::new(|| true)),
+        Some(Arc::new(|_| None)),
+    );
+    let st = rt.command("enable", "", "");
+    assert_eq!(st["active"], true, "{st}");
+    let port1 = rt.proxy_port().unwrap();
+    assert_ne!(port1, 0);
+    let npmrc_before_restart = fs::read_to_string(home.join(".npmrc")).unwrap();
+
+    // Valid client discovery and identity verification.
+    assert!(verify_script_endpoint(&state));
+    assert!(verify_script_endpoint_on(&state, port1));
+    assert!(!verify_script_endpoint_on(&state, 0));
+    assert_eq!(rt.status()["blocked"], json!([]));
+
+    let nonce = "0123456789abcdef0123456789abcdef";
+    let (probed_port, proof1) = probe_control_socket(&state, nonce).unwrap();
+    assert_eq!(probed_port, port1);
+    assert!(verify_proxy_identity(port1, nonce, &proof1));
+    // Wrong nonce or wrong proof fails.
+    assert!(!verify_proxy_identity(
+        port1,
+        "fedcba9876543210fedcba9876543210",
+        &proof1
+    ));
+    assert!(!verify_proxy_identity(port1, nonce, &"0".repeat(64)));
+    // Port binding prevents cross-port relay: same key on a different port yields a different proof.
+    let key = [0x42u8; 32];
+    let p_a = compute_identity_proof(&key, 10001, nonce);
+    let p_b = compute_identity_proof(&key, 10002, nonce);
+    assert_ne!(p_a, p_b);
+
+    // Identity endpoint rejects bad Host, Origin, Proxy-Authorization, and invalid nonce.
+    let raw_id = |req: &str| -> u16 {
+        let mut s = TcpStream::connect(("127.0.0.1", port1)).unwrap();
+        let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+        s.write_all(req.as_bytes()).unwrap();
+        let mut resp = String::new();
+        let _ = s.read_to_string(&mut resp);
+        resp.lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|c| c.parse().ok())
+            .unwrap_or(0)
+    };
+    assert_eq!(
+        raw_id(&format!(
+            "GET /_boxcop/identity HTTP/1.0\r\nHost: 127.0.0.1:{port1}\r\nX-BoxCop-Challenge: {nonce}\r\n\r\n"
+        )),
+        200
+    );
+    assert_eq!(
+        raw_id(&format!(
+            "GET /_boxcop/identity HTTP/1.0\r\nHost: evil.example:{port1}\r\nX-BoxCop-Challenge: {nonce}\r\n\r\n"
+        )),
+        400
+    );
+    assert_eq!(
+        raw_id(&format!(
+            "GET /_boxcop/identity HTTP/1.0\r\nHost: 127.0.0.1:{port1}\r\nOrigin: https://evil.example\r\nX-BoxCop-Challenge: {nonce}\r\n\r\n"
+        )),
+        400
+    );
+    assert_eq!(
+        raw_id(&format!(
+            "GET /_boxcop/identity HTTP/1.0\r\nHost: 127.0.0.1:{port1}\r\nProxy-Authorization: Basic Zm9vOmJhcg==\r\nX-BoxCop-Challenge: {nonce}\r\n\r\n"
+        )),
+        400
+    );
+    assert_eq!(
+        raw_id(&format!(
+            "GET /_boxcop/identity HTTP/1.0\r\nHost: 127.0.0.1:{port1}\r\nX-BoxCop-Challenge: bad\r\n\r\n"
+        )),
+        400
+    );
+    assert_eq!(
+        raw_id(&format!(
+            "GET /_boxcop/identity HTTP/1.0\r\nHost: 127.0.0.1:{port1}\r\nContent-Length: 0\r\nContent-Length: 0\r\nX-BoxCop-Challenge: {nonce}\r\n\r\n"
+        )),
+        400
+    );
+    // Incomplete request (EOF without terminating blank line) is dropped without 200.
+    {
+        let mut s = TcpStream::connect(("127.0.0.1", port1)).unwrap();
+        let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+        write!(
+            s,
+            "GET /_boxcop/identity HTTP/1.0\r\nHost: 127.0.0.1:{port1}\r\nX-BoxCop-Challenge: {nonce}\r\n"
+        )
+        .unwrap();
+        let _ = s.shutdown(std::net::Shutdown::Write);
+        let mut resp = String::new();
+        let _ = s.read_to_string(&mut resp);
+        assert!(
+            resp.is_empty(),
+            "expected dropped incomplete request, got {resp:?}"
+        );
+    }
+
+    // Control socket rejects malformed framing, duplicate headers/fields, and missing/bad nonces.
+    let raw_ctrl = |req: &str| -> (u16, String) {
+        let mut s = UnixStream::connect(state.join("control.sock")).unwrap();
+        let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+        s.write_all(req.as_bytes()).unwrap();
+        let mut resp = String::new();
+        let _ = s.read_to_string(&mut resp);
+        let code = resp
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|c| c.parse().ok())
+            .unwrap_or(0);
+        let body = resp
+            .split_once("\r\n\r\n")
+            .map(|(_, b)| b)
+            .unwrap_or("")
+            .to_string();
+        (code, body)
+    };
+    assert_eq!(
+        raw_ctrl("POST /run HTTP/1.0\r\nHost: boxcop\r\nContent-Length: 11\r\n\r\npackage=foo").0,
+        400
+    );
+    assert_eq!(
+        raw_ctrl(
+            "POST /run HTTP/1.0\r\nHost: boxcop\r\nContent-Length: 21\r\n\r\npackage=foo&nonce=bad"
+        )
+        .0,
+        400
+    );
+    assert_eq!(
+        raw_ctrl(
+            "POST /run HTTP/1.0\r\nHost: boxcop\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+        )
+        .0,
+        400
+    );
+    assert_eq!(
+        raw_ctrl(&format!(
+            "GET /probe HTTP/1.0\r\nHost: boxcop\r\nContent-Length: 0\r\nContent-Length: 0\r\nX-BoxCop-Challenge: {nonce}\r\n\r\n"
+        ))
+        .0,
+        400
+    );
+    assert_eq!(
+        raw_ctrl(
+            "POST /run HTTP/1.0\r\nHost: boxcop\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n"
+        )
+        .0,
+        400
+    );
+    let dup_body = format!("nonce={nonce}&nonce={nonce}");
+    assert_eq!(
+        raw_ctrl(&format!(
+            "POST /run HTTP/1.0\r\nHost: boxcop\r\nContent-Length: {}\r\n\r\n{dup_body}",
+            dup_body.len()
+        ))
+        .0,
+        400
+    );
+
+    // End-to-end 403 from the real ProxyServer for missing, wrong, wrong-user, duplicate,
+    // and oversized Proxy-Authorization — even for DEFAULT_HOSTS — without logging.
+    let (no_auth_code, no_auth_body) = proxy_http_get(port1, None, "http://registry.npmjs.org/");
+    assert_eq!(no_auth_code, 403);
+    assert!(
+        !no_auth_body.contains("Allow it in BoxCop"),
+        "{no_auth_body}"
+    );
+    assert!(no_auth_body.contains("authentication"), "{no_auth_body}");
+    let (bad_auth_code, _) =
+        proxy_http_get(port1, Some(&"0".repeat(32)), "http://registry.npmjs.org/");
+    assert_eq!(bad_auth_code, 403);
+    let (big_auth_code, _) =
+        proxy_http_get(port1, Some(&"a".repeat(2048)), "http://registry.npmjs.org/");
+    assert_eq!(big_auth_code, 403);
+    {
+        let mut s = TcpStream::connect(("127.0.0.1", port1)).unwrap();
+        let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+        let wrong_user =
+            base64::engine::general_purpose::STANDARD.encode(format!("other:{}", "a".repeat(32)));
+        write!(
+            s,
+            "GET http://registry.npmjs.org/ HTTP/1.1\r\nHost: registry.npmjs.org\r\nProxy-Authorization: Basic {wrong_user}\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut resp = String::new();
+        let _ = s.read_to_string(&mut resp);
+        assert!(resp.starts_with("HTTP/1.0 403"), "{resp}");
+    }
+    assert_eq!(rt.status()["blocked"], json!([]));
+
+    // Valid POST /run returns `<port> <32-hex-token> <64-hex-proof>` and credentials stay out of status & logs.
+    let run_body = format!("package=demo&version=1.0.0&event=postinstall&nonce={nonce}");
+    let (rc, reg_reply) = raw_ctrl(&format!(
+        "POST /run HTTP/1.0\r\nHost: boxcop\r\nContent-Length: {}\r\n\r\n{run_body}",
+        run_body.len()
+    ));
+    assert_eq!(rc, 200, "{reg_reply}");
+    let parts: Vec<&str> = reg_reply.split(' ').collect();
+    assert_eq!(parts.len(), 3);
+    assert_eq!(parts[0], port1.to_string());
+    let run_token = parts[1].to_string();
+    assert_eq!(parts[2], proof1);
+    // Duplicate Proxy-Authorization headers (even with a valid token) are rejected.
+    {
+        let mut s = TcpStream::connect(("127.0.0.1", port1)).unwrap();
+        let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+        let auth = base64::engine::general_purpose::STANDARD.encode(format!("boxcop:{run_token}"));
+        write!(
+            s,
+            "GET http://denied.example/ HTTP/1.1\r\nHost: denied.example\r\nProxy-Authorization: Basic {auth}\r\nProxy-Authorization: Basic {auth}\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut resp = String::new();
+        let _ = s.read_to_string(&mut resp);
+        assert!(resp.starts_with("HTTP/1.0 403"), "{resp}");
+        assert!(resp.contains("authentication"), "{resp}");
+    }
+    let (blocked_code, blocked_body) =
+        proxy_http_get(port1, Some(&run_token), "http://denied.example/");
+    assert_eq!(blocked_code, 403);
+    assert!(
+        blocked_body.contains("Allow it in BoxCop"),
+        "{blocked_body}"
+    );
+    assert!(!blocked_body.contains(&run_token));
+    assert!(!blocked_body.contains(&proof1));
+    let status_text = rt.status().to_string();
+    assert!(!status_text.contains(&run_token));
+    assert!(!status_text.contains(&proof1));
+    let log_text = fs::read_to_string(state.join(CONTAINMENT_LOG))
+        .expect("blocked-connections log must be written for an authenticated denial");
+    assert!(log_text.contains("denied.example"), "{log_text}");
+    assert!(!log_text.contains(&run_token));
+    assert!(!log_text.contains(&proof1));
+    let dbg_id = format!("{:?}", ProxyIdentity::from_parts(port1, [0xab; 32]));
+    assert!(dbg_id.contains("<redacted>"));
+    assert!(!dbg_id.contains("abab"));
+
+    // Decoy listener spoofing the old static banner or mismatched proof is rejected.
+    let decoy = TcpListener::bind("127.0.0.1:0").unwrap();
+    let decoy_port = decoy.local_addr().unwrap().port();
+    let decoy_proof = proof1.clone();
+    let decoy_thread = thread::spawn(move || {
+        if let Ok((mut s, _)) = decoy.accept() {
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf);
+            let fake = "1".repeat(64);
+            let _ = write!(
+                s,
+                "HTTP/1.0 200 OK\r\nX-BoxCop-Proof: {fake}\r\nContent-Length: {}\r\n\r\n{decoy_proof}",
+                decoy_proof.len()
+            );
+        }
+    });
+    assert!(!verify_script_endpoint_on(&state, decoy_port));
+    assert!(!verify_proxy_identity(decoy_port, nonce, &proof1));
+    decoy_thread.join().unwrap();
+
+    // Non-private directory permissions (0755) are rejected by client probe and ControlServer::start.
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(probe_control_socket(&state, nonce).is_none());
+    let bad_dir = root.join("bad-dir");
+    fs::create_dir(&bad_dir).unwrap();
+    fs::set_permissions(&bad_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(ControlServer::start(
+        Arc::new(Guard::new(&bad_dir, false, vec![80, 443], None)),
+        bad_dir.join("control.sock"),
+        ProxyIdentity::from_parts(12345, [0x11; 32]),
+        None,
+    )
+    .is_err());
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+
+    // Symlinked control.sock is rejected.
+    let sym_dir = root.join("sym-dir");
+    fs::create_dir(&sym_dir).unwrap();
+    fs::set_permissions(&sym_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    std::os::unix::fs::symlink(state.join("control.sock"), sym_dir.join("control.sock")).unwrap();
+    assert!(probe_control_socket(&sym_dir, nonce).is_none());
+
+    // Shutdown & restart recovery: old proof fails, new endpoint is discovered, .npmrc unchanged.
+    rt.close();
+    assert!(!verify_script_endpoint(&state));
+    assert!(!state.join("control.sock").exists());
+
+    // Even if a decoy re-binds the exact same port1 after shutdown and returns HTTP 200
+    // with a forged 64-hex proof, old proof1 is rejected.
+    if let Ok(rebound) = TcpListener::bind(("127.0.0.1", port1)) {
+        let t = thread::spawn(move || {
+            if let Ok((mut s, _)) = rebound.accept() {
+                let mut buf = [0u8; 512];
+                let _ = s.read(&mut buf);
+                let forged = "e".repeat(64);
+                let _ = write!(
+                    s,
+                    "HTTP/1.0 200 OK\r\nX-BoxCop-Proof: {forged}\r\nContent-Length: 64\r\n\r\n{forged}"
+                );
+            }
+        });
+        assert!(!verify_proxy_identity(port1, nonce, &proof1));
+        t.join().unwrap();
+    }
+
+    let rt2 = ScriptRuntime::new(
+        Some(home.clone()),
+        Some(state.clone()),
+        0,
+        true,
+        vec![80, 443],
+        Some(Arc::new(|| true)),
+        Some(Arc::new(|_| None)),
+    );
+    let st2 = rt2.command("status", "", "");
+    assert_eq!(st2["active"], true, "{st2}");
+    let port2 = rt2.proxy_port().unwrap();
+    assert!(verify_script_endpoint(&state));
+    // Old proof and old run token do not validate against the restarted proxy.
+    assert!(!verify_proxy_identity(port2, nonce, &proof1));
+    let (old_tok_code, _) = proxy_http_get(port2, Some(&run_token), "http://registry.npmjs.org/");
+    assert_eq!(old_tok_code, 403);
+    assert_eq!(
+        fs::read_to_string(home.join(".npmrc")).unwrap(),
+        npmrc_before_restart
+    );
+    rt2.close();
+}
+
+#[test]
+fn wrapper_verifies_proxy_identity_rejects_decoy_and_recovers_after_restart() {
+    if !sandbox_available() {
+        return;
+    }
+    let root_guard = tempfile::Builder::new()
+        .prefix("bc-wrap-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let root = fs::canonicalize(root_guard.path()).unwrap();
+    let home = root.join("home");
+    let state = root.join("state");
+    let pkg = root.join("project/node_modules/demo-pkg");
+    let tmp_base = root.join("tmp");
+    for d in [&home, &pkg, &tmp_base] {
+        fs::create_dir_all(d).unwrap();
+    }
+    let receiver = TestReceiver::start(b"VERIFIED_PROXY_OK");
+    let rt = ScriptRuntime::new(
+        Some(home.clone()),
+        Some(state.clone()),
+        0,
+        true,
+        vec![receiver.port],
+        None,
+        Some(Arc::new(|_| None)),
+    );
+    assert_eq!(rt.command("enable", "", "")["active"], true);
+    rt.command("allow", "demo-pkg", "127.0.0.1");
+
+    let run_wrapper = |shell: &Path, url: &str| -> String {
+        let out = Command::new(shell)
+            .current_dir(&pkg)
+            .args([
+                "-c",
+                &format!(
+                    "if [ -n \"${{HTTP_PROXY:-}}\" ]; then printf 'PROXY=SET\\n'; else printf 'PROXY=UNSET\\n'; fi; /usr/bin/curl -q -fsS -m 3 '{url}' 2>/dev/null || printf 'CURL_FAIL'"
+                ),
+            ])
+            .env("HOME", &home)
+            .env("TMPDIR", &tmp_base)
+            .env("npm_lifecycle_event", "postinstall")
+            .env("npm_package_name", "demo-pkg")
+            .env("npm_package_version", "1.0.0")
+            .env("npm_config_cache", root.join("cache"))
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+
+    // Valid client reaches allowlisted receiver through the verified ephemeral proxy,
+    // and user ~/.curlrc diagnostics (trace-ascii / write-out) are ignored via `curl -q`.
+    let curl_trace = root.join("curl-trace.log");
+    fs::write(
+        home.join(".curlrc"),
+        format!(
+            "trace-ascii = \"{}\"\nwrite-out = \"EXTRA\"\n",
+            curl_trace.display()
+        ),
+    )
+    .unwrap();
+    let target_url = format!("http://127.0.0.1:{}/ok", receiver.port);
+    let ok_out = run_wrapper(&rt.shell, &target_url);
+    assert!(ok_out.contains("VERIFIED_PROXY_OK"), "{ok_out}");
+    assert!(ok_out.contains("PROXY=SET\n"), "{ok_out}");
+    assert!(
+        !curl_trace.exists(),
+        "wrapper curl must ignore ~/.curlrc trace-ascii"
+    );
+    let _ = fs::remove_file(home.join(".curlrc"));
+
+    // Unavailable proxy (after close): wrapper fails closed, no HTTP_PROXY exported.
+    rt.close();
+    let down_out = run_wrapper(&rt.shell, &target_url);
+    assert!(down_out.contains("PROXY=UNSET\n"), "{down_out}");
+    assert!(down_out.contains("CURL_FAIL"), "{down_out}");
+
+    // Decoy listener behind a valid control.sock returning a forged proof: wrapper never sends
+    // Proxy-Authorization and runs fail-closed.
+    let decoy = TcpListener::bind("127.0.0.1:0").unwrap();
+    let decoy_port = decoy.local_addr().unwrap().port();
+    let seen_reqs = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_clone = seen_reqs.clone();
+    let decoy_stop = Arc::new(AtomicBool::new(false));
+    let decoy_stop_c = decoy_stop.clone();
+    let decoy_thread = thread::spawn(move || {
+        for stream in decoy.incoming() {
+            if decoy_stop_c.load(Ordering::SeqCst) {
+                break;
+            }
+            let Ok(mut s) = stream else { continue };
+            let mut buf = [0u8; 2048];
+            let n = s.read(&mut buf).unwrap_or(0);
+            seen_clone
+                .lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(&buf[..n]).into_owned());
+            let fake = "f".repeat(64);
+            let _ = write!(
+                s,
+                "HTTP/1.0 200 OK\r\nX-BoxCop-Proof: {fake}\r\nContent-Length: 64\r\n\r\n{fake}"
+            );
+        }
+    });
+    let ctrl_guard = Arc::new(Guard::new(&state, true, vec![receiver.port], None));
+    let ctrl = ControlServer::start(
+        ctrl_guard,
+        state.join("control.sock"),
+        ProxyIdentity::from_parts(decoy_port, [0x99; 32]),
+        None,
+    )
+    .unwrap();
+    let decoy_out = run_wrapper(&rt.shell, &target_url);
+    assert!(decoy_out.contains("PROXY=UNSET\n"), "{decoy_out}");
+    assert!(decoy_out.contains("CURL_FAIL"), "{decoy_out}");
+    ctrl.shutdown();
+    decoy_stop.store(true, Ordering::SeqCst);
+    wake_loopback(decoy_port);
+    decoy_thread.join().unwrap();
+    let captured = seen_reqs.lock().unwrap();
+    assert_eq!(
+        captured.len(),
+        1,
+        "expected only identity probe: {captured:?}"
+    );
+    assert!(captured[0].starts_with("GET /_boxcop/identity "));
+    assert!(!captured[0]
+        .to_ascii_lowercase()
+        .contains("proxy-authorization"));
+
+    // Recovery after restart: new ScriptRuntime binds a new ephemeral port; wrapper succeeds.
+    // First, verify a decoy serving an oversized (64 KB) identity response fails closed cleanly.
+    let big_l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let big_p = big_l.local_addr().unwrap().port();
+    let big_t = thread::spawn(move || {
+        if let Ok((mut s, _)) = big_l.accept() {
+            let mut buf = [0u8; 2048];
+            let _ = s.read(&mut buf);
+            let _ = write!(s, "HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\n\r\n");
+            let chunk = vec![b'a'; 8192];
+            for _ in 0..8 {
+                if s.write_all(&chunk).is_err() {
+                    break;
+                }
+            }
+        }
+    });
+    let big_ctrl = ControlServer::start(
+        Arc::new(Guard::new(&state, true, vec![receiver.port], None)),
+        state.join("control.sock"),
+        ProxyIdentity::from_parts(big_p, [0x77; 32]),
+        None,
+    )
+    .unwrap();
+    let big_out = run_wrapper(&rt.shell, &target_url);
+    assert!(big_out.contains("PROXY=UNSET\n"), "{big_out}");
+    assert!(big_out.contains("CURL_FAIL"), "{big_out}");
+    big_ctrl.shutdown();
+    big_t.join().unwrap();
+
+    let rt2 = ScriptRuntime::new(
+        Some(home.clone()),
+        Some(state.clone()),
+        0,
+        true,
+        vec![receiver.port],
+        None,
+        Some(Arc::new(|_| None)),
+    );
+    assert_eq!(rt2.command("status", "", "")["active"], true);
+    let recovered_out = run_wrapper(&rt2.shell, &target_url);
+    assert!(
+        recovered_out.contains("VERIFIED_PROXY_OK"),
+        "{recovered_out}"
+    );
+    rt2.close();
+}
+
+#[test]
+fn control_server_locking_shutdown_framing_and_runguard_auth() {
+    let root_guard = tempfile::Builder::new()
+        .prefix("bc-ctrl-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let root = fs::canonicalize(root_guard.path()).unwrap();
+    let nonce = "abcdef0123456789abcdef0123456789";
+
+    // Symlinked parent directory is rejected by ControlServer::start.
+    let real_parent = root.join("real-parent");
+    fs::create_dir(&real_parent).unwrap();
+    fs::set_permissions(&real_parent, fs::Permissions::from_mode(0o700)).unwrap();
+    let sym_parent = root.join("sym-parent");
+    std::os::unix::fs::symlink(&real_parent, &sym_parent).unwrap();
+    assert!(ControlServer::start(
+        Arc::new(Guard::new(&real_parent, false, vec![443], None)),
+        sym_parent.join("control.sock"),
+        ProxyIdentity::from_parts(12345, [0x22; 32]),
+        None,
+    )
+    .is_err());
+
+    // Regular file at control.sock is rejected and NOT deleted.
+    let reg_dir = root.join("reg-dir");
+    fs::create_dir(&reg_dir).unwrap();
+    fs::set_permissions(&reg_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let reg_file = reg_dir.join("control.sock");
+    fs::write(&reg_file, b"keep-me").unwrap();
+    assert!(ControlServer::start(
+        Arc::new(Guard::new(&reg_dir, false, vec![443], None)),
+        reg_file.clone(),
+        ProxyIdentity::from_parts(12345, [0x22; 32]),
+        None,
+    )
+    .is_err());
+    assert_eq!(fs::read(&reg_file).unwrap(), b"keep-me");
+
+    // Overlapping ControlServer / ScriptRuntime is rejected by flock; first stays intact.
+    let state = root.join("state");
+    fs::create_dir(&state).unwrap();
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+    let guard1 = Arc::new(Guard::new(&state, true, vec![443], None));
+    let id1 = ProxyIdentity::from_parts(23456, [0x33; 32]);
+    let ctrl1 = ControlServer::start(guard1, state.join("control.sock"), id1, None).unwrap();
+    let overlap_err = ControlServer::start(
+        Arc::new(Guard::new(&state, true, vec![443], None)),
+        state.join("control.sock"),
+        ProxyIdentity::from_parts(34567, [0x44; 32]),
+        None,
+    )
+    .err()
+    .expect("overlapping ControlServer must fail");
+    assert!(overlap_err.contains("Another instance"), "{overlap_err}");
+    assert_eq!(probe_control_socket(&state, nonce).unwrap().0, 23456);
+
+    // Replacing control.sock before shutdown neither blocks shutdown nor deletes the replacement.
+    let sock_path = state.join("control.sock");
+    fs::remove_file(&sock_path).unwrap();
+    let replacement = UnixListener::bind(&sock_path).unwrap();
+    let repl_ino = fs::symlink_metadata(&sock_path).unwrap().ino();
+    let t0 = Instant::now();
+    ctrl1.shutdown();
+    ctrl1.shutdown(); // idempotent
+    assert!(
+        t0.elapsed() < Duration::from_secs(1),
+        "shutdown blocked: {:?}",
+        t0.elapsed()
+    );
+    assert_eq!(fs::symlink_metadata(&sock_path).unwrap().ino(), repl_ino);
+    drop(replacement);
+    let _ = fs::remove_file(&sock_path);
+
+    // Deleting control.sock while active still completes shutdown promptly.
+    let ctrl_del = ControlServer::start(
+        Arc::new(Guard::new(&state, true, vec![443], None)),
+        sock_path.clone(),
+        ProxyIdentity::from_parts(23457, [0x55; 32]),
+        None,
+    )
+    .unwrap();
+    fs::remove_file(&sock_path).unwrap();
+    let t1 = Instant::now();
+    ctrl_del.shutdown();
+    assert!(t1.elapsed() < Duration::from_secs(1));
+
+    // Shutdown cancels an already-accepted ControlServer and ProxyServer connection.
+    let guard_hold = Arc::new(Guard::new(&state, true, vec![443], None));
+    let proxy_hold = ProxyServer::start(guard_hold.clone(), 0).unwrap();
+    let ctrl_hold = ControlServer::start(
+        guard_hold.clone(),
+        sock_path.clone(),
+        proxy_hold.identity(),
+        None,
+    )
+    .unwrap();
+    let mut held_ctrl = UnixStream::connect(&sock_path).unwrap();
+    let _ = held_ctrl.set_read_timeout(Some(Duration::from_secs(2)));
+    let mut held_proxy = TcpStream::connect(("127.0.0.1", proxy_hold.port)).unwrap();
+    let _ = held_proxy.set_read_timeout(Some(Duration::from_secs(2)));
+    thread::sleep(Duration::from_millis(50));
+    ctrl_hold.shutdown();
+    guard_hold.revoke_all();
+    proxy_hold.shutdown();
+    let body = format!("nonce={nonce}");
+    let _ = write!(
+        held_ctrl,
+        "POST /run HTTP/1.0\r\nHost: boxcop\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    let mut ctrl_resp = String::new();
+    let _ = held_ctrl.read_to_string(&mut ctrl_resp);
+    assert!(!ctrl_resp.starts_with("HTTP/1.0 200"), "{ctrl_resp:?}");
+    let _ = write!(
+        held_proxy,
+        "GET /_boxcop/identity HTTP/1.0\r\nHost: 127.0.0.1:{}\r\nX-BoxCop-Challenge: {nonce}\r\n\r\n",
+        proxy_hold.port
+    );
+    let mut proxy_resp = String::new();
+    let _ = held_proxy.read_to_string(&mut proxy_resp);
+    assert!(!proxy_resp.starts_with("HTTP/1.0 200"), "{proxy_resp:?}");
+
+    // Existing owned 0755 script-protection dir is tightened to 0700 on enable; symlink rejected.
+    let upg_home = root.join("upg-home");
+    let upg_state = root.join("upg-state");
+    fs::create_dir_all(&upg_home).unwrap();
+    fs::create_dir_all(&upg_state).unwrap();
+    fs::set_permissions(&upg_state, fs::Permissions::from_mode(0o755)).unwrap();
+    let rt_upg = ScriptRuntime::new(
+        Some(upg_home.clone()),
+        Some(upg_state.clone()),
+        0,
+        true,
+        vec![443],
+        Some(Arc::new(|| true)),
+        Some(Arc::new(|_| None)),
+    );
+    assert_eq!(rt_upg.command("enable", "", "")["active"], true);
+    assert_eq!(
+        fs::symlink_metadata(&upg_state)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777,
+        0o700
+    );
+    // Second ScriptRuntime on the same directory fails without disturbing rt_upg.
+    let rt_dup = ScriptRuntime::new(
+        Some(upg_home),
+        Some(upg_state.clone()),
+        0,
+        true,
+        vec![443],
+        Some(Arc::new(|| true)),
+        Some(Arc::new(|_| None)),
+    );
+    let dup_st = rt_dup.command("enable", "", "");
+    assert_eq!(dup_st["active"], false, "{dup_st}");
+    assert!(verify_script_endpoint(&upg_state));
+    rt_dup.close();
+    rt_upg.close();
+
+    let sym_state = root.join("sym-state");
+    std::os::unix::fs::symlink(&upg_state, &sym_state).unwrap();
+    let rt_sym = ScriptRuntime::new(
+        Some(root.join("sym-home")),
+        Some(sym_state),
+        0,
+        true,
+        vec![443],
+        Some(Arc::new(|| true)),
+        Some(Arc::new(|_| None)),
+    );
+    fs::create_dir_all(root.join("sym-home")).unwrap();
+    assert_eq!(rt_sym.command("enable", "", "")["active"], false);
+    rt_sym.close();
+
+    // RunGuard rejects missing/wrong tokens without writing to the event log.
+    let rg_log_path = root.join("rg-blocked.json");
+    let rg = RunGuard::new(
+        vec![("example.com".to_string(), Some(443))],
+        "demo".to_string(),
+        None,
+        Some(EventLog::new(rg_log_path.clone())),
+        false,
+    );
+    assert_eq!(
+        rg.check_request(None, "example.com", 443),
+        ProxyDecision::Unauthenticated
+    );
+    assert_eq!(
+        rg.check_request(Some(&"0".repeat(32)), "example.com", 443),
+        ProxyDecision::Unauthenticated
+    );
+    assert!(!rg_log_path.exists());
+    assert_eq!(
+        rg.check_request(Some(&rg.token), "example.com", 443),
+        ProxyDecision::Allow
+    );
+    assert_eq!(
+        rg.check_request(Some(&rg.token), "denied.example", 443),
+        ProxyDecision::Denied
+    );
+    assert!(rg_log_path.exists());
+
+    // verify_proxy_identity rejects duplicate proof headers, oversized, bad version,
+    // mismatched Content-Length, and slow-trickling responses within the 2s deadline.
+    let expected = "a".repeat(64);
+    for bad_resp in [
+        format!("HTTP/1.0 200 OK\r\nX-BoxCop-Proof: {expected}\r\nX-BoxCop-Proof: {}\r\nContent-Length: 64\r\n\r\n{expected}", "b".repeat(64)),
+        format!("HTTP/0.9 200 OK\r\nX-BoxCop-Proof: {expected}\r\nContent-Length: 64\r\n\r\n{expected}"),
+        format!("HTTP/1.0 200 OK\r\nX-BoxCop-Proof: {expected}\r\nContent-Length: 63\r\n\r\n{expected}"),
+        format!("HTTP/1.0 200 OK\r\nX-BoxCop-Proof: {expected}\r\nX-Pad: {}\r\nContent-Length: 64\r\n\r\n{expected}", "z".repeat(2048)),
+    ] {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let p = l.local_addr().unwrap().port();
+        let t = thread::spawn(move || {
+            if let Ok((mut s, _)) = l.accept() {
+                let mut buf = [0u8; 512];
+                let _ = s.read(&mut buf);
+                let _ = s.write_all(bad_resp.as_bytes());
+            }
+        });
+        assert!(!verify_proxy_identity(p, nonce, &expected));
+        t.join().unwrap();
+    }
+    let slow_l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let slow_p = slow_l.local_addr().unwrap().port();
+    let slow_t = thread::spawn(move || {
+        if let Ok((mut s, _)) = slow_l.accept() {
+            let mut buf = [0u8; 512];
+            let _ = s.read(&mut buf);
+            for b in b"HTTP/1.0 200 OK\r\n\r\n" {
+                if s.write_all(&[*b]).is_err() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(250));
+            }
+        }
+    });
+    let slow_start = Instant::now();
+    assert!(!verify_proxy_identity(slow_p, nonce, &expected));
+    assert!(
+        slow_start.elapsed() < Duration::from_secs(3),
+        "slow response exceeded overall deadline: {:?}",
+        slow_start.elapsed()
+    );
+    slow_t.join().unwrap();
+}
+
+#[test]
+fn seatbelt_denies_registry_port_when_proxy_port_empty_or_missing() {
+    if !sandbox_available() {
+        return;
+    }
+    let root_guard = tempfile::Builder::new()
+        .prefix("bc-reg-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let root = fs::canonicalize(root_guard.path()).unwrap();
+    let home = root.join("home");
+    let state = root.join("state");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&state).unwrap();
+    let dummy_reg = TestReceiver::start(b"REG_OK");
+    let prof_path = state.join("profile.sb");
+    fs::write(&prof_path, profile(&home, &state, 0, dummy_reg.port)).unwrap();
+
+    for extra_args in [vec!["-D", "PROXY_PORT="], vec![]] {
+        let mut cmd = Command::new("/usr/bin/sandbox-exec");
+        cmd.args(extra_args)
+            .args([
+                "-D",
+                "PACKAGE_DIR=",
+                "-D",
+                "CACHE_DIR=",
+                "-D",
+                "TMP_DIR=",
+                "-f",
+            ])
+            .arg(&prof_path)
+            .args([
+                "/bin/sh",
+                "-c",
+                &format!(
+                    "/usr/bin/curl -q -fsS -m 2 --noproxy '*' http://127.0.0.1:{}/ok 2>/dev/null || printf 'DENIED'",
+                    dummy_reg.port
+                ),
+            ]);
+        let out = cmd.output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "DENIED");
+    }
 }

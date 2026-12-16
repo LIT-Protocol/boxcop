@@ -96,8 +96,12 @@ denies all network access except BoxCop's loopback listeners, and denies all
 filesystem writes except an allowlist (the active package directory, npm cache,
 an isolated per-run `TMPDIR`, and standard `/dev/*` devices) with a trailing deny
 on shell startup files, `~/.npmrc`, `~/.gitconfig`, `~/.ssh`, agent configs,
-LaunchAgents, and BoxCop's state folders. A local proxy on
-`127.0.0.1:8795` allows a destination only if it is on the built-in list or
+LaunchAgents, and BoxCop's state folders. An ephemeral loopback proxy
+(bound on `127.0.0.1` with `:0`, discovered over an owner-only Unix socket and verified via a
+port-bound HMAC-SHA256 challenge-response; see
+[local-service-discovery.md](local-service-discovery.md)) requires a valid
+per-run token for every request and allows a destination only if it is on the
+built-in list or
 allowed by the user for that package. Refused connections are recorded with the
 package name and the agent that started the install. The engine's `--contain`
 mode applies the same sandbox and proxy to one command given on the command line.

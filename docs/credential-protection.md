@@ -201,10 +201,31 @@ These tests cover the new credential boundary and network regression, not all si
 existing product layers. The VM's install gate reported `needs_setup` (its local
 listener was not answering); no passing install-gate claim is made. Replacement
 races, every agent UI, uninstallation
-and sustained event/deadline stress remain additional acceptance work. Subsequent
-extension refactors (such as the December 2026 fast-path and socket-handling
-changes) passed unit tests in CI (`swift test`) but have not yet been re-run
-through the signed VM acceptance harness.
+and sustained event/deadline stress remain additional acceptance work.
+
+## Recorded VM acceptance (2026-12-16)
+
+[Machine-readable evidence](evidence/credential-protection-2026-12-16.json) records
+the signed and notarized build of commit `6021b19` (build 1797459746) in the same
+VM (macOS 14.6.1, SIP enabled). With protection active,
+`credential_acceptance.py --expected deny` passed 42 checks and skipped 1 (an
+existing guest file it left alone), with zero response failures and zero
+unresolved paths; the run itself caused 274 blocked actions. Seen by hand and not
+in the report: the build replaced the installed extension without a new macOS
+approval.
+
+| What was checked, as a descendant of the signed Cursor executable | Result |
+| --- | --- |
+| `clonefile`, `link` and `rename` of a synthetic AWS SSO token, a rename onto an existing protected file and a `renameatx_np` swap into one were refused; the same calls on ordinary files succeeded. The service recorded `open`, `clone`, `link` and `rename` events. | Pass |
+| Reads of synthetic `gh` `hosts.yml`, `.kube/config`, `.docker/config.json`, `.git-credentials` and an SSH key with an unconventional name were denied. | Pass |
+| A key inside `~/.gnupg/private-keys-v1.d`, made a link to another folder, was denied. | Pass |
+| The agent could read `~/.npmrc`, and its `npm config get registry` and `npm config get script-shell` returned BoxCop's values. | Pass |
+| 200 repeated reads and 50 short-lived descendants were all denied; hard links, symlinks and a case alias were denied; public keys and ordinary files were readable. | Pass |
+| After **Allow for 5 minutes** on a block, the same process could read that file for 299.5 seconds and was denied again after that. `/bin/cat`, a second process of the same executable and a different file stayed denied throughout. | Pass, by hand |
+
+Not shown by this run: the `copyfile` and `exchangedata` events, pause and resume,
+Full Disk Access revocation, upgrade races, sustained deadline stress, and any
+agent other than the synthetic Cursor probe.
 
 ## Broader signed VM acceptance checklist
 

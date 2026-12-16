@@ -89,8 +89,8 @@ These are not fixed. Most are design limits that need more than a patch.
   (both source and `existing_file` to cover `RENAME_SWAP`), `AUTH_LINK`,
   `AUTH_COPYFILE`, and `AUTH_EXCHANGEDATA` alongside `AUTH_OPEN`, plus
   protected ancestor directories on those whole-entry operations. Covered by
-  synthetic-fixture unit tests (`swift test`), not yet verified on a live signed
-  VM. Asking an untracked process outside the agent's tree to read a credential,
+  synthetic-fixture unit tests (`swift test`); clone, link and rename were also
+  verified on a live signed VM in December 2026, copyfile and exchangedata were not. Asking an untracked process outside the agent's tree to read a credential,
   or reading via inherited FDs/env vars/Keychain, remains outside this boundary.
 - **The bundled threat list matches by hostname only.** A listed domain covers
   its subdomains, as the source list intends, but

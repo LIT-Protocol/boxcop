@@ -223,9 +223,9 @@ descriptors. Uses
 an unmuted serial ES callback across system file opens, temporary 5-minute
 exceptions do not carry across retried short-lived commands (`git`, `ssh`),
 `~/.npmrc` is left readable so agent-run npm keeps BoxCop's routing, and signed VM
-acceptance has only been run once against a synthetic Cursor probe (not live
-interactive sessions across all four agents, and not re-run since recent
-extension refactors). See [credential-protection.md](credential-protection.md),
+acceptance has only been run against a synthetic Cursor probe (most recently in
+December 2026, without the copyfile and exchangedata events; not live interactive
+sessions across all four agents). See [credential-protection.md](credential-protection.md),
 [security-audit.md](security-audit.md), and [threat-model.md](threat-model.md).
 
 **Reference tools.**

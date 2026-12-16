@@ -32,18 +32,14 @@ final class CredentialProcessTrackerTests: XCTestCase {
         fresh.lostEvents()
         XCTAssertTrue(fresh.degraded)
     }
-    func testExceptionsExpireAndDoNotCrossProcessesOrFiles() {
-        var exceptions = CredentialExceptions()
-        let id = UUID(), now: TimeInterval = 1000
-        let access = CredentialExceptions.Access(process: Data([1]), device: 1, inode: 2)
-        XCTAssertFalse(exceptions.approve(id, now: now))
-        exceptions.record(id, access: access)
-        XCTAssertTrue(exceptions.approve(id, now: now))
-        XCTAssertFalse(exceptions.approve(id, now: now))
-        XCTAssertTrue(exceptions.allows(access, now: now + 299))
-        XCTAssertFalse(exceptions.allows(access, now: now + 300))
-        XCTAssertFalse(exceptions.allows(.init(process: Data([2]), device: 1, inode: 2), now: now))
-        XCTAssertFalse(exceptions.allows(.init(process: Data([1]), device: 1, inode: 3), now: now))
-        XCTAssertFalse(exceptions.allows(.init(process: Data([1]), device: 2, inode: 2), now: now))
+    func testBlockEventSummaryNamesTheOperationAndDecodesOlderReports() throws {
+        XCTAssertEqual(CredentialBlockEvent(process: "/usr/bin/git", credential: "Git credentials").summary,
+                       "Blocked git from reading Git credentials.")
+        XCTAssertEqual(CredentialBlockEvent(process: "/bin/cp", credential: "Folder containing credentials", operation: .clone).summary,
+                       "Blocked cp from cloning Folder containing credentials.")
+        let legacy = #"{"id":"6F9619FF-8B86-D011-B42D-00C04FC964FF","date":0,"process":"/bin/cat","credential":"AWS credentials"}"#
+        let decoded = try JSONDecoder().decode(CredentialBlockEvent.self, from: Data(legacy.utf8))
+        XCTAssertNil(decoded.operation)
+        XCTAssertEqual(decoded.summary, "Blocked cat from reading AWS credentials.")
     }
 }

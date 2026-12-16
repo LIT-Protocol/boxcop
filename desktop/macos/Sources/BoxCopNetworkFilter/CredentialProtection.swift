@@ -54,7 +54,7 @@ final class CredentialProtection {
 
     func allowTemporarily(_ id: UUID) -> String {
         client?.allowTemporarily(id) == true
-            ? "Allowed this process to read this file for five minutes. Retry the action."
+            ? "For five minutes, this program may do the blocked action on this file when an agent runs it. Retry the action."
             : "This block has expired. Retry the action to create a new event."
     }
 

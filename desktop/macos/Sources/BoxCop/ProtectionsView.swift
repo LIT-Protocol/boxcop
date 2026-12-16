@@ -462,26 +462,26 @@ private struct CredentialProtectionDetails: View {
             }
             Text(network.credentials?.detail ?? (network.provisioning.available ? "Enable system protection to protect credential files. macOS will ask for extension approval and Full Disk Access." : "Requires a signed build with the Endpoint Security extension."))
                 .font(.system(size: 12.5)).fixedSize(horizontal: false, vertical: true)
-            Text("Protects common SSH, AWS, Google Cloud and package-registry credential files. Restart agents after enabling.")
+            Text("Protects common SSH, cloud (AWS, Google Cloud, Azure), GitHub CLI, Git, Docker, Kubernetes, GnuPG and PyPI/netrc credential files. Restart agents after enabling.")
                 .font(.system(size: 12.5)).fixedSize(horizontal: false, vertical: true)
             DisclosureGroup("Coverage and limitations", isExpanded: $showLimits) {
-                Text("Covers signed Claude, Claude Code, Codex CLI and Cursor processes and tracked descendants. Restart agents after enabling. Unsigned tools and existing detached helpers may be unprotected. Credential APIs, inherited file handles and custom key locations are not covered. Newly replaced files accessed through aliases may be missed until the next index refresh.")
+                Text("Covers signed Claude, Claude Code, Codex CLI and Cursor processes and tracked descendants. Restart agents after enabling. Unsigned tools and existing detached helpers may be unprotected. Credential APIs (including the Keychain), ~/.npmrc, inherited file handles and custom key locations are not covered. Newly replaced files accessed through aliases may be missed until the next index refresh.")
                     .font(.system(size: 11.5)).foregroundStyle(Palette.quiet)
             }
             if network.credentials?.state == "needsPermission" {
                 Button("Open Full Disk Access") { network.openFullDiskAccess() }.buttonStyle(.quiet)
             }
             if let status = network.credentials {
-                Text("\(status.blocked) reads blocked this session · \(status.unresolved) unresolved paths · \(status.responseFailures) response failures")
+                Text("\(status.blocked) actions blocked this session · \(status.unresolved) unresolved paths · \(status.responseFailures) response failures")
                     .font(.system(size: 11.5)).foregroundStyle(Palette.quiet)
                 ForEach(Array(status.events.reversed().prefix(5))) { event in
                     HStack {
-                        Text("Blocked \(URL(fileURLWithPath: event.process).lastPathComponent) from reading \(event.credential).")
+                        Text(event.summary)
                             .font(.system(size: 12))
                         Spacer()
                         Button("Allow for 5 minutes") { network.allowCredentialRead(event.id) }
                             .buttonStyle(.quiet).disabled(network.busy || paused)
-                            .help("Allows only this process incarnation and this file, not its children or other agents.")
+                            .help("For five minutes, agents may run this same program (matched by its code signature) to do this action on this file. Other programs and other files stay blocked.")
                     }
                 }
             }

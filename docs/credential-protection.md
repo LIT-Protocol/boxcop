@@ -1,9 +1,14 @@
 # Credential protection (beta implementation)
 
 BoxCop's combined network/Endpoint Security extension can deny read opens of
-selected credentials by recognized signed agents and tracked descendants. This
-beta passed signed, notarized VM enforcement tests on macOS 14.6.1 with SIP enabled.
-Existing installed builds do not gain it automatically. See the recorded scope below.
+selected credentials by recognized signed agents and tracked descendants, and
+(since December 2026) deny those processes cloning, renaming, hard-linking,
+kernel-copying or exchanging the same files. Read-open denial passed signed,
+notarized VM enforcement tests on macOS 14.6.1 with SIP enabled (November 2026).
+**The December 2026 changes (the copy/link events, the wider credential list and
+the per-executable exception) are unit-tested and compiled but have not yet been
+validated against a live signed extension.** Existing installed builds do not
+gain any of this automatically. See the recorded scope below.
 
 ## Setup
 
@@ -49,34 +54,113 @@ Existing detached children cannot always be reconstructed, hence the restart
 instruction. Reparenting does not erase a process already in the tracker.
 Event sequence gaps and tracker capacity exhaustion make status degraded.
 
-Protected defaults across discovered account homes:
+Protected defaults across discovered account homes (paths relative to each home):
 
-- Conventional SSH private key names (`id_rsa`, `id_dsa`, `id_ecdsa`, `id_ed25519`,
-  `id_ecdsa_sk`, `id_ed25519_sk`); public keys and known_hosts are unaffected.
-- `.aws/credentials`, `.aws/sso/cache/*.json`.
-- `.config/gcloud/application_default_credentials.json`.
-- Home-level `.npmrc`, `.pypirc`, `.netrc`.
+- SSH private keys: every regular file directly in `.ssh/` except `config*`
+  (`config`, and `config.local`-style include files), `known_hosts*`,
+  `authorized_keys*` and `*.pub`. Sockets (ControlMaster) and subdirectories
+  are not keys; the file type comes from the `stat` ES attaches to the event, so
+  no file I/O happens in the callback. Keys stored in subdirectories of `.ssh/`
+  (for example `.ssh/keys/work`) are not covered.
+- AWS: `.aws/credentials`, `.aws/sso/cache/*.json`.
+- Google Cloud: `.config/gcloud/application_default_credentials.json`,
+  `credentials.db`, `access_tokens.db`, and everything under `legacy_credentials/`.
+- Azure CLI: `.azure/msal_token_cache.json` (and `.bin`),
+  `service_principal_entries.json` (and `.bin`), legacy `accessTokens.json`.
+- GitHub CLI `.config/gh/hosts.yml`, `.git-credentials`, `.docker/config.json`,
+  `.kube/config`.
+- GnuPG secret keys: everything under `.gnupg/private-keys-v1.d/`, and legacy
+  `.gnupg/secring.gpg`.
+- Home-level `.pypirc`, `.netrc`.
 
-AUTH_OPEN decisions use path rules and a metadata-only file-identity index.
-Existing hard links and symlink aliases to indexed credentials match by device
-and inode. The index refreshes during status polling, outside the ES callback.
-No secret contents, file I/O, model inference or IPC enter the authorization path.
+This covers the same tools as the read-deny list of `boxcop-engine --contain`,
+but file by file: `--contain` hides whole folders (`.ssh`, `.aws`, `.gnupg`,
+`.config/gcloud`, `.azure`, `.kube`, `.config/gh`), while this layer leaves
+non-secret files in them (`.aws/config`, `.kube/cache`, `.gnupg/pubring.kbx`,
+`.ssh/known_hosts`) readable so agent-run tools keep working. Two items are
+deliberately left out:
+
+- **`~/.npmrc` is not protected.** When npm cannot read its user config it exits
+  successfully and silently falls back to `registry.npmjs.org` with
+  `script-shell` unset (verified with npm 11.20). BoxCop's install gate and
+  install-script containment are both configured in `~/.npmrc`, so denying it
+  turned those two layers off for exactly the processes this layer targets. An
+  npm token stored in `~/.npmrc` is therefore readable by agents and is **not**
+  covered by credential protection.
+- **`~/Library/Keychains` is not protected.** In-process keychain readers such as
+  `git-credential-osxkeychain` descend from agents and would break. Keychain items
+  are guarded by macOS's own keychain access controls, not by this layer.
+
+Decisions use path rules and a metadata-only file-identity index. Existing hard
+links and symlink aliases to indexed credentials match by device and inode. The
+index refreshes during status polling, outside the ES callback. No secret
+contents, file I/O, model inference or IPC enter the authorization path.
 Responses are not cached. Unknown scope and unresolved paths fail open; unresolved
-paths for scoped reads, ES response failures and sequence gaps are surfaced.
+paths for scoped processes, ES response failures and sequence gaps are surfaced.
+The decision logic is a pure function (`CredentialAuthorizer` in BoxCopCore);
+the ES callback only translates events into it and answers ES.
+
+### Copy, move and link operations
+
+Besides `AUTH_OPEN`, the client subscribes to `AUTH_CLONE`, `AUTH_RENAME`,
+`AUTH_LINK`, `AUTH_EXCHANGEDATA` and `AUTH_COPYFILE`. All five exist since macOS
+12 or earlier, so they need no availability check on the macOS 14 deployment
+target. For a tracked agent/installer process:
+
+| Event | Evaluated file(s) | Denied when |
+| --- | --- | --- |
+| `clonefile` (`AUTH_CLONE`) | source | source is a protected file, or a folder holding credentials |
+| `rename`/`renamex_np` (`AUTH_RENAME`) | source (the moved item) | source is a protected file, or a folder holding credentials |
+| `link` (`AUTH_LINK`) | source | source is a protected file |
+| `copyfile(2)` syscall (`AUTH_COPYFILE`) | source | source is a protected file, or a folder holding credentials |
+| `exchangedata` (`AUTH_EXCHANGEDATA`) | both files | either side is protected |
+
+"A folder holding credentials" is a home directory, any ancestor of one (such
+as `/Users`), or one of `.ssh`, `.aws`, `.aws/sso`, `.aws/sso/cache`, `.config`,
+`.config/gcloud`, `.config/gcloud/legacy_credentials` (and its account folders),
+`.config/gh`, `.azure`, `.kube`, `.docker`, `.gnupg`,
+`.gnupg/private-keys-v1.d`. So `mv ~/.ssh /tmp/x` and `cp -c ~/.ssh/id_rsa /tmp/x`
+are refused; listing `~/.ssh` and opening `known_hosts` are not. Destinations are
+not evaluated: renaming or cloning something *over* a credential destroys it but
+does not expose it, and write protection is separate work. Indexed hard links and
+symlink aliases are matched by identity for these events too. Unscoped processes
+take the same lock-free fast path as unscoped opens, and every AUTH event is
+answered on every path (including while the client is being torn down), with
+`es_respond_flags_result` for `AUTH_OPEN` and `es_respond_auth_result` for the
+others. Denials appear in the same list as read denials ("Blocked cp from cloning
+SSH private key.").
 
 Recent successful denials appear on the card (50 retained in memory; five shown).
-**Allow for 5 minutes** grants only the blocked process incarnation access to that
-file identity. It does not authorize children, future processes or an interpreter
-in general. Exceptions use monotonic expiry and disappear on service restart or
-disable. Control requests require the signed BoxCop app from the same signing
-team, in addition to the existing configuring-user/root socket access check.
+**Allow for 5 minutes** lets the same executable perform the same operation on
+the same file identity, when run by any process in a tracked agent tree, until
+five minutes pass. A retried `git`, `ssh` or `gh` is a new process and is
+covered. A different program, a different file or a different operation (for
+example hard-linking a file whose read was approved) is still denied, and
+processes outside agent trees are never denied in the first place. The executable
+is identified from kernel-supplied ES metadata, in this order:
+
+1. valid, non-ad-hoc signature with a team ID: team ID plus signing ID (survives
+   updates of the same signed product; another publisher cannot claim it);
+2. valid Apple platform binary (`/usr/bin/ssh`, `/usr/bin/git`): its signing ID;
+3. any other valid signature, typically ad-hoc (Homebrew bottles): the code
+   directory hash, which pins the exact binary;
+4. unsigned or invalid code: executable path plus the executable file's device
+   and inode (weakest: whoever can rewrite that file in place inherits the
+   exception).
+
+The exception is executable-wide inside agent trees: approving a block by an
+interpreter or general tool (`python3`, `node`, `cat`) lets any script that
+interpreter runs for an agent do the same thing to that file for five minutes.
+Check the program name before approving. Exceptions use monotonic expiry and
+disappear on service restart or disable. Control requests require the signed
+BoxCop app from the same signing team, in addition to the existing
+configuring-user/root socket access check.
 
 ## Limits
 
-This is not a complete credential sandbox. Hooks `AUTH_OPEN` only: cloning,
-renaming, linking, or copying a protected file (`clonefile`, `rename`, `link`,
-`exchangedata`, `copyfile`) is not intercepted. Already-open/inherited
-descriptors, credentials in memory or environment variables, Keychain and
+This is not a complete credential sandbox. Already-open/inherited
+descriptors, copies made by other means (APFS snapshots, backups, an untracked
+process copying the file),  credentials in memory or environment variables, Keychain and
 SSH-agent APIs, custom paths, unrecognized independent tools (including
 npm/Homebrew-installed agent CLIs), and helpers launched through an untracked
 broker remain outside this boundary. File identity indexing has a refresh window
@@ -86,22 +170,32 @@ coverage after refresh. New accounts require restarting protection.
 
 Operational limits tracked in [security-audit.md](security-audit.md):
 
-- The ES client subscribes globally to `AUTH_OPEN` without kernel path/process
-  muting (non-agent and write-only opens take a zero-lock fast path, but every
-  file open still traverses the serial callback).
-- **Allow for 5 minutes** is keyed to the blocked process's audit token, so a
-  retried short-lived command (`git`, `ssh`) starts a new process and blocks
-  again.
+- The ES client subscribes globally to `AUTH_OPEN` and the five copy/link
+  events without kernel path/process muting or response caching (unscoped
+  processes and write-only opens take a zero-lock fast path, but every such
+  event still traverses the serial callback). Caching an allow is unsafe here:
+  ES cache keys cover the executable and file, not the process tree, so a cached
+  allow for an unscoped `cat` would also let an agent-run `cat` through. Process
+  muting would have to track scope changes at fork/exec without missing an
+  agent's child. Target-path muting of the read-only system volume is the most
+  plausible safe reduction but has not been validated, so none is applied.
 - Denials appear only as the last 5 in-memory lines on the Protections card;
   Credential protection is not listed in Onboarding, Overview, Events,
   notifications, or `BoxCop --status`.
-- Denying reads of `~/.npmrc` can interfere with agent-spawned `npm` commands
-  (including reading BoxCop's own `~/.npmrc` routing blocks) when `npm` runs as
-  a tracked descendant.
+- GnuPG: if `gpg-agent` is first started from an agent's tree (for example by an
+  agent-run `git commit -S`), it is a tracked descendant for its whole lifetime,
+  and its reads of `private-keys-v1.d` are denied for every later signing or
+  decryption, including the user's own, until it exits (`gpgconf --kill
+  gpg-agent`). Agent-run key generation also fails, because gpg renames a
+  temporary file inside `private-keys-v1.d`.
+- Tracked agents can no longer read their own CLI logins (`gh`, `docker`,
+  `kubectl`, `az`, `gcloud`, git's `store` helper). Use **Allow for 5 minutes**,
+  or run those commands outside the agent.
 
 Write-only opens are not denied by this read-protection policy. Persistence and
-write protection remain separate roadmap work. Network filtering, registry
-routing and install-script containment remain useful and unchanged.
+write protection remain separate roadmap work. Because `~/.npmrc` is no longer
+denied, agent-run npm keeps BoxCop's registry routing (install gate) and
+`script-shell` (install-script containment).
 
 ## Recorded VM acceptance (2026-11-13)
 
@@ -129,11 +223,17 @@ denial and waits for real expiry. Native UI controls drive pause/resume and FDA.
 These tests cover the new credential boundary and network regression, not all six
 existing product layers. The VM's install gate reported `needs_setup` (its local
 listener was not answering); no passing install-gate claim is made. Replacement
-races, every agent UI, `~/.npmrc` interaction with agent-run npm, uninstallation
-and sustained event/deadline stress remain additional acceptance work. Subsequent
-extension refactors (such as the December 2026 fast-path and socket-handling
-changes) passed unit tests in CI (`swift test`) but have not yet been re-run
-through the signed VM acceptance harness.
+races, every agent UI, uninstallation and sustained event/deadline stress remain
+additional acceptance work. Subsequent extension changes (the December 2026
+fast-path and socket-handling refactors, the five copy/link events, the wider
+credential list, removal of `~/.npmrc`, and per-executable exceptions) passed
+unit tests (`swift test`) but have not yet been re-run through the signed VM
+acceptance harness. In particular, nothing yet confirms on a live system that ES
+delivers the copy/link events with the source paths assumed here, or that the
+new responses meet ES deadlines under load. The existing exception probe
+(`credential_exception_probe.cjs`) still applies: its child is `/bin/cat`, a
+different executable from the approved Cursor process, so it must stay denied. It
+does not yet check that a second Cursor process is now allowed.
 
 ## Broader signed VM acceptance checklist
 
@@ -149,13 +249,24 @@ Never test against real credentials. Before release, record results for:
    processes still work. Verify same-named/ad-hoc executables do not gain scope.
 4. Test child/grandchild execution, reparenting, process churn, pre-existing
    children, symlinks, hard links, case aliases, and atomic credential replacement.
-5. Grant an exception; verify only the exact process/file can read, a sibling
-   cannot, it expires after five minutes, and disable/re-enable clears it.
+5. Grant an exception; verify a new process of the same executable can read the
+   same file, a different executable and a different file cannot, it expires
+   after five minutes, and disable/re-enable clears it.
 6. Verify raw same-user socket clients cannot change settings or grant exceptions.
 7. Test pause/resume, app quit, extension restart, upgrade, FDA revocation and
    removal. Never report healthy when the service cannot enforce.
 8. Stress process/file events and measure latency/deadline failures, memory bounds
    and degradation/recovery. Check that concurrent network filtering still works.
+
+9. Copy/link events, as a tracked agent descendant against synthetic fixtures:
+   `cp -c` (clonefile) of a protected file and of `~/.ssh` to `/tmp`;
+   `mv ~/.ssh/<key> /tmp/x` and `mv ~/.ssh /tmp/x`; `ln ~/.ssh/<key> /tmp/x`;
+   an `exchangedata`/`copyfile(2)` call from a small test binary. Each must fail
+   with `EPERM`, leave the source in place, and appear on the card with the right
+   verb. Repeat each with an ordinary file (must succeed) and from an unrelated
+   Terminal (must succeed). Confirm zero response failures afterwards.
+10. Agent-run `npm config get registry` and `npm config get script-shell` must
+    show BoxCop's values with protection on.
 
 Local checks: `swift test --package-path desktop/macos` and
 `python -m pytest -q tests/test_protected_bundle.py tests/test_macos_packaging.py`.

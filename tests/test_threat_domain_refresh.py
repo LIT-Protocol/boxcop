@@ -49,6 +49,10 @@ def test_refresh_pins_revision_and_hash(upstream, tmp_path):
     # A list that blocks the update or feed host could never be repaired by an update.
     (feed(extra=['raw.githubusercontent.com']), 'common service roots'),
     (feed(extra=['registry.npmjs.org']), 'common service roots'),
+    # Entries cover their subdomains at runtime, so a parent of a needed host blocks it too.
+    (feed(extra=['githubusercontent.com']), 'githubusercontent.com'),
+    (feed(extra=['npmjs.org']), 'npmjs.org'),
+    (feed(extra=['pythonhosted.org']), 'pythonhosted.org'),
     (feed().replace(b'entries: 1500', b'entries: many'), 'header says'),
     (feed(extra=['*.wild.example']), 'Malformed'),
     (feed(extra=['10.0.0.1']), 'Malformed'),
@@ -74,6 +78,20 @@ def test_stale_shrunken_or_relicensed_lists_fail(upstream, tmp_path):
         refresh.refresh(tmp_path / 'other')
 
 
+def test_parent_domain_guard_stops_at_two_labels_and_label_boundaries():
+    assert refresh.covering_domains('raw.githubusercontent.com') == ['raw.githubusercontent.com', 'githubusercontent.com']
+    # Siblings, look-alikes and children of a needed host are not parents of it.
+    assert refresh.blocked_protected_hosts({'notnpmjs.org', 'evil.registry.npmjs.org', 'gist.github.com',
+                                            'usercontent.com', 'bad.example'}) == []
+    assert refresh.blocked_protected_hosts({'npmjs.org', 'bad.example'}) == ['npmjs.org']
+
+
+def test_manifest_describes_runtime_matching(upstream, tmp_path):
+    _, manifest = refresh.refresh(tmp_path)
+    assert manifest['matching'] == refresh.MATCHING
+    assert 'subdomains' in manifest['matching']
+
+
 def test_python_normalize_matches_runtime_rules():
     assert refresh.normalize('Evil.Example.') == 'evil.example'
     assert refresh.normalize('xn--80ak6aa92e.com') == 'xn--80ak6aa92e.com'
@@ -89,3 +107,4 @@ def test_bundled_snapshot_matches_its_manifest():
     assert len(domains) == manifest['count']
     assert published.strftime('%Y-%m-%dT%H:%M:%SZ') == manifest['publishedAt']
     assert manifest['revision'] in manifest['sourceURL']
+    assert manifest['matching'] == refresh.MATCHING

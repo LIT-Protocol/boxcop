@@ -32,13 +32,17 @@ MIN_DOMAINS = 1_000
 MIN_RATIO_OF_PREVIOUS = 0.5
 NEVER_LISTED = ['apple.com', 'google.com', 'github.com', 'cloudflare.com',
                 'anthropic.com', 'openai.com', 'example.com',
-                # Matching is exact-host, so name the hosts themselves. A list that blocks
-                # BoxCop's own update, feed or model downloads could not be repaired by an update.
+                # A list that blocks BoxCop's own update, feed, registry or model hosts could
+                # not be repaired by an update. Entries cover their subdomains at runtime, so
+                # parse() rejects these hosts and every parent domain of them (for example
+                # githubusercontent.com or npmjs.org), not only exact entries.
                 'www.apple.com', 'www.google.com', 'www.github.com', 'api.github.com',
                 'raw.githubusercontent.com', 'objects.githubusercontent.com',
                 'release-assets.githubusercontent.com', 'codeload.github.com', 'huggingface.co',
                 'registry.npmjs.org', 'pypi.org', 'files.pythonhosted.org', 'crates.io',
-                'api.anthropic.com', 'api.openai.com']
+                'nodejs.org', 'api.anthropic.com', 'api.openai.com']
+# Must describe NetworkThreatPolicy.match.
+MATCHING = 'listed domain and its subdomains, at DNS label boundaries'
 LABEL = re.compile(r'[a-z0-9-]{1,63}')
 SHA = re.compile(r'[0-9a-f]{40}')
 
@@ -87,6 +91,17 @@ def normalize(value):
     return host
 
 
+def covering_domains(host):
+    """host and its parent domains down to two labels: what a listed entry must not be."""
+    labels = host.split('.')
+    return ['.'.join(labels[i:]) for i in range(len(labels) - 1)]
+
+
+def blocked_protected_hosts(domains):
+    """Listed entries that would block a host BoxCop needs, exactly or as a parent domain."""
+    return sorted({parent for host in NEVER_LISTED for parent in covering_domains(host)} & domains)
+
+
 def parse(data):
     if len(data) > MAX_BYTES:
         raise RefreshError('Threat list exceeds the runtime size limit')
@@ -106,7 +121,7 @@ def parse(data):
         domains.add(host)
     if not MIN_DOMAINS <= len(domains) <= MAX_DOMAINS:
         raise RefreshError(f'Unexpected threat list size: {len(domains)}')
-    listed = sorted(set(NEVER_LISTED) & domains)
+    listed = blocked_protected_hosts(domains)
     if listed:
         raise RefreshError(f'Threat list blocks common service roots: {", ".join(listed)}')
     try:
@@ -149,7 +164,7 @@ def refresh(destination=DESTINATION, revision=None, max_age_days=None):
         'sourceURL': raw + LIST_PATH,
         'sha256': hashlib.sha256(data).hexdigest(),
         'license': 'GPL-3.0',
-        'matching': 'exact hostname only',
+        'matching': MATCHING,
         'count': len(domains),
     }
     if previous.get('sha256') == manifest['sha256']:

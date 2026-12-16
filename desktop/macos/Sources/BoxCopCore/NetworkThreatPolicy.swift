@@ -24,7 +24,14 @@ public struct NetworkThreatStatus: Codable, Sendable {
     }
 }
 
-/// Immutable in-memory exact-host matches. No network, DNS lookup, payload inspection or suffix inference.
+/// Immutable in-memory list matches. No network, DNS lookup or payload inspection.
+///
+/// The bundled list is HaGeZi's `wildcard/*-onlydomains` format: each entry names a domain
+/// together with all of its subdomains. A hostname therefore matches when it, or any parent
+/// domain of at least two labels, is listed. Matching is by whole DNS labels, so a listed
+/// `listed.example` blocks `cdn.listed.example` but not `notlisted.example`, and a bare
+/// top-level domain is never looked up. User rules (NetworkUserRulePolicy) keep their own
+/// exact / `*.` semantics.
 public struct NetworkThreatPolicy: Sendable {
     public static let testHostname = "malware-test.boxcop.test"
     public let domains: Set<String>
@@ -65,10 +72,23 @@ public struct NetworkThreatPolicy: Sendable {
             if host == Self.testHostname {
                 return .init(hostname: host, source: "BoxCop harmless test", revision: "1", reason: "Reserved test hostname; no malware involved")
             }
-            if domains.contains(host) {
-                return .init(hostname: host, source: source, revision: revision, reason: "Exact hostname appears in the bundled threat list")
+            if let listed = listedDomain(covering: host) {
+                let reason = listed == host
+                    ? "Hostname appears in the bundled threat list"
+                    : "Parent domain \(listed) appears in the bundled threat list, which covers its subdomains"
+                return .init(hostname: host, source: source, revision: revision, reason: reason, rule: listed)
             }
         }
         return nil
+    }
+    /// The listed entry equal to `host` or to one of its parent domains, checked from the most
+    /// specific name down to two labels. `host` must already be normalized.
+    public func listedDomain(covering host: String) -> String? {
+        var candidate = Substring(host)
+        while true {
+            guard let dot = candidate.firstIndex(of: ".") else { return nil }
+            if domains.contains(String(candidate)) { return String(candidate) }
+            candidate = candidate[candidate.index(after: dot)...]
+        }
     }
 }

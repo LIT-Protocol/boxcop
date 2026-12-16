@@ -25,6 +25,18 @@ final class EventFeedTests: XCTestCase {
                     guidance: "Update to a patched release.", fixedVersions: "18.20.4", checkedAt: now.addingTimeInterval(-3600))
     }
 
+    func testThreatReasonNamesTheListedParentDomain() throws {
+        func row(_ threat: NetworkThreatMatch) throws -> FeedEvent {
+            try XCTUnwrap(FeedEvent(network: NetworkActivityEvent(remoteAddress: "192.0.2.9", remotePort: "443", localAddress: nil, localPort: nil,
+                hostname: threat.hostname, hostnameSource: "flow_remote_hostname", url: nil, transport: "tcp",
+                socketFamily: 2, socketType: 1, socketProtocol: 6, flowType: "socket", threat: threat)))
+        }
+        let parent = try row(NetworkThreatMatch(hostname: "cdn.bad.example", source: "Threat list", revision: "r1", reason: "parent", rule: "bad.example"))
+        XCTAssertTrue(parent.reason.hasPrefix("cdn.bad.example is under bad.example, which is on the list"), parent.reason)
+        let exact = try row(NetworkThreatMatch(hostname: "bad.example", source: "Threat list", revision: "r1", reason: "exact", rule: "bad.example"))
+        XCTAssertTrue(exact.reason.hasPrefix("bad.example is on the list"), exact.reason)
+    }
+
     func testMergeTakesEverySourceAndOnlyBlockedConnections() {
         let rows = EventFeed.merge(security: [security("a", .installGate, .blocked, at: -10, package: "evil-pkg"), security("w", .agentActions, .warned, at: -30)],
                                    network: [network(at: -5, blocked: true), network(at: -4, blocked: false)], findings: [finding("f1")])

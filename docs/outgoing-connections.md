@@ -44,16 +44,28 @@ but do not know about newer threats. The release workflow runs
 `desktop/macos/scripts/refresh_threat_domains.py`, which pins the newest upstream
 commit, validates the list with the runtime's host rules and rewrites the snapshot
 and manifest before building; a list older than two days, malformed, or less than
-half the previous size fails the release. Each release attaches the shipped
+half the previous size fails the release. So does a list that names a host BoxCop
+needs to update or repair itself (update, feed, registry and model hosts) or any
+parent domain of one, such as `githubusercontent.com` or `npmjs.org`, since an
+entry covers its subdomains. Each release attaches the shipped
 `threat-domains-manifest.json`. Run the same script locally to commit a refreshed
 snapshot. Retrieval time must not be substituted for publication time. This is not a continuously updated threat service.
 
 Matching checks both URL host and remote hostname supplied by macOS, lowercases
-ASCII names, and removes one DNS trailing dot. For the bundled threat list, only
-exact hostnames match: no substring, suffix, shared-IP or "strange-looking name"
-rules. Punycode labels work; raw Unicode, malformed names and IP literals are not
-domain matches. No reverse DNS is used. Unlisted subdomains, direct-IP flows,
-missing/spoofed hostname metadata, proxies/VPN tunnels, encrypted DNS,
+ASCII names, and removes one DNS trailing dot. The bundled list is HaGeZi's
+`wildcard/…-onlydomains` format, in which each entry stands for that domain and
+all of its subdomains. BoxCop matches it that way: a hostname is blocked when it,
+or any parent domain of at least two labels, is listed. If `listed.example` is
+listed, `listed.example` and `cdn.listed.example` are blocked, but
+`notlisted.example` and `listed.example.other.test` are not (matching is by whole
+DNS labels, never by substring), and a bare top-level domain is never looked up.
+The blocked event records the listed entry that matched. Before December 2026
+only exact hostnames matched, so subdomains of listed domains passed. A listed
+domain that hosts many unrelated tenants blocks all of them; in the December 2026
+snapshot the only such shared-hosting domain spotted was `glitch.me`. There are
+no shared-IP or "strange-looking name" rules. Punycode labels work; raw Unicode,
+malformed names and IP literals are not domain matches. No reverse DNS is used.
+Direct-IP flows, missing/spoofed hostname metadata, proxies/VPN tunnels, encrypted DNS,
 established connections and traffic outside this extension's visibility can evade
 this layer. It does not inspect TLS, scan downloads or distinguish individual
 safe/unsafe paths on a listed host.
@@ -66,7 +78,8 @@ Alongside the separate bundled threat list, you can add custom block rules under
 require the signed BoxCop app.
 
 - **Exact host rules** (`example.test`) match only that exact hostname,
-  preserving exact-host semantics.
+  preserving exact-host semantics. (Unlike bundled threat-list entries, they do
+  not cover subdomains.)
 - **Explicit wildcard rules** (`*.example.test`) match direct and nested
   subdomains at DNS label boundaries (`api.example.test`, `a.b.example.test`).
   **Wildcards do not cover the bare domain** (`example.test`) and never match
@@ -182,7 +195,7 @@ the extension both carry an `NSSystemExtensionUsageDescription`.
 
 ## Validation
 
-`swift test --package-path desktop/macos` covers hostname matching, metadata
+`swift test --package-path desktop/macos` covers hostname and parent-domain matching, metadata
 provenance, unknown identities, journal persistence, rotation, size bounds, file
 permissions and symlink rejection. `tests/test_threat_domain_refresh.py` covers
 the list refresh, and `tests/test_protected_bundle.py` covers extension packaging

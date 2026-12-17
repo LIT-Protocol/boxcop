@@ -216,7 +216,9 @@ the signed and notarized build of commit `6021b19` (build 1797459746) in the sam
 VM (macOS 14.6.1, SIP enabled). With protection active,
 `credential_acceptance.py --expected deny` passed 42 checks and skipped 1 (an
 existing guest file it left alone), with zero response failures and zero
-unresolved paths; the run itself caused 274 blocked actions. Seen by hand and not
+unresolved paths; the run itself caused 274 blocked actions. The same run on
+build 1797470327 (commit `092328b`, which narrowed the SSH exclusions) gave the
+same counts; the exception timing below was not repeated on it. Seen by hand and not
 in the report: the build replaced the installed extension without a new macOS
 approval.
 

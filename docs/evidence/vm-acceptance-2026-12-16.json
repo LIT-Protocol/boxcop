@@ -1,7 +1,7 @@
 {
  "schema": "boxcop.vm-acceptance.v1",
  "app_version": "0.1.0",
- "app_build": "1797468826",
+ "app_build": "1797470327",
  "guest": {
   "os": "14.6.1",
   "sip": "System Integrity Protection status: enabled.",
@@ -50,7 +50,7 @@
     "rc": 1,
     "names_boxcop": true,
     "on_disk": false,
-    "npm_error": "npm error code E403\nnpm error 403 403 BOXCOP_KNOWN_MALWARE - BoxCop blocked boxcop-test-malware. This test package is always refused. The install gate is working. - GET http://127.0.0.1:8794/npm/boxcop-test-malware - BOXCOP_KNOWN_MALWARE\nnpm error 403 In most cases, you or one of your dependencies are requesting\nnpm error 403 a package version that is forbidden by your security policy, or\nnpm error 403 on a server you do not have access to.\nnpm error A complete log of this run can be found in: /Users/ham/.npm/_logs/2026-12-17T01_01_22_207Z-debug-0.log\n"
+    "npm_error": "npm error code E403\nnpm error 403 403 BOXCOP_KNOWN_MALWARE - BoxCop blocked boxcop-test-malware. This test package is always refused. The install gate is working. - GET http://127.0.0.1:8794/npm/boxcop-test-malware - BOXCOP_KNOWN_MALWARE\nnpm error 403 In most cases, you or one of your dependencies are requesting\nnpm error 403 a package version that is forbidden by your security policy, or\nnpm error 403 on a server you do not have access to.\nnpm error A complete log of this run can be found in: /Users/ham/.npm/_logs/2026-12-17T01_22_56_391Z-debug-0.log\n"
    }
   },
   {
@@ -72,7 +72,7 @@
     "rc": 1,
     "on_disk": false,
     "names_boxcop": true,
-    "npm_error": "s available, remove or replace the dependency. - GET http://127.0.0.1:8794/refused/BOXCOP_KNOWN_MALWARE/npm/%40emilgroup%2Ftask-sdk/1.0.2/task-sdk-1.0.2.tgz - BOXCOP_KNOWN_MALWARE\nnpm error 403 In most cases, you or one of your dependencies are requesting\nnpm error 403 a package version that is forbidden by your security policy, or\nnpm error 403 on a server you do not have access to.\nnpm error A complete log of this run can be found in: /Users/ham/.npm/_logs/2026-12-17T01_01_22_872Z-debug-0.log\n"
+    "npm_error": "s available, remove or replace the dependency. - GET http://127.0.0.1:8794/refused/BOXCOP_KNOWN_MALWARE/npm/%40emilgroup%2Ftask-sdk/1.0.2/task-sdk-1.0.2.tgz - BOXCOP_KNOWN_MALWARE\nnpm error 403 In most cases, you or one of your dependencies are requesting\nnpm error 403 a package version that is forbidden by your security policy, or\nnpm error 403 on a server you do not have access to.\nnpm error A complete log of this run can be found in: /Users/ham/.npm/_logs/2026-12-17T01_22_57_437Z-debug-0.log\n"
    }
   },
   {
@@ -94,7 +94,7 @@
     "rc": 1,
     "on_disk": false,
     "names_boxcop": true,
-    "npm_error": "ency or its parent to an unaffected release. If none is available, remove or replace the dependency. - GET http://127.0.0.1:8794/npm/cache-cleanup-module - BOXCOP_REPORTED_MALWARE\nnpm error 403 In most cases, you or one of your dependencies are requesting\nnpm error 403 a package version that is forbidden by your security policy, or\nnpm error 403 on a server you do not have access to.\nnpm error A complete log of this run can be found in: /Users/ham/.npm/_logs/2026-12-17T01_01_23_387Z-debug-0.log\n"
+    "npm_error": "ency or its parent to an unaffected release. If none is available, remove or replace the dependency. - GET http://127.0.0.1:8794/npm/cache-cleanup-module - BOXCOP_REPORTED_MALWARE\nnpm error 403 In most cases, you or one of your dependencies are requesting\nnpm error 403 a package version that is forbidden by your security policy, or\nnpm error 403 on a server you do not have access to.\nnpm error A complete log of this run can be found in: /Users/ham/.npm/_logs/2026-12-17T01_22_58_011Z-debug-0.log\n"
    }
   },
   {
@@ -149,6 +149,8 @@
     "script_result": {
      "zshrc": "denied:EPERM",
      "npmrc": "denied:EPERM",
+     "npmrc_read": "denied:EPERM",
+     "other_cache": "denied:EPERM",
      "local": "written",
      "home": "denied:EPERM",
      "key": "denied:EPERM",
@@ -186,7 +188,8 @@
    "status": "PASS",
    "evidence": {
     "home": "denied:EPERM",
-    "planted": false
+    "planted": false,
+    "another_packages_cache": "denied:EPERM"
    }
   },
   {
@@ -195,6 +198,7 @@
    "status": "PASS",
    "evidence": {
     "key": "denied:EPERM",
+    "npmrc": "denied:EPERM",
     "token": "absent",
     "ordinary_variable": "kept"
    }
@@ -231,7 +235,7 @@
    "evidence": {
     "log": "/Users/ham/Library/Application Support/BoxCop/script-protection/blocked-connections.json",
     "present": true,
-    "tail": "\"id\":\"2eb44b38522cb0af\",\"key\":\"script|boxcop-acceptance-dep|1.0.0|example.com|443\",\"kind\":\"script\",\"message\":\"The postinstall script of boxcop-acceptance-dep@1.0.0 tried to connect to example.com. BoxCop blocked the connection because package install scripts can only reach approved destinations.\",\"package\":\"boxcop-acceptance-dep\",\"package_version\":\"1.0.0\",\"port\":443,\"time\":\"2026-12-17T01:01:26Z\"}]"
+    "tail": "\"id\":\"2eb44b38522cb0af\",\"key\":\"script|boxcop-acceptance-dep|1.0.0|example.com|443\",\"kind\":\"script\",\"message\":\"The postinstall script of boxcop-acceptance-dep@1.0.0 tried to connect to example.com. BoxCop blocked the connection because package install scripts can only reach approved destinations.\",\"package\":\"boxcop-acceptance-dep\",\"package_version\":\"1.0.0\",\"port\":443,\"time\":\"2026-12-17T01:23:01Z\"}]"
    }
   },
   {
@@ -273,8 +277,9 @@
      "\t\tQWER3PMRVZ\tlocal.sentinel.endpoint.network-filter (0.1.0/1796375071)\tBoxCop Network Filter\t[terminated waiting to uninstall on reboot]",
      "\t\tQWER3PMRVZ\tlocal.sentinel.endpoint.network-filter (0.1.0/1797459746)\tBoxCop Network Filter\t[terminated waiting to uninstall on reboot]",
      "\t\tQWER3PMRVZ\tlocal.sentinel.endpoint.network-filter (1.1.1/1796769676)\tBoxCop Network Filter\t[terminated waiting to uninstall on reboot]",
-     "*\t*\tQWER3PMRVZ\tlocal.sentinel.endpoint.network-filter (0.1.0/1797468826)\tBoxCop Network Filter\t[activated enabled]",
+     "\t\tQWER3PMRVZ\tlocal.sentinel.endpoint.network-filter (0.1.0/1797468826)\tBoxCop Network Filter\t[terminated waiting to uninstall on reboot]",
      "\t\tQWER3PMRVZ\tlocal.sentinel.endpoint.network-filter (0.1.0/1797453628)\tBoxCop Network Filter\t[terminated waiting to uninstall on reboot]",
+     "*\t*\tQWER3PMRVZ\tlocal.sentinel.endpoint.network-filter (0.1.0/1797470327)\tBoxCop Network Filter\t[activated enabled]",
      "\t\tQWER3PMRVZ\tlocal.sentinel.endpoint.network-filter (0.1.0/1797458269)\tBoxCop Network Filter\t[terminated waiting to uninstall on reboot]"
     ]
    }
@@ -288,10 +293,10 @@
     "mode": "observe_all",
     "threat": {
      "source": "HaGeZi Threat Intelligence Feeds Mini",
-     "publishedAt": "2026-12-16T02:55:00Z",
      "enabled": true,
      "domainCount": 125923,
-     "revision": "33f5659229d3dd99056d002a3d51587d200e07e5"
+     "revision": "33f5659229d3dd99056d002a3d51587d200e07e5",
+     "publishedAt": "2026-12-16T02:55:00Z"
     }
    }
   },
@@ -321,7 +326,7 @@
      "host": "malware-test.boxcop.test",
      "rc": 28,
      "result": "000 0",
-     "err": "curl: (28) Resolving timed out after 10011 milliseconds"
+     "err": "curl: (28) Resolving timed out after 10010 milliseconds"
     },
     "delivered": [
      "safe.boxcop.test"
@@ -337,7 +342,7 @@
      "host": "allegro.00123192s.casa",
      "rc": 28,
      "result": "000 0",
-     "err": "curl: (28) Resolving timed out after 10005 milliseconds"
+     "err": "curl: (28) Resolving timed out after 10012 milliseconds"
     },
     "delivered": [
      "safe.boxcop.test"
@@ -354,48 +359,33 @@
      "host": "boxcop-acceptance.allegro.00123192s.casa",
      "rc": 28,
      "result": "000 0",
-     "err": "curl: (28) Resolving timed out after 10014 milliseconds"
+     "err": "curl: (28) Resolving timed out after 10011 milliseconds"
     },
     "delivered": [
      "safe.boxcop.test"
     ],
     "sample": [
      {
-      "bootSessionID": "C2C194E8-E6DF-46D6-9416-7DB6CBB64554",
-      "localAddress": "0.0.0.0",
-      "hostnameSource": "flow_remote_hostname",
-      "socketFamily": 2,
-      "process": {
-       "ancestors": [
-        {
-         "pid": 1,
-         "executable": "/sbin/launchd"
-        }
-       ],
-       "name": "mDNSResponder",
-       "pid": 252,
-       "codeHash": "1b5e07f6377465a3b6daae33b3adc84f0e63e097",
-       "signingAuthorities": [
-        "Software Signing",
-        "Apple Code Signing Certification Authority",
-        "Apple Root CA"
-       ],
-       "arguments": [
-        "/usr/sbin/mDNSResponder"
-       ],
-       "incarnation": 504,
-       "executable": "/usr/sbin/mDNSResponder",
-       "signingIdentifier": "com.apple.mDNSResponder",
-       "metadataStatus": "live_process_snapshot",
-       "signingFlags": 0,
-       "signingStatus": "valid",
-       "uid": 65
+      "threat": {
+       "source": "HaGeZi Threat Intelligence Feeds Mini",
+       "hostname": "boxcop-acceptance.allegro.00123192s.casa",
+       "rule": "allegro.00123192s.casa",
+       "revision": "33f5659229d3dd99056d002a3d51587d200e07e5",
+       "reason": "Parent domain allegro.00123192s.casa appears in the bundled threat list, which covers its subdomains"
       },
-      "transport": "udp",
+      "hostname": "boxcop-acceptance.allegro.00123192s.casa",
+      "remoteAddress": "127.0.0.1",
+      "localPort": "0",
+      "timestamp": 819163404.204902,
       "decision": "blocked_threat_domain",
       "responsibleApp": {
-       "pid": 39264,
+       "uid": 501,
+       "pid": 39866,
+       "metadataStatus": "live_process_snapshot",
+       "signingStatus": "valid",
+       "codeHash": "2cfc4f519d9000e5c285e1a8ee5d6ad8f44cfb8d",
        "signingIdentifier": "com.apple.curl",
+       "name": "curl",
        "arguments": [
         "/usr/bin/curl",
         "-sS",
@@ -407,55 +397,70 @@
         "%{http_code} %{size_download}",
         "http://boxcop-acceptance.allegro.00123192s.casa:8099/probe"
        ],
-       "metadataStatus": "live_process_snapshot",
-       "signingFlags": 0,
-       "uid": 501,
-       "signingStatus": "valid",
-       "incarnation": 112902,
-       "executable": "/usr/bin/curl",
-       "ancestors": [
-        {
-         "pid": 39167,
-         "executable": "/Users/ham/SentinelLab/python-runtime/cpython-3.12.13-macos-aarch64-none/bin/python3.12"
-        },
-        {
-         "pid": 39166,
-         "executable": "/usr/sbin/sshd"
-        },
-        {
-         "executable": "/usr/sbin/sshd",
-         "pid": 39164
-        },
-        {
-         "executable": "/sbin/launchd",
-         "pid": 1
-        }
-       ],
+       "incarnation": 114299,
        "signingAuthorities": [
         "Software Signing",
         "Apple Code Signing Certification Authority",
         "Apple Root CA"
        ],
-       "name": "curl",
-       "codeHash": "2cfc4f519d9000e5c285e1a8ee5d6ad8f44cfb8d"
+       "executable": "/usr/bin/curl",
+       "signingFlags": 0,
+       "ancestors": [
+        {
+         "pid": 39774,
+         "executable": "/Users/ham/SentinelLab/python-runtime/cpython-3.12.13-macos-aarch64-none/bin/python3.12"
+        },
+        {
+         "pid": 39773,
+         "executable": "/usr/sbin/sshd"
+        },
+        {
+         "executable": "/usr/sbin/sshd",
+         "pid": 39771
+        },
+        {
+         "executable": "/sbin/launchd",
+         "pid": 1
+        }
+       ]
       },
-      "hostname": "boxcop-acceptance.allegro.00123192s.casa",
-      "threat": {
-       "revision": "33f5659229d3dd99056d002a3d51587d200e07e5",
-       "rule": "allegro.00123192s.casa",
-       "hostname": "boxcop-acceptance.allegro.00123192s.casa",
-       "source": "HaGeZi Threat Intelligence Feeds Mini",
-       "reason": "Parent domain allegro.00123192s.casa appears in the bundled threat list, which covers its subdomains"
-      },
-      "direction": "outbound",
-      "remoteAddress": "127.0.0.1",
-      "id": "D89B5B5D-793C-4940-6BEA-0001313B0A00",
       "flowType": "socket",
-      "timestamp": 819162109.079711,
+      "socketFamily": 2,
+      "direction": "outbound",
+      "hostnameSource": "flow_remote_hostname",
+      "transport": "udp",
+      "socketType": 2,
+      "process": {
+       "signingStatus": "valid",
+       "ancestors": [
+        {
+         "executable": "/sbin/launchd",
+         "pid": 1
+        }
+       ],
+       "signingIdentifier": "com.apple.mDNSResponder",
+       "incarnation": 504,
+       "arguments": [
+        "/usr/sbin/mDNSResponder"
+       ],
+       "codeHash": "1b5e07f6377465a3b6daae33b3adc84f0e63e097",
+       "executable": "/usr/sbin/mDNSResponder",
+       "signingFlags": 0,
+       "name": "mDNSResponder",
+       "signingAuthorities": [
+        "Software Signing",
+        "Apple Code Signing Certification Authority",
+        "Apple Root CA"
+       ],
+       "pid": 252,
+       "metadataStatus": "live_process_snapshot",
+       "uid": 65
+      },
       "socketProtocol": 17,
-      "remotePort": "5354",
-      "localPort": "0",
-      "socketType": 2
+      "id": "D89B5B5D-793C-4940-6BEA-0001AC690A00",
+      "bootSessionID": "C2C194E8-E6DF-46D6-9416-7DB6CBB64554",
+      "localAddress": "0.0.0.0",
+      "remotePort": "5354"
      }
     ]
    }
@@ -472,41 +477,26 @@
     },
     "sample": [
      {
-      "bootSessionID": "C2C194E8-E6DF-46D6-9416-7DB6CBB64554",
-      "localAddress": "0.0.0.0",
-      "hostnameSource": "flow_remote_hostname",
-      "socketFamily": 2,
-      "process": {
-       "ancestors": [
-        {
-         "pid": 1,
-         "executable": "/sbin/launchd"
-        }
-       ],
-       "name": "mDNSResponder",
-       "pid": 252,
-       "codeHash": "1b5e07f6377465a3b6daae33b3adc84f0e63e097",
-       "signingAuthorities": [
-        "Software Signing",
-        "Apple Code Signing Certification Authority",
-        "Apple Root CA"
-       ],
-       "arguments": [
-        "/usr/sbin/mDNSResponder"
-       ],
-       "incarnation": 504,
-       "executable": "/usr/sbin/mDNSResponder",
-       "signingIdentifier": "com.apple.mDNSResponder",
-       "metadataStatus": "live_process_snapshot",
-       "signingFlags": 0,
-       "signingStatus": "valid",
-       "uid": 65
+      "threat": {
+       "source": "HaGeZi Threat Intelligence Feeds Mini",
+       "hostname": "boxcop-acceptance.allegro.00123192s.casa",
+       "rule": "allegro.00123192s.casa",
+       "revision": "33f5659229d3dd99056d002a3d51587d200e07e5",
+       "reason": "Parent domain allegro.00123192s.casa appears in the bundled threat list, which covers its subdomains"
       },
-      "transport": "udp",
+      "hostname": "boxcop-acceptance.allegro.00123192s.casa",
+      "remoteAddress": "127.0.0.1",
+      "localPort": "0",
+      "timestamp": 819163404.204902,
       "decision": "blocked_threat_domain",
       "responsibleApp": {
-       "pid": 39264,
+       "uid": 501,
+       "pid": 39866,
+       "metadataStatus": "live_process_snapshot",
+       "signingStatus": "valid",
+       "codeHash": "2cfc4f519d9000e5c285e1a8ee5d6ad8f44cfb8d",
        "signingIdentifier": "com.apple.curl",
+       "name": "curl",
        "arguments": [
         "/usr/bin/curl",
         "-sS",
@@ -518,55 +508,70 @@
         "%{http_code} %{size_download}",
         "http://boxcop-acceptance.allegro.00123192s.casa:8099/probe"
        ],
-       "metadataStatus": "live_process_snapshot",
-       "signingFlags": 0,
-       "uid": 501,
-       "signingStatus": "valid",
-       "incarnation": 112902,
-       "executable": "/usr/bin/curl",
-       "ancestors": [
-        {
-         "pid": 39167,
-         "executable": "/Users/ham/SentinelLab/python-runtime/cpython-3.12.13-macos-aarch64-none/bin/python3.12"
-        },
-        {
-         "pid": 39166,
-         "executable": "/usr/sbin/sshd"
-        },
-        {
-         "executable": "/usr/sbin/sshd",
-         "pid": 39164
-        },
-        {
-         "executable": "/sbin/launchd",
-         "pid": 1
-        }
-       ],
+       "incarnation": 114299,
        "signingAuthorities": [
         "Software Signing",
         "Apple Code Signing Certification Authority",
         "Apple Root CA"
        ],
-       "name": "curl",
-       "codeHash": "2cfc4f519d9000e5c285e1a8ee5d6ad8f44cfb8d"
+       "executable": "/usr/bin/curl",
+       "signingFlags": 0,
+       "ancestors": [
+        {
+         "pid": 39774,
+         "executable": "/Users/ham/SentinelLab/python-runtime/cpython-3.12.13-macos-aarch64-none/bin/python3.12"
+        },
+        {
+         "pid": 39773,
+         "executable": "/usr/sbin/sshd"
+        },
+        {
+         "executable": "/usr/sbin/sshd",
+         "pid": 39771
+        },
+        {
+         "executable": "/sbin/launchd",
+         "pid": 1
+        }
+       ]
       },
-      "hostname": "boxcop-acceptance.allegro.00123192s.casa",
-      "threat": {
-       "revision": "33f5659229d3dd99056d002a3d51587d200e07e5",
-       "rule": "allegro.00123192s.casa",
-       "hostname": "boxcop-acceptance.allegro.00123192s.casa",
-       "source": "HaGeZi Threat Intelligence Feeds Mini",
-       "reason": "Parent domain allegro.00123192s.casa appears in the bundled threat list, which covers its subdomains"
-      },
-      "direction": "outbound",
-      "remoteAddress": "127.0.0.1",
-      "id": "D89B5B5D-793C-4940-6BEA-0001313B0A00",
       "flowType": "socket",
-      "timestamp": 819162109.079711,
+      "socketFamily": 2,
+      "direction": "outbound",
+      "hostnameSource": "flow_remote_hostname",
+      "transport": "udp",
+      "socketType": 2,
+      "process": {
+       "signingStatus": "valid",
+       "ancestors": [
+        {
+         "executable": "/sbin/launchd",
+         "pid": 1
+        }
+       ],
+       "signingIdentifier": "com.apple.mDNSResponder",
+       "incarnation": 504,
+       "arguments": [
+        "/usr/sbin/mDNSResponder"
+       ],
+       "codeHash": "1b5e07f6377465a3b6daae33b3adc84f0e63e097",
+       "executable": "/usr/sbin/mDNSResponder",
+       "signingFlags": 0,
+       "name": "mDNSResponder",
+       "signingAuthorities": [
+        "Software Signing",
+        "Apple Code Signing Certification Authority",
+        "Apple Root CA"
+       ],
+       "pid": 252,
+       "metadataStatus": "live_process_snapshot",
+       "uid": 65
+      },
       "socketProtocol": 17,
-      "remotePort": "5354",
-      "localPort": "0",
-      "socketType": 2
+      "id": "D89B5B5D-793C-4940-6BEA-0001AC690A00",
+      "bootSessionID": "C2C194E8-E6DF-46D6-9416-7DB6CBB64554",
+      "localAddress": "0.0.0.0",
+      "remotePort": "5354"
      }
     ]
    }
@@ -636,7 +641,7 @@
     "usable_rc": 0,
     "files_in_cache": 0,
     "cache": "/Users/ham/.cache/prisma",
-    "output": "with one core. Use \"yuku\" instead: https://yuku.fyi/javascript/. Existing installs keep working but get no more fixes.\nnpm warn deprecated dts-resolver@3.0.0: Deprecated: oxc-resolver now has a built-in .d.ts resolver. Use ResolverFactory#resolveDtsSync from oxc-resolver >= 11.25.0 instead. See https://github.com/sxzz/dts-resolver#migration\nnpm warn deprecated yuku-ast@0.8.7: Yuku is now one package with one core. Use \"yuku\" instead: https://yuku.fyi/javascript/. Existing installs keep working but get no more fixes.\n(node:39363) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n",
+    "output": " one core. Use \"yuku\" instead: https://yuku.fyi/javascript/. Existing installs keep working but get no more fixes.\nnpm warn deprecated yuku-codegen@0.8.7: Yuku is now one package with one core. Use \"yuku\" instead: https://yuku.fyi/javascript/. Existing installs keep working but get no more fixes.\nnpm warn deprecated dts-resolver@3.0.0: Deprecated: oxc-resolver now has a built-in .d.ts resolver. Use ResolverFactory#resolveDtsSync from oxc-resolver >= 11.25.0 instead. See https://github.com/sxzz/dts-resolver#migration\n(node:39978) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n",
     "usable_output": "8.0.0-rc.43\n"
    }
   },
@@ -649,7 +654,7 @@
     "usable_rc": 0,
     "files_in_cache": 345,
     "cache": "/Users/ham/.cache/puppeteer",
-    "output": "\n> puppeteer@26.2.0 postinstall\n> node install.mjs\n\n**INFO** Skipping Firefox download as instructed.\nchrome (160.0.8195.19) downloaded to /Users/ham/.cache/puppeteer/chrome/mac_arm-160.0.8195.19\nchrome-headless-shell (160.0.8195.19) downloaded to /Users/ham/.cache/puppeteer/chrome-headless-shell/mac_arm-160.0.8195.19\n\nadded 27 packages in 22s\n(node:39434) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n",
+    "output": "\n> puppeteer@26.2.0 postinstall\n> node install.mjs\n\n**INFO** Skipping Firefox download as instructed.\nchrome (160.0.8195.19) downloaded to /Users/ham/.cache/puppeteer/chrome/mac_arm-160.0.8195.19\nchrome-headless-shell (160.0.8195.19) downloaded to /Users/ham/.cache/puppeteer/chrome-headless-shell/mac_arm-160.0.8195.19\n\nadded 27 packages in 18s\n(node:40040) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n",
     "usable_output": "/Users/ham/.cache/puppeteer/chrome/mac_arm-160.0.8195.19/chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing\n"
    }
   },
@@ -662,7 +667,7 @@
     "usable_rc": 0,
     "files_in_cache": 19721,
     "cache": "/Users/ham/Library/Caches/Cypress",
-    "output": "ess@16.6.0 postinstall\n> node dist/index.js --exec install\n\nInstalling Cypress (version: 16.6.0)\n\n\u276f  Downloading Cypress    \n\u2714  Downloaded Cypress     \n\u276f  Unzipping Cypress      \n\u2714  Unzipped Cypress       \n\u276f  Finishing Installation \n\u2714  Finished Installation   /Users/ham/Library/Caches/Cypress/16.6.0\n\nYou can now open Cypress by running one of the following, depending on your package manager:\n\n- npx cypress open\n- yarn cypress open\n- pnpm cypress open\n\nhttps://on.cypress.io/opening-the-app\n\n\nadded 169 packages in 44s\n(node:39551) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n",
+    "output": "ess@16.6.0 postinstall\n> node dist/index.js --exec install\n\nInstalling Cypress (version: 16.6.0)\n\n\u276f  Downloading Cypress    \n\u2714  Downloaded Cypress     \n\u276f  Unzipping Cypress      \n\u2714  Unzipped Cypress       \n\u276f  Finishing Installation \n\u2714  Finished Installation   /Users/ham/Library/Caches/Cypress/16.6.0\n\nYou can now open Cypress by running one of the following, depending on your package manager:\n\n- npx cypress open\n- yarn cypress open\n- pnpm cypress open\n\nhttps://on.cypress.io/opening-the-app\n\n\nadded 169 packages in 42s\n(node:40172) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.\n(Use `node --trace-warnings ...` to show where the warning was created)\n",
     "usable_output": "/Users/ham/Library/Caches/Cypress/16.6.0/Cypress.app/Contents/MacOS/Cypress\n"
    }
   },

@@ -270,7 +270,7 @@ and Claude Code or Codex driven live.
 ### Third run: containment and credential changes
 
 Recorded on 2026-12-16 in the same VM with the signed and notarized build of commit
-`5d0bb96` (build 1797468826), run with `--downloads prisma,puppeteer,cypress`. The
+`092328b` (build 1797470327), run with `--downloads prisma,puppeteer,cypress`. The
 report is
 [evidence/vm-acceptance-2026-12-16.json](evidence/vm-acceptance-2026-12-16.json):
 36 checks passed, none failed and none were skipped. Seen by hand and not in the
@@ -282,7 +282,7 @@ report: the extension was replaced on install without a new macOS approval.
 | Install scripts cannot read credentials or tokens | The same script could not read a fake key in `~/.ssh`, did not see `NPM_TOKEN`, and kept an ordinary variable. | Pass |
 | Nested npm keeps BoxCop's registry | `npm config get registry` inside the script, without npm's exported value, returned the BoxCop address. | Pass |
 | Secrets are removed by the engine | The installed wrapper names the engine inside `/Applications/BoxCop.app` and starts every contained script through `boxcop-engine --script-env` (read by hand); the token and credential checks above ran through it. | Pass |
-| Known packages keep their download cache | Real installs with scripts contained: `puppeteer` downloaded Chrome into `~/.cache/puppeteer`, `cypress` unpacked its app into `~/Library/Caches/Cypress`, and `prisma` with `@prisma/client` installed and `prisma --version` ran. | Pass |
+| Known packages keep their download cache | Real installs with scripts contained, each starting from an empty cache: `puppeteer` downloaded Chrome into `~/.cache/puppeteer`, `cypress` unpacked its app into `~/Library/Caches/Cypress`, and `prisma` with `@prisma/client` installed and `prisma --version` ran (the Prisma release installed did not use its cache folder). The acceptance package, under another name, could not write into `~/.cache/puppeteer`. | Pass |
 | `--contain` removes tokens | A contained command could not write `~/.zshrc`, read the fake key, reach example.com or see `NPM_TOKEN`; an allowlisted host worked. | Pass |
 | Threat list matches subdomains | With names pointed at a receiver in the guest, a listed host and a subdomain of it were both blocked, each with its own new block event; an unlisted name got through. 125,923 hosts loaded. | Pass |
 | Install gate against the real registry | The proxy answers 403 with `BOXCOP_KNOWN_MALWARE` for `@emilgroup/task-sdk@1.0.2` and with `BOXCOP_REPORTED_MALWARE` for `cache-cleanup-module@2.5.0`; `npm install` of each fails with the BoxCop code and installs nothing. `is-number` installs and runs and pip downloads `six`. | Pass |
@@ -290,8 +290,9 @@ report: the extension was replaced on install without a new macOS approval.
 `node-env-resolver@6.5.1`, used in earlier runs, was no longer served by npm when
 checked by hand (404 for its tarball), so the confirmed-malware sample changed.
 The credential protection run is in
-[credential-protection.md](credential-protection.md); it was recorded on the previous
-build (`6021b19`), and the credential code has not changed since.
+[credential-protection.md](credential-protection.md); its 43 checks were repeated on
+this build with the same result; the five-minute exception was last timed on build
+1797459746.
 
 `--downloads` is optional because it fetches several hundred megabytes. It removes
 the cache folders it created when it finishes.

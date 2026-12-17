@@ -2,13 +2,14 @@
 
 use base64::Engine as _;
 use boxcop_engine::event_log::EventLog;
-use boxcop_engine::fs_util::now_iso_utc;
+use boxcop_engine::fs_util::{now_iso_utc, random_hex};
 use boxcop_engine::http_util::{
     bind_loopback, read_http_request, wake_loopback, write_http_response,
 };
 use boxcop_engine::json_util::canonical;
 use boxcop_engine::package_channel::{
-    bootstrap_with_fetcher, rotate_store_with_fetcher, validate_channel,
+    bootstrap_with_fetcher, management_status_in as channel_management_status_in,
+    rotate_store_with_fetcher, validate_channel,
 };
 use boxcop_engine::package_exceptions::Exceptions;
 use boxcop_engine::package_intelligence::{
@@ -16,11 +17,21 @@ use boxcop_engine::package_intelligence::{
     sign, verify, Policy, PolicyStore,
 };
 use boxcop_engine::package_proxy::{
-    artifact_url, whole_package, ArtifactStream, Firewall, FirewallError, NpmReleaseAgePolicy,
-    RegistryServer, ReleaseAgeSettings, UpstreamClient, UpstreamError, NPM_INSTALL_MEDIA_TYPE,
+    artifact_url, discover_registry_port, fetch_verified_status_with_port, registry_url_main,
+    verify_registry_endpoint, verify_registry_endpoint_on, whole_package, ArtifactStream, Firewall,
+    FirewallError, NpmReleaseAgePolicy, RegistryServer, ReleaseAgeSettings, UpstreamClient,
+    UpstreamError, NPM_INSTALL_MEDIA_TYPE, REGISTRY_IDENTITY_DOMAIN,
 };
-use boxcop_engine::package_routing::{disable, enable, status, BLOCK, REGISTRY};
-use boxcop_engine::package_service::provision;
+use boxcop_engine::package_routing::{
+    disable, enable, enable_for_port, managed_port, status, status_for_port, BLOCK, REGISTRY,
+};
+use boxcop_engine::package_runtime::PackageRuntime;
+use boxcop_engine::package_scripts::{
+    compute_domain_proof, compute_identity_proof, enable_routing, probe_control_socket,
+    sandbox_available, set_engine_executable, verify_proxy_identity, ControlServer, ProxyIdentity,
+    ScriptRuntime,
+};
+use boxcop_engine::package_service::{management_status_in, provision};
 use boxcop_engine::security_events::firewall_events;
 use chrono::{DateTime, TimeZone, Utc};
 use ed25519_dalek::SigningKey;
@@ -30,13 +41,16 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha512};
 use std::collections::HashSet;
 use std::fs;
-use std::io::{BufReader, Cursor, Write};
-use std::os::unix::fs::symlink;
+use std::io::{BufReader, Cursor, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::os::unix::fs::{symlink, PermissionsExt};
+use std::os::unix::net::UnixStream;
+use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 fn payload(rows: Vec<Value>, sequence: i64) -> Value {
@@ -1999,4 +2013,735 @@ fn real_npm_and_pnpm_install_with_project_private_scoped_registry() {
 
     private_reg.shutdown();
     boxcop.shutdown();
+}
+
+fn random_test_bytes() -> [u8; 32] {
+    hex::decode(random_hex(32))
+        .expect("random_hex emits valid hex")
+        .try_into()
+        .expect("32 random bytes")
+}
+
+#[test]
+fn registry_proxy_discovery_identity_routing_cli_and_restart() {
+    assert_eq!(PackageRuntime::default().port, 0);
+
+    // Distinct HMAC domain separates registry and containment proxy identity proofs.
+    let shared_material = random_test_bytes();
+    let challenge = random_hex(16);
+    assert_ne!(
+        compute_identity_proof(&shared_material, 18794, &challenge),
+        compute_domain_proof(
+            REGISTRY_IDENTITY_DOMAIN,
+            &shared_material,
+            18794,
+            &challenge
+        )
+    );
+    let dbg_id = format!(
+        "{:?}",
+        ProxyIdentity::from_parts_with_domain(18794, shared_material, REGISTRY_IDENTITY_DOMAIN)
+    );
+    assert!(dbg_id.contains("<redacted>"));
+    assert!(dbg_id.contains(REGISTRY_IDENTITY_DOMAIN));
+    assert!(!dbg_id.contains(&hex::encode(shared_material)[..8]));
+
+    let root_guard = tempfile::Builder::new()
+        .prefix("bc-rdisc-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let root = fs::canonicalize(root_guard.path()).unwrap();
+    let home = root.join("home");
+    let data = root.join("data");
+    let pkg_dir = data.join("package-protection");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&pkg_dir).unwrap();
+    // Simulate a legacy 0755 package-protection directory; PackageRuntime must tighten to 0700.
+    fs::set_permissions(&pkg_dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Seed a legacy 8794 managed block (without `port` in npm-routing.json) and an unrelated line
+    // to verify seamless migration and preservation of user edits + `created`/`added_newline`.
+    let npmrc = home.join(".npmrc");
+    fs::write(&npmrc, format!("fund=false\n{BLOCK}")).unwrap();
+    fs::write(
+        pkg_dir.join("npm-routing.json"),
+        br#"{"added_newline":false,"created":false}"#,
+    )
+    .unwrap();
+    assert!(enable_for_port(&home, &pkg_dir, 0).is_err());
+
+    let signing = SigningKey::from_bytes(&random_test_bytes());
+    let pub_b64 =
+        base64::engine::general_purpose::STANDARD.encode(signing.verifying_key().as_bytes());
+    let signed = sign(
+        &build_payload(
+            datadog_records(&json!({"evil-pkg": ["1.0.0"]}), "npm").unwrap(),
+            1,
+            json!({}),
+            None,
+        )
+        .unwrap(),
+        &signing,
+    )
+    .unwrap();
+    provision(&pkg_dir, &signed, signing.verifying_key().to_bytes()).unwrap();
+    let channel = json!({
+        "schema": "boxcop.package-channel.v1",
+        "url": "https://raw.githubusercontent.com/LIT-Protocol/boxcop/package-feed-v2/policy.json",
+        "public_key": pub_b64,
+        "minimum_sequence": 1,
+    });
+
+    let wait_idle = |rt: &Arc<PackageRuntime>| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let st = rt.status(None);
+            if st["busy"] == false {
+                return st;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "PackageRuntime stayed busy: {st}"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+    };
+
+    // Offline before start: discovery and --registry-url fail closed (exit 1).
+    assert!(!verify_registry_endpoint(&pkg_dir));
+    assert!(fetch_verified_status_with_port(&pkg_dir).is_none());
+    let data_arg = data.to_string_lossy().into_owned();
+    assert_eq!(
+        registry_url_main(&["--data-dir".into(), data_arg.clone()]),
+        1
+    );
+    assert_eq!(
+        registry_url_main(&["--data-dir".into(), "relative".into()]),
+        2
+    );
+    assert_eq!(registry_url_main(&["--format".into(), "bogus".into()]), 2);
+    assert_eq!(
+        registry_url_main(&[
+            "--format".into(),
+            "npm".into(),
+            "--format".into(),
+            "pypi".into(),
+        ]),
+        2
+    );
+    assert_eq!(registry_url_main(&["--unknown".into()]), 2);
+
+    // Start PackageRuntime on ephemeral port 0 (auto-enabled via `status` because .npmrc is managed).
+    let rt1 = Arc::new(
+        PackageRuntime::new(
+            Some(home.clone()),
+            Some(pkg_dir.clone()),
+            Some(Some(channel.clone())),
+            0,
+        )
+        .with_refresh_hook(Arc::new(|_, _| {})),
+    );
+    let _ = rt1.command("status", None, None, None);
+    let st1 = wait_idle(&rt1);
+    assert_eq!(st1["active"], true, "{st1}");
+    let port1 = rt1.server_port().expect("ephemeral port bound");
+    assert_ne!(port1, 0);
+    assert_eq!(
+        fs::symlink_metadata(&pkg_dir).unwrap().permissions().mode() & 0o7777,
+        0o700
+    );
+
+    // Legacy 8794 block migrated to port1, unrelated `fund=false` preserved, receipt records `port`.
+    let npmrc_after_1 = fs::read_to_string(&npmrc).unwrap();
+    assert!(npmrc_after_1.starts_with("fund=false\n"), "{npmrc_after_1}");
+    assert_eq!(managed_port(&npmrc_after_1), Some(port1));
+    if port1 != 8794 {
+        assert!(!npmrc_after_1.contains(REGISTRY), "{npmrc_after_1}");
+    }
+    assert!(status(&home).unwrap().configured);
+    assert!(status_for_port(&home, port1).unwrap().configured);
+    assert!(
+        !status_for_port(&home, port1.wrapping_add(1).max(1))
+            .unwrap()
+            .configured
+    );
+    let receipt1: Value =
+        serde_json::from_slice(&fs::read(pkg_dir.join("npm-routing.json")).unwrap()).unwrap();
+    assert_eq!(receipt1["port"], json!(port1));
+    assert_eq!(receipt1["created"], false);
+    assert_eq!(receipt1["added_newline"], false);
+
+    // Discovery, identity verification, and authenticated management_status succeed.
+    assert_eq!(discover_registry_port(&pkg_dir), Some(port1));
+    assert!(verify_registry_endpoint_on(&pkg_dir, port1));
+    assert!(!verify_registry_endpoint_on(&pkg_dir, 0));
+    let (probed_port, proof1) = probe_control_socket(&pkg_dir, &challenge).unwrap();
+    assert_eq!(probed_port, port1);
+    assert!(verify_proxy_identity(port1, &challenge, &proof1));
+    let (vport, vstatus) = fetch_verified_status_with_port(&pkg_dir).unwrap();
+    assert_eq!(vport, port1);
+    assert_eq!(vstatus["available"], true);
+    let svc_st = management_status_in(Some(&home), &pkg_dir).unwrap();
+    assert_eq!(svc_st["helper_available"], true, "{svc_st}");
+    let ch_st = channel_management_status_in(&home, &pkg_dir, Some(Some(channel.clone())));
+    assert_eq!(ch_st["helper_available"], true, "{ch_st}");
+
+    // --registry-url binary prints the verified URL for every format and nothing else.
+    let engine_bin = env!("CARGO_BIN_EXE_boxcop-engine");
+    for (fmt, suffix) in [
+        ("base", ""),
+        ("npm", "/npm/"),
+        ("pnpm", "/pnpm/"),
+        ("pypi", "/pypi/simple/"),
+    ] {
+        let out = Command::new(engine_bin)
+            .args(["--registry-url", "--data-dir", &data_arg, "--format", fmt])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{fmt}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            format!("http://127.0.0.1:{port1}{suffix}\n")
+        );
+    }
+
+    // RegistryServer /_boxcop/identity rejects bad Host, Origin, Authorization, Cookie,
+    // Proxy-Authorization, duplicate Content-Length, and invalid nonce.
+    let raw_tcp = |port: u16, req: &str| -> u16 {
+        let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+        s.write_all(req.as_bytes()).unwrap();
+        let mut resp = String::new();
+        let _ = s.read_to_string(&mut resp);
+        resp.lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|c| c.parse().ok())
+            .unwrap_or(0)
+    };
+    for bad in [
+        format!("GET /_boxcop/identity HTTP/1.0\r\nHost: evil.example:{port1}\r\nX-BoxCop-Challenge: {challenge}\r\n\r\n"),
+        format!("GET /_boxcop/identity HTTP/1.0\r\nHost: 127.0.0.1:{port1}\r\nOrigin: https://evil.example\r\nX-BoxCop-Challenge: {challenge}\r\n\r\n"),
+        format!("GET /_boxcop/identity HTTP/1.0\r\nHost: 127.0.0.1:{port1}\r\nAuthorization: Bearer tok\r\nX-BoxCop-Challenge: {challenge}\r\n\r\n"),
+        format!("GET /_boxcop/identity HTTP/1.0\r\nHost: 127.0.0.1:{port1}\r\nCookie: a=1\r\nX-BoxCop-Challenge: {challenge}\r\n\r\n"),
+        format!("GET /_boxcop/identity HTTP/1.0\r\nHost: 127.0.0.1:{port1}\r\nProxy-Authorization: Basic Zm9vOmJhcg==\r\nX-BoxCop-Challenge: {challenge}\r\n\r\n"),
+        format!("GET /_boxcop/identity HTTP/1.0\r\nHost: 127.0.0.1:{port1}\r\nContent-Length: 0\r\nContent-Length: 0\r\nX-BoxCop-Challenge: {challenge}\r\n\r\n"),
+        format!("GET /_boxcop/identity HTTP/1.0\r\nHost: 127.0.0.1:{port1}\r\nX-BoxCop-Challenge: not-hex\r\n\r\n"),
+    ] {
+        assert_eq!(raw_tcp(port1, &bad), 400, "{bad}");
+    }
+
+    // Registry control socket rejects POST /run (script-only endpoint) and duplicate Content-Length on /status.
+    let raw_ctrl = |req: &str| -> u16 {
+        let mut s = UnixStream::connect(pkg_dir.join("control.sock")).unwrap();
+        let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+        s.write_all(req.as_bytes()).unwrap();
+        let mut resp = String::new();
+        let _ = s.read_to_string(&mut resp);
+        resp.lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|c| c.parse().ok())
+            .unwrap_or(0)
+    };
+    let run_body = format!("nonce={challenge}");
+    assert_eq!(
+        raw_ctrl(&format!(
+            "POST /run HTTP/1.0\r\nHost: boxcop\r\nContent-Length: {}\r\n\r\n{run_body}",
+            run_body.len()
+        )),
+        400
+    );
+    assert_eq!(
+        raw_ctrl("GET /status HTTP/1.0\r\nHost: boxcop\r\n\r\n"),
+        400
+    );
+    assert_eq!(
+        raw_ctrl(&format!(
+            "GET /status HTTP/1.0\r\nHost: boxcop\r\nX-BoxCop-Challenge: {challenge}\r\nX-BoxCop-Challenge: {challenge}\r\n\r\n"
+        )),
+        400
+    );
+    assert_eq!(
+        raw_ctrl(&format!(
+            "GET /status HTTP/1.0\r\nHost: boxcop\r\nX-BoxCop-Challenge: {challenge}\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n"
+        )),
+        400
+    );
+
+    // Overlapping PackageRuntime on the same package-protection directory fails without disturbing rt1.
+    let rt_dup = Arc::new(
+        PackageRuntime::new(
+            Some(home.clone()),
+            Some(pkg_dir.clone()),
+            Some(Some(channel.clone())),
+            0,
+        )
+        .with_refresh_hook(Arc::new(|_, _| {})),
+    );
+    let _ = rt_dup.command("enable", None, None, None);
+    let dup_st = wait_idle(&rt_dup);
+    assert_eq!(dup_st["active"], false, "{dup_st}");
+    assert!(
+        dup_st["summary"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Another instance"),
+        "{dup_st}"
+    );
+    assert_eq!(discover_registry_port(&pkg_dir), Some(port1));
+    // A rejected overlapping runtime must also be refused when asked to disable.
+    let _ = rt_dup.command("disable", None, None, None);
+    let dup_dis = wait_idle(&rt_dup);
+    assert!(
+        dup_dis["summary"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Another instance"),
+        "{dup_dis}"
+    );
+    assert_eq!(fs::read_to_string(&npmrc).unwrap(), npmrc_after_1);
+    assert!(pkg_dir.join("npm-routing.json").exists());
+    assert_eq!(discover_registry_port(&pkg_dir), Some(port1));
+    rt_dup.close();
+
+    // Hold an accepted TCP connection across rt1.close() and confirm it is rejected after shutdown.
+    let mut held = TcpStream::connect(("127.0.0.1", port1)).unwrap();
+    let _ = held.set_read_timeout(Some(Duration::from_secs(2)));
+    thread::sleep(Duration::from_millis(50));
+    rt1.close();
+    let _ = write!(
+        held,
+        "GET /_boxcop/identity HTTP/1.0\r\nHost: 127.0.0.1:{port1}\r\nX-BoxCop-Challenge: {challenge}\r\n\r\n"
+    );
+    let mut held_resp = String::new();
+    let _ = held.read_to_string(&mut held_resp);
+    assert!(!held_resp.starts_with("HTTP/1.0 200"), "{held_resp:?}");
+    assert!(!pkg_dir.join("control.sock").exists());
+    assert!(!verify_registry_endpoint(&pkg_dir));
+
+    // Live decoy listener returning HTTP 200 with a forged /_boxcop/identity proof is rejected
+    // by discovery, authenticated status, and the `--registry-url` CLI while running.
+    let decoy = TcpListener::bind("127.0.0.1:0").unwrap();
+    let decoy_port = decoy.local_addr().unwrap().port();
+    decoy.set_nonblocking(true).unwrap();
+    let decoy_stop = Arc::new(AtomicBool::new(false));
+    let decoy_stop_t = decoy_stop.clone();
+    let decoy_thread = thread::spawn(move || {
+        while !decoy_stop_t.load(Ordering::Acquire) {
+            match decoy.accept() {
+                Ok((mut s, _)) => {
+                    let _ = s.set_nonblocking(false);
+                    let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
+                    let mut buf = [0u8; 1024];
+                    let _ = s.read(&mut buf);
+                    let forged = "c".repeat(64);
+                    let _ = write!(
+                        s,
+                        "HTTP/1.0 200 OK\r\nX-BoxCop-Proof: {forged}\r\nContent-Length: 64\r\n\r\n{forged}"
+                    );
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    let decoy_ctrl = ControlServer::start_registry(
+        pkg_dir.join("control.sock"),
+        ProxyIdentity::from_parts_with_domain(
+            decoy_port,
+            random_test_bytes(),
+            REGISTRY_IDENTITY_DOMAIN,
+        ),
+        Arc::new(|| json!({"available": true, "stale": false})),
+    )
+    .unwrap();
+    assert!(!verify_registry_endpoint(&pkg_dir));
+    assert!(fetch_verified_status_with_port(&pkg_dir).is_none());
+    let live_decoy_out = Command::new(engine_bin)
+        .args(["--registry-url", "--data-dir", &data_arg])
+        .output()
+        .unwrap();
+    assert_eq!(live_decoy_out.status.code(), Some(1));
+    assert!(live_decoy_out.stdout.is_empty());
+    let decoy_svc = management_status_in(Some(&home), &pkg_dir).unwrap();
+    assert_eq!(decoy_svc["helper_available"], false);
+    decoy_ctrl.shutdown();
+    decoy_stop.store(true, Ordering::Release);
+    decoy_thread.join().unwrap();
+
+    // Offline (no control socket): CLI exits 1 with empty stdout and status is unavailable.
+    let fake_out = Command::new(engine_bin)
+        .args(["--registry-url", "--data-dir", &data_arg])
+        .output()
+        .unwrap();
+    assert_eq!(fake_out.status.code(), Some(1));
+    assert!(fake_out.stdout.is_empty());
+    let down_svc = management_status_in(Some(&home), &pkg_dir).unwrap();
+    assert_eq!(down_svc["helper_available"], false);
+
+    // Sequential restart binds a new ephemeral port, rotates identity key, and updates ~/.npmrc.
+    let rt2 = Arc::new(
+        PackageRuntime::new(
+            Some(home.clone()),
+            Some(pkg_dir.clone()),
+            Some(Some(channel.clone())),
+            0,
+        )
+        .with_refresh_hook(Arc::new(|_, _| {})),
+    );
+    let _ = rt2.command("status", None, None, None);
+    let st2 = wait_idle(&rt2);
+    assert_eq!(st2["active"], true, "{st2}");
+    let port2 = rt2.server_port().expect("restarted port");
+    assert_eq!(discover_registry_port(&pkg_dir), Some(port2));
+    assert!(!verify_proxy_identity(port2, &challenge, &proof1));
+    let npmrc_after_2 = fs::read_to_string(&npmrc).unwrap();
+    assert!(npmrc_after_2.starts_with("fund=false\n"), "{npmrc_after_2}");
+    assert_eq!(managed_port(&npmrc_after_2), Some(port2));
+
+    // Containment wrapper dynamically discovers port2 into REGISTRY_PORT and allows reaching it,
+    // while denying an unrelated unverified port.
+    if sandbox_available() {
+        set_engine_executable(Path::new(engine_bin));
+        let script_dir = data.join("script-protection");
+        let pkg_work = root.join("proj/node_modules/demo-pkg");
+        let tmp_base = root.join("tmp");
+        fs::create_dir_all(&pkg_work).unwrap();
+        fs::create_dir_all(&tmp_base).unwrap();
+        let scripts = ScriptRuntime::new(
+            Some(home.clone()),
+            Some(script_dir),
+            0,
+            false,
+            vec![80, 443],
+            None,
+            Some(Arc::new(|_| None)),
+        );
+        assert_eq!(scripts.command("enable", "", "")["active"], true);
+        let unrelated = TcpListener::bind("127.0.0.1:0").unwrap();
+        let unrelated_port = unrelated.local_addr().unwrap().port();
+        let out = Command::new(&scripts.shell)
+            .current_dir(&pkg_work)
+            .args([
+                "-c",
+                &format!(
+                    "printf 'NP=%s:%s:%s\\n' \"$NO_PROXY\" \"$no_proxy\" \"$npm_config_noproxy\"; \
+                     printf 'OK='; /usr/bin/curl -q -fsS -m 2 --noproxy '*' http://127.0.0.1:{port2}/status 2>/dev/null || printf 'FAIL'; \
+                     printf '\\nBAD='; /usr/bin/curl -q -fsS -m 1 --noproxy '*' http://127.0.0.1:{unrelated_port}/ 2>/dev/null || printf 'FAIL'; printf '\\n'"
+                ),
+            ])
+            .env("HOME", &home)
+            .env("TMPDIR", &tmp_base)
+            .env("npm_lifecycle_event", "postinstall")
+            .env("npm_package_name", "demo-pkg")
+            .env("npm_package_version", "1.0.0")
+            .env("npm_config_cache", root.join("cache"))
+            .output()
+            .unwrap();
+        drop(unrelated);
+        let body = String::from_utf8_lossy(&out.stdout);
+        let expected_np = format!("NP=127.0.0.1:{port2}:127.0.0.1:{port2}:127.0.0.1:{port2}");
+        assert!(body.contains(&expected_np), "{body}");
+        assert!(
+            body.contains("OK=") && body.contains("\"available\":true"),
+            "{body}"
+        );
+        assert!(body.contains("BAD=FAIL"), "{body}");
+        assert_eq!(scripts.command("disable", "", "")["active"], false);
+        scripts.close();
+    }
+
+    // Closing rt2 leaves routing intact; a subsequent offline disable cleans it up.
+    rt2.close();
+    assert_eq!(
+        managed_port(&fs::read_to_string(&npmrc).unwrap()),
+        Some(port2)
+    );
+    let rt_offline = Arc::new(
+        PackageRuntime::new(
+            Some(home.clone()),
+            Some(pkg_dir.clone()),
+            Some(Some(channel.clone())),
+            0,
+        )
+        .with_refresh_hook(Arc::new(|_, _| {})),
+    );
+    let _ = rt_offline.command("disable", None, None, None);
+    let _ = wait_idle(&rt_offline);
+    assert_eq!(fs::read_to_string(&npmrc).unwrap(), "fund=false\n");
+    assert!(!pkg_dir.join("npm-routing.json").exists());
+    assert!(!pkg_dir.join("control.sock").exists());
+    rt_offline.close();
+
+    // Edited managed block or overriding registry= is refused; created .npmrc is deleted on disable.
+    let home2 = root.join("home2");
+    let st_dir2 = root.join("st2");
+    fs::create_dir_all(&home2).unwrap();
+    enable_for_port(&home2, &st_dir2, 41234).unwrap();
+    enable_for_port(&home2, &st_dir2, 45678).unwrap();
+    assert_eq!(
+        managed_port(&fs::read_to_string(home2.join(".npmrc")).unwrap()),
+        Some(45678)
+    );
+    let mut tampered = fs::read_to_string(home2.join(".npmrc")).unwrap();
+    tampered.push_str("registry=https://other.example/\n");
+    fs::write(home2.join(".npmrc"), tampered).unwrap();
+    assert!(enable_for_port(&home2, &st_dir2, 49999).is_err());
+    // Restore untampered block and confirm disable removes the created .npmrc completely.
+    let clean = "# BEGIN BOXCOP PACKAGE PROTECTION\nregistry=http://127.0.0.1:45678/npm/\n# END BOXCOP PACKAGE PROTECTION\n";
+    fs::write(home2.join(".npmrc"), clean).unwrap();
+    disable(&home2, &st_dir2).unwrap();
+    assert!(!home2.join(".npmrc").exists());
+
+    // Symlinked package-protection dir is rejected on enable.
+    let sym_pkg = data.join("sym-pkg");
+    symlink(&pkg_dir, &sym_pkg).unwrap();
+    let rt_sym = Arc::new(
+        PackageRuntime::new(Some(home), Some(sym_pkg), Some(Some(channel)), 0)
+            .with_refresh_hook(Arc::new(|_, _| {})),
+    );
+    let _ = rt_sym.command("enable", None, None, None);
+    let sym_st = wait_idle(&rt_sym);
+    assert_eq!(sym_st["active"], false, "{sym_st}");
+    rt_sym.close();
+}
+
+#[test]
+fn registry_routing_hardening_and_cooperative_shutdown() {
+    let root_guard = tempfile::Builder::new()
+        .prefix("bc-rh-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let root = fs::canonicalize(root_guard.path()).unwrap();
+
+    // 1. Concurrent registry and script routing updates preserve both blocks and user settings.
+    let home = root.join("home");
+    let data = root.join("data");
+    let pkg_state = data.join("package-protection");
+    let script_state = data.join("script-protection");
+    let shell = script_state.join("boxcop-script-shell");
+    fs::create_dir_all(&home).unwrap();
+    fs::write(home.join(".npmrc"), "fund=false\n").unwrap();
+    let h1 = home.clone();
+    let ps1 = pkg_state.clone();
+    let t_reg = thread::spawn(move || {
+        for p in 41000..41016 {
+            enable_for_port(&h1, &ps1, p).unwrap();
+        }
+    });
+    let h2 = home.clone();
+    let ss2 = script_state.clone();
+    let sh2 = shell.clone();
+    let t_scr = thread::spawn(move || {
+        for _ in 0..16 {
+            enable_routing(&h2, &ss2, &sh2).unwrap();
+        }
+    });
+    t_reg.join().unwrap();
+    t_scr.join().unwrap();
+    let combined = fs::read_to_string(home.join(".npmrc")).unwrap();
+    assert!(combined.starts_with("fund=false\n"), "{combined}");
+    assert_eq!(managed_port(&combined), Some(41015));
+    assert!(
+        combined.contains(&format!("script-shell={}", shell.display())),
+        "{combined}"
+    );
+
+    // 2. Typed receipt validation, port mismatch, friendly manual-review errors, and migration checks.
+    let home2 = root.join("home2");
+    let st2 = root.join("st2");
+    fs::create_dir_all(&home2).unwrap();
+    enable_for_port(&home2, &st2, 42000).unwrap();
+    let npmrc2 = home2.join(".npmrc");
+    let receipt2 = st2.join("npm-routing.json");
+    let valid_receipt = fs::read(&receipt2).unwrap();
+    let valid_npmrc = fs::read(&npmrc2).unwrap();
+
+    // Manually altered port in managed block (doesn't match receipt port 42000).
+    fs::write(
+        &npmrc2,
+        "# BEGIN BOXCOP PACKAGE PROTECTION\nregistry=http://127.0.0.1:42999/npm/\n# END BOXCOP PACKAGE PROTECTION\n",
+    )
+    .unwrap();
+    assert_eq!(
+        enable_for_port(&home2, &st2, 43000).unwrap_err(),
+        "Existing BoxCop routing needs manual review"
+    );
+
+    // Corrupt, wrong-shape, unknown-field, port=0, and symlinked receipts map to friendly message.
+    fs::write(&npmrc2, &valid_npmrc).unwrap();
+    for bad in [
+        b"{not json".as_slice(),
+        b"{}".as_slice(),
+        br#"{"created":true}"#.as_slice(),
+        br#"{"created":true,"added_newline":false,"extra":1}"#.as_slice(),
+        br#"{"created":true,"added_newline":false,"port":0}"#.as_slice(),
+    ] {
+        fs::write(&receipt2, bad).unwrap();
+        assert_eq!(
+            enable_for_port(&home2, &st2, 43000).unwrap_err(),
+            "Existing BoxCop routing needs manual review",
+            "{}",
+            String::from_utf8_lossy(bad)
+        );
+    }
+    let sym_target = root.join("receipt-target.json");
+    fs::write(&sym_target, &valid_receipt).unwrap();
+    fs::remove_file(&receipt2).unwrap();
+    symlink(&sym_target, &receipt2).unwrap();
+    assert_eq!(
+        enable_for_port(&home2, &st2, 43000).unwrap_err(),
+        "Existing BoxCop routing needs manual review"
+    );
+    fs::remove_file(&receipt2).unwrap();
+    fs::write(&receipt2, &valid_receipt).unwrap();
+
+    // Unscoped credentials and replace-registry-host=always are rechecked during migration.
+    for extra in [
+        "_authToken=synthetic-secret\n",
+        "replace-registry-host=always\n",
+    ] {
+        let mut with_extra = String::from_utf8(valid_npmrc.clone()).unwrap();
+        with_extra.push_str(extra);
+        fs::write(&npmrc2, with_extra).unwrap();
+        assert!(enable_for_port(&home2, &st2, 43000).is_err(), "{extra}");
+    }
+    fs::write(&npmrc2, &valid_npmrc).unwrap();
+
+    // Rollback receipt if writing .npmrc fails during migration (skip as root where chmod 0500 writes).
+    if boxcop_engine::fs_util::current_uid() != 0 {
+        fs::set_permissions(&home2, fs::Permissions::from_mode(0o500)).unwrap();
+        let err = enable_for_port(&home2, &st2, 43000);
+        fs::set_permissions(&home2, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(err.is_err());
+        assert_eq!(fs::read(&receipt2).unwrap(), valid_receipt);
+    }
+
+    // 3. Symlinked package-protection dir with a recognized retired public.key is never mutated.
+    let old_key = SigningKey::from_bytes(&random_test_bytes());
+    let new_key = SigningKey::from_bytes(&random_test_bytes());
+    let real_pkg = root.join("real-pkg");
+    let sym_pkg = data.join("sym-retired-pkg");
+    fs::create_dir_all(&real_pkg).unwrap();
+    fs::set_permissions(&real_pkg, fs::Permissions::from_mode(0o700)).unwrap();
+    let old_pub = old_key.verifying_key().to_bytes();
+    fs::write(real_pkg.join("public.key"), old_pub).unwrap();
+    let sentinel_policy = b"{\"sentinel\":true}";
+    fs::write(real_pkg.join("policy.json"), sentinel_policy).unwrap();
+    symlink(&real_pkg, &sym_pkg).unwrap();
+    let rot_channel = json!({
+        "schema": "boxcop.package-channel.v1",
+        "url": "https://raw.githubusercontent.com/LIT-Protocol/boxcop/package-feed-v2/policy.json",
+        "public_key": base64::engine::general_purpose::STANDARD.encode(new_key.verifying_key().as_bytes()),
+        "retired_public_keys": [base64::engine::general_purpose::STANDARD.encode(old_pub)],
+        "minimum_sequence": 1,
+    });
+    let rt_rot = Arc::new(
+        PackageRuntime::new(Some(home2), Some(sym_pkg), Some(Some(rot_channel)), 0)
+            .with_refresh_hook(Arc::new(|_, _| {})),
+    );
+    let _ = rt_rot.command("enable", None, None, None);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let st = rt_rot.status(None);
+        if st["busy"] == false {
+            assert_eq!(st["active"], false, "{st}");
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(fs::read(real_pkg.join("public.key")).unwrap(), old_pub);
+    assert_eq!(
+        fs::read(real_pkg.join("policy.json")).unwrap(),
+        sentinel_policy
+    );
+    rt_rot.close();
+
+    // 4. Cooperative shutdown skips sending 200 after a blocking upstream metadata fetch completes.
+    struct BlockingUpstream {
+        state: Arc<(Mutex<(bool, bool)>, std::sync::Condvar)>,
+    }
+    impl UpstreamClient for BlockingUpstream {
+        fn metadata(&self, _u: &str, _c: bool) -> Result<Value, UpstreamError> {
+            let (lock, cv) = &*self.state;
+            let mut g = lock.lock().unwrap();
+            g.0 = true;
+            cv.notify_all();
+            while !g.1 {
+                g = cv.wait(g).unwrap();
+            }
+            Ok(json!({
+                "name": "slow-pkg",
+                "versions": {
+                    "1.0.0": {
+                        "name": "slow-pkg",
+                        "version": "1.0.0",
+                        "dist": { "tarball": "https://registry.npmjs.org/slow-pkg/-/slow-pkg-1.0.0.tgz" }
+                    }
+                },
+                "dist-tags": { "latest": "1.0.0" }
+            }))
+        }
+        fn stream_artifact(&self, _m: &str, _u: &str) -> Result<ArtifactStream, UpstreamError> {
+            Err(UpstreamError::Status(404))
+        }
+    }
+    let gate = Arc::new((Mutex::new((false, false)), std::sync::Condvar::new()));
+    let store_path = root.join("coop-policy.json");
+    let signed = sign(&payload(vec![], 1), &new_key).unwrap();
+    let mut store =
+        PolicyStore::open(&store_path, new_key.verifying_key().to_bytes().to_vec()).unwrap();
+    store.install(&signed).unwrap();
+    let fw = Arc::new(Firewall::new(
+        Arc::new(RwLock::new(store)),
+        hex::decode(random_hex(32)).unwrap(),
+        Some(Arc::new(BlockingUpstream {
+            state: gate.clone(),
+        })),
+        None,
+        None,
+    ));
+    let srv = RegistryServer::start(fw, 0).unwrap();
+    let port = srv.port;
+    let client = thread::spawn(move || {
+        let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
+        write!(
+            s,
+            "GET /npm/slow-pkg HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\n\r\n"
+        )
+        .unwrap();
+        let mut resp = String::new();
+        let _ = s.read_to_string(&mut resp);
+        resp
+    });
+    {
+        let (lock, cv) = &*gate;
+        let mut g = lock.lock().unwrap();
+        let wait_deadline = Instant::now() + Duration::from_secs(3);
+        while !g.0 {
+            let (ng, res) = cv
+                .wait_timeout(g, wait_deadline.saturating_duration_since(Instant::now()))
+                .unwrap();
+            g = ng;
+            assert!(!res.timed_out(), "upstream metadata was never entered");
+        }
+    }
+    srv.shutdown();
+    {
+        let (lock, cv) = &*gate;
+        let mut g = lock.lock().unwrap();
+        g.1 = true;
+        cv.notify_all();
+    }
+    let resp = client.join().unwrap();
+    assert!(!resp.starts_with("HTTP/1.0 200"), "{resp:?}");
 }

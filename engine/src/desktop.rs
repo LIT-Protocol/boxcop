@@ -9,7 +9,7 @@ use crate::host_agents;
 use crate::json_util::{as_exact_i64, compact_ascii, parse_strict_json};
 use crate::local_package_policy::state_directory as package_state_directory;
 use crate::model_files::remove_model;
-use crate::package_proxy::MAX_NPM_MIN_RELEASE_AGE_HOURS;
+use crate::package_proxy::{self, MAX_NPM_MIN_RELEASE_AGE_HOURS};
 use crate::package_runtime::PackageRuntime;
 use crate::package_scripts::{self, ScriptRuntime};
 use crate::package_service;
@@ -567,6 +567,7 @@ pub fn main_with_args(arguments: &[String]) -> i32 {
         Some("--package-setup") => return package_service::management_main(&arguments[1..]),
         Some("--self-test") if arguments.len() == 1 => return self_test::main(),
         Some("--protection-status") => return self_test::protection_status(&arguments[1..]),
+        Some("--registry-url") => return package_proxy::registry_url_main(&arguments[1..]),
         Some("--contain") => return containment::main_args(&arguments[1..]),
         Some("--software-remediation") => return software_remediation::main(&arguments[1..]),
         Some("--software-inventory") => return software_inventory::main(&arguments[1..]),

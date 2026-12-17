@@ -6,11 +6,12 @@ use crate::fs_util::{atomic_write, home_dir};
 use crate::local_package_policy::state_directory;
 use crate::package_channel::bundled_channel;
 use crate::package_intelligence::PolicyStore;
+use crate::package_proxy::fetch_verified_status_with_port;
 use crate::package_routing;
+use crate::package_scripts::try_lock_existing_control;
 use serde_json::{json, Value};
 use std::fs;
 use std::path::Path;
-use std::time::Duration;
 
 pub fn provision(
     directory: &Path,
@@ -33,18 +34,18 @@ pub fn provision(
 }
 
 pub fn management_status(home: Option<&Path>) -> Result<Value, String> {
+    management_status_in(home, &state_directory())
+}
+
+pub fn management_status_in(home: Option<&Path>, state_dir: &Path) -> Result<Value, String> {
     let home_path = home.map(|p| p.to_path_buf()).unwrap_or_else(home_dir);
     let channel = bundled_channel()?;
-    let routing = package_routing::status(&home_path)?;
-    let helper: Option<Value> = (|| {
-        let agent = ureq::AgentBuilder::new()
-            .timeout(Duration::from_secs(2))
-            .try_proxy_from_env(false)
-            .build();
-        let resp = agent.get("http://127.0.0.1:8794/status").call().ok()?;
-        let text = resp.into_string().ok()?;
-        serde_json::from_str(&text).ok()
-    })();
+    let verified = fetch_verified_status_with_port(state_dir);
+    let routing = match verified.as_ref() {
+        Some((port, _)) => package_routing::status_for_port(&home_path, *port)?,
+        None => package_routing::status(&home_path)?,
+    };
+    let helper = verified.map(|(_, val)| val);
     let available = helper
         .as_ref()
         .and_then(|h| h.get("available"))
@@ -95,7 +96,10 @@ pub fn management_main(argv: &[String]) -> i32 {
         if op == "enable" {
             return Err("Turn on package protection in the BoxCop app".into());
         } else if op == "disable" {
-            package_routing::disable(&home_dir(), &state_directory())?;
+            let state_dir = state_directory();
+            let _lock =
+                try_lock_existing_control(&state_dir, "package-protection", "package protection")?;
+            package_routing::disable(&home_dir(), &state_dir)?;
         }
         management_status(None)
     })();

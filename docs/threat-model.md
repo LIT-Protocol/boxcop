@@ -55,7 +55,7 @@ BoxCop runs across three privilege levels:
                                      | Stdin/stdout NDJSON pipe (no TCP)
 +------------------------------------v------------------------------------+
 | Local Rust Engine (boxcop-engine, unprivileged user, ~8 MB binary)      |
-|  - Registry proxy (127.0.0.1:8794): verifies Ed25519 feed, filters meta |
+|  - Registry proxy (ephemeral 127.0.0.1): UDS + HMAC, Ed25519 feed       |
 |  - Containment proxy (ephemeral 127.0.0.1): UDS + HMAC + SNI/Host       |
 |  - sandbox-exec wrapper: denies direct net + default-deny write allowlist|
 |  - Read-only software inventory (never executes inspected binaries)     |
@@ -89,8 +89,8 @@ upgrades for existing installations.
 
 | Layer | Enforcement boundary | When BoxCop app is quit | When config/data fails |
 | --- | --- | --- | --- |
-| **Install gate** | `~/.npmrc` -> `127.0.0.1:8794` | **Fails closed**: routed npm/pnpm installs fail rather than bypassing the check. | Stale feed (>24 h) keeps enforcing and warns; bad signatures are rejected. |
-| **Containment** | `script-shell` -> `sandbox-exec` + ephemeral `127.0.0.1` proxy (UDS + HMAC verified) | **Fails closed (network)**: newly started scripts run sandboxed with all network denied (including `8794`). | Unreachable/untrusted `control.sock` or failed HMAC check leaves `PROXY_PORT` empty and denies all network access. |
+| **Install gate** | `~/.npmrc` -> ephemeral `127.0.0.1` proxy (UDS + HMAC verified) | **Fails closed unless port is reused**: routed `npm`/`pnpm` installs keep targeting the last port in `~/.npmrc` and fail unless another local process binds that stale port; `--registry-url` exits `1`. | Stale feed (>24 h) keeps enforcing and warns; bad signatures are rejected. |
+| **Containment** | `script-shell` -> `sandbox-exec` + ephemeral `127.0.0.1` proxy (UDS + HMAC verified) | **Fails closed (network)**: newly started scripts run sandboxed with all network denied. | Unreachable/untrusted `control.sock` or failed HMAC check leaves `PROXY_PORT` and `REGISTRY_PORT` empty and denies all network access. |
 | **Outbound control** | `NEFilterDataProvider` (root sysext) | **Keeps enforcing**: runs independently of the GUI app. | Missing/corrupt threat list or preference file **fails open** to logging-only and reports `Needs setup`. |
 | **Credential protection** *(opt-in beta)* | Endpoint Security `AUTH_OPEN` + copy/link/rename events (root sysext) | **Keeps enforcing**: runs independently of the GUI app. | Unresolved paths / unknown scope **fail open** to avoid wedging the OS; gaps and failures surface as `degraded`. |
 | **Machine health** | Read-only filesystem metadata scan | Stops scheduled scans until reopened. | Unreadable roots mark coverage incomplete rather than claiming "safe". |
@@ -131,19 +131,24 @@ BoxCop does **not** claim to stop:
 7. **Prompt injection inside agent context.** BoxCop enforces deterministic OS
    and network boundaries around agents; it does not inspect LLM prompts or
    guarantee an agent won't take destructive actions within your project folder.
-8. **Multi-user Macs with untrusted local users.** The containment proxy now
-   uses an ephemeral loopback port discovered over an owner-only Unix socket
-   (`LOCAL_PEERCRED`/`SO_PEERCRED`), verified via a port-bound per-start
-   HMAC-SHA256 challenge-response, with mandatory per-run `Proxy-Authorization`
-   tokens on all hosts. Because `HTTP_PROXY` clients speak plaintext TCP and the
-   sandbox keeps `localhost:$PROXY_PORT` open for the whole run, a port-reuse
-   TOCTOU window remains for the full lifetime of an already-started script
-   (including detached descendants) after any engine stop, crash, or restart.
-   The install gate (`127.0.0.1:8794`) still binds a fixed unauthenticated
-   localhost port (and remains reachable inside the sandbox while containment
-   discovery succeeds); another local user could bind `8794` first (tracked in
-   [security-audit.md](security-audit.md#medium) and designed in
-   [local-service-discovery.md](local-service-discovery.md)).
+8. **Multi-user Macs with untrusted local users.** Both the containment proxy
+   and the registry proxy (install gate) now use ephemeral loopback ports
+   discovered over owner-only Unix sockets (`LOCAL_PEERCRED`/`SO_PEERCRED`) and
+   verified via domain-separated, port-bound per-start HMAC-SHA256
+   challenge-responses, preventing spoofed status probes and pre-binding a fixed
+   port before first start. The containment proxy also requires mandatory
+   per-run `Proxy-Authorization` tokens on all hosts. Because `HTTP_PROXY` and
+   package-manager clients speak plaintext TCP without per-connection server
+   authentication (and `npm`/`pnpm`/`pip`/`uv` never perform the HMAC handshake),
+   a port-reuse window remains (a) for the full lifetime of an already-started
+   script (including detached descendants) or package-manager invocation after
+   any engine stop, crash, or restart, and (b) for **newly started** `npm`/`pnpm`
+   installs throughout registry-proxy downtime (quit, crash, failed startup,
+   uninstall without disabling, or pre-enable login gap) because the managed
+   `~/.npmrc` block deliberately retains the last port `P` to avoid silently
+   falling back to the public registry. Registry package requests (and loopback
+   TCP `/status`) also remain unauthenticated and share counters, logs, and
+   slots (see [local-service-discovery.md](local-service-discovery.md)).
 
 ## Supply-chain integrity of BoxCop itself
 

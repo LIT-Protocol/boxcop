@@ -54,7 +54,7 @@ BoxCop runs entirely on your Mac across three local privilege boundaries, with z
 ```text
   AI Agents / Terminal / Package Managers
     │
-    ├── npm / pnpm / pip ──────────► 127.0.0.1:8794  Install gate (Rust)
+    ├── npm / pnpm / pip ──────────► ephemeral 127.0.0.1 proxy     Install gate (Rust)
     │                                  └─ Ed25519-signed malware feed,
     │                                     marks blocked releases deprecated/yanked
     │
@@ -80,12 +80,12 @@ No custom root CA is installed into macOS or your toolchains, so TLS certificate
 
 ### 1. Install gate (npm, pnpm, PyPI)
 
-A local read-only registry proxy (`127.0.0.1:8794`) that checks package requests against an Ed25519-signed malware feed rebuilt hourly from Datadog, OpenSSF/OSV, and GitHub advisories (refreshed locally every 15 minutes).
+A local read-only registry proxy (ephemeral `127.0.0.1` port discovered over an owner-only Unix socket with HMAC-SHA256 identity verification; see [docs/local-service-discovery.md](docs/local-service-discovery.md)) that checks package requests against an Ed25519-signed malware feed rebuilt hourly from Datadog, OpenSSF/OSV, and GitHub advisories (refreshed locally every 15 minutes).
 
 - Refuses both confirmed malware (`BOXCOP_KNOWN_MALWARE`) and unconfirmed reports (`BOXCOP_REPORTED_MALWARE`) with HTTP 403.
 - Blocked versions are marked deprecated (npm/pnpm) or yanked (PyPI) in metadata rather than silently stripped, so version ranges and `latest` resolve to the newest clean version while pinning a blocked version fails loudly with a BoxCop error naming the release.
 - Unconfirmed (`BOXCOP_REPORTED_MALWARE`) blocks can be overridden one exact version at a time from the Events view; confirmed malware cannot.
-- Automatically configures `~/.npmrc` for `npm` and `pnpm`. `pip` (`--index-url`) and `uv` (`--default-index`) can opt in per command against `http://127.0.0.1:8794/pypi/simple/` without modifying user or project config; see the [pip and uv walkthrough](docs/package-registry-firewall.md#using-pip-and-uv-with-the-local-index).
+- Automatically configures and updates `~/.npmrc` for `npm` and `pnpm`. `pip` (`--index-url`) and `uv` (`--default-index`) can opt in per command using `boxcop-engine --registry-url --format pypi` without modifying user or project config; see the [pip and uv walkthrough](docs/package-registry-firewall.md#using-pip-and-uv-with-the-local-index).
 - Optional, off-by-default **Minimum release age (npm)** cooldown blocks newly published npm versions (and versions missing a valid registry publish time) with `BOXCOP_RELEASE_TOO_NEW` while letting ranges resolve to older eligible versions.
 - The repo also includes a standalone CLI (`boxcop-skill-scan`) for checking agent skill and instruction files offline.
 
@@ -183,7 +183,7 @@ Before launch we wrote up the [threat model](docs/threat-model.md) and ran a ful
 - **Stronger Endpoint Security coverage:** Re-run signed VM acceptance for the newly added `AUTH_CLONE`/`AUTH_RENAME`/`AUTH_LINK`/`AUTH_EXCHANGEDATA`/`AUTH_COPYFILE` handlers; mute uninteresting system paths/processes to eliminate unnecessary ES callback volume; improve temporary exceptions so retried short-lived commands (`git`, `ssh`) do not immediately re-block.
 - **Richer outbound control:** Per-app rules keyed to code-signing identity, out-of-band threat-list updates between app releases, and restricting connection-history reads (which include process arguments) to the signed app.
 - **Expanded machine health:** General OSV vulnerability matching alongside reviewed advisories, embedded Electron/Chromium/Tauri runtime checks, and a local plaintext-secret scanner.
-- **Local hardening & publisher integrity:** Replace the remaining fixed unauthenticated install-gate port (`8794`; the containment proxy now uses ephemeral UDS + HMAC discovery per [docs/local-service-discovery.md](docs/local-service-discovery.md)) and hash-chain unsigned publisher cache state on the `package-feed-v2` branch against the last signed feed.
+- **Local hardening & publisher integrity:** Hash-chain unsigned publisher cache state on the `package-feed-v2` branch against the last signed feed, and optionally add per-connection authentication (Unix socket or local bridge) for `npm`/`pnpm`/`pip`/`uv` traffic beyond the ephemeral UDS + HMAC discovery implemented in [docs/local-service-discovery.md](docs/local-service-discovery.md).
 - **Bug reports & false blocks:** Reproducible tests with inert fixtures for any false positive, workflow friction, or missed threat.
 
 Found a security vulnerability or bypass within a layer's documented coverage? Please report it privately via [SECURITY.md](SECURITY.md).

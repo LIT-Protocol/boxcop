@@ -37,7 +37,9 @@ Licenses and activity of the reference tools were checked on GitHub in November
 moment a package manager asks for them. A separate command-line scanner checks
 skill and instruction files on demand.
 
-**How.** A read-only registry proxy on `127.0.0.1:8794` sits between the package
+**How.** A read-only registry proxy on an ephemeral `127.0.0.1` port (discovered
+over an owner-only Unix socket with HMAC-SHA256 identity verification; see
+[local-service-discovery.md](local-service-discovery.md)) sits between the package
 manager and the public registry. The list is a signed snapshot built from Datadog,
 OpenSSF and GitHub malware intelligence, verified with a public key pinned in the
 app, and refreshed every 15 minutes. It has two tiers, and the proxy refuses both:

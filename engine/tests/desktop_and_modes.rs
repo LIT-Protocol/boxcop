@@ -9,11 +9,11 @@ use boxcop_engine::models::EventInput;
 use boxcop_engine::package_exceptions::Exceptions;
 use boxcop_engine::package_intelligence::{build_payload, datadog_records, sign, PolicyStore};
 use boxcop_engine::package_proxy::{
-    ArtifactStream, Firewall, RegistryServer, UpstreamClient, UpstreamError,
+    firewall_status_json, ArtifactStream, Firewall, RegistryServer, UpstreamClient, UpstreamError,
 };
 use boxcop_engine::package_routing;
 use boxcop_engine::package_runtime::PackageRuntime;
-use boxcop_engine::package_scripts::{ScriptRuntime, CONTAINMENT_LOG};
+use boxcop_engine::package_scripts::{ControlServer, ScriptRuntime, CONTAINMENT_LOG};
 use boxcop_engine::package_service::provision;
 use boxcop_engine::security_events::{security_events, FIREWALL_LOG};
 use boxcop_engine::self_test::{protection_status_value, run_self_test};
@@ -545,15 +545,21 @@ fn retired_hook_cli_self_test_and_protection_status_modes() {
         )
         .unwrap(),
     ));
-    let registry = RegistryServer::start(
-        Arc::new(Firewall::new(
-            store,
-            vec![0u8; 32],
-            Some(Arc::new(StubUpstream)),
-            None,
-            None,
-        )),
-        0,
+    let fw = Arc::new(Firewall::new(
+        store,
+        hex::decode(boxcop_engine::fs_util::random_hex(32)).unwrap(),
+        Some(Arc::new(StubUpstream)),
+        None,
+        None,
+    ));
+    let registry = RegistryServer::start(fw.clone(), 0).unwrap();
+    let pkg_dir = data.join("package-protection");
+    fs::create_dir_all(&pkg_dir).unwrap();
+    fs::set_permissions(&pkg_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let registry_control = ControlServer::start_registry(
+        pkg_dir.join("control.sock"),
+        registry.identity(),
+        Arc::new(move || firewall_status_json(&fw)),
     )
     .unwrap();
     use_built_engine();
@@ -566,7 +572,7 @@ fn retired_hook_cli_self_test_and_protection_status_modes() {
         Some(Arc::new(|| true)),
         Some(Arc::new(|_| None)),
     );
-    package_routing::enable(&home, &data.join("package-protection")).unwrap();
+    package_routing::enable_for_port(&home, &pkg_dir, registry.port).unwrap();
     assert_eq!(scripts.command("enable", "", "")["active"], true);
     let script_port = scripts.proxy_port().unwrap();
 
@@ -583,22 +589,25 @@ fn retired_hook_cli_self_test_and_protection_status_modes() {
     assert_eq!(status["schema"], "boxcop.protection-status.v1");
     assert_eq!(status["package"]["routed"], true);
     assert_eq!(status["package"]["listening"], true);
+    assert_eq!(status["package"]["routing_matches"], true);
     assert_eq!(status["scripts"]["routed"], true);
     assert_eq!(status["scripts"]["listening"], true);
     // Probe recorded nothing blocked
     assert_eq!(scripts.status()["blocked"], json!([]));
 
-    // Passing script_port = None discovers the ephemeral port via control.sock and HMAC proof.
+    // Passing None discovers both ephemeral ports via control.sock and HMAC proof.
     let status_auto = protection_status_value(
         &[
             "--data-dir".to_string(),
             data.to_string_lossy().into_owned(),
         ],
         Some(&home),
-        Some(registry.port),
+        None,
         None,
     )
     .unwrap();
+    assert_eq!(status_auto["package"]["listening"], true);
+    assert_eq!(status_auto["package"]["routing_matches"], true);
     assert_eq!(status_auto["scripts"]["listening"], true);
 
     // Random non-BoxCop listener is NOT reported as listening
@@ -615,9 +624,56 @@ fn retired_hook_cli_self_test_and_protection_status_modes() {
     )
     .unwrap();
     assert_eq!(status2["package"]["listening"], false);
+    assert_eq!(status2["package"]["routing_matches"], false);
     assert_eq!(status2["scripts"]["listening"], false);
 
+    // Stale port, overriding registry=, malformed managed block, and symlinked .npmrc
+    // must keep routed=true (for remediation) while setting routing_matches=false.
+    let wrong_port = registry.port.wrapping_add(1).max(1);
+    let npmrc_path = home.join(".npmrc");
+    let data_arg = data.to_string_lossy().into_owned();
+    let original_npmrc = fs::read_to_string(&npmrc_path).unwrap();
+    for bad_npmrc in [
+        package_routing::block_for_port(wrong_port),
+        format!(
+            "{}registry=https://other.example/\n",
+            package_routing::block_for_port(registry.port)
+        ),
+        format!(
+            "{}\nregistry=http://127.0.0.1:{}/npm/\n",
+            package_routing::BEGIN,
+            registry.port
+        ),
+    ] {
+        fs::write(&npmrc_path, &bad_npmrc).unwrap();
+        let bad_st = protection_status_value(
+            &["--data-dir".to_string(), data_arg.clone()],
+            Some(&home),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(bad_st["package"]["routed"], true, "{bad_npmrc}");
+        assert_eq!(bad_st["package"]["listening"], true, "{bad_npmrc}");
+        assert_eq!(bad_st["package"]["routing_matches"], false, "{bad_npmrc}");
+    }
+    let symlink_target = short_root.join("npmrc-target");
+    fs::write(&symlink_target, &original_npmrc).unwrap();
+    fs::remove_file(&npmrc_path).unwrap();
+    symlink(&symlink_target, &npmrc_path).unwrap();
+    let sym_st = protection_status_value(
+        &["--data-dir".to_string(), data_arg],
+        Some(&home),
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(sym_st["package"]["routed"], true);
+    assert_eq!(sym_st["package"]["listening"], true);
+    assert_eq!(sym_st["package"]["routing_matches"], false);
+
     scripts.close();
+    registry_control.shutdown();
     registry.shutdown();
     let _ = fs::remove_dir_all(&short_root);
 }

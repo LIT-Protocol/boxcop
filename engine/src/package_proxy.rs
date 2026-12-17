@@ -4,32 +4,39 @@ use crate::engine::WallClock;
 use crate::event_log::EventLog;
 use crate::fs_util::{
     atomic_write, current_uid, flock_exclusive, open_lock_file, open_readonly_nofollow,
-    parse_timestamp, private_directory,
+    parse_timestamp, private_directory, random_hex,
 };
 use crate::http_util::{
-    accept_backoff, bind_loopback, read_http_request, wake_loopback, write_http_response,
-    HttpRequest, Semaphore, MAX_CONNECTIONS,
+    accept_backoff, bind_loopback, read_http_request, write_http_response, HttpRequest, Semaphore,
+    MAX_CONNECTIONS,
 };
 use crate::json_util::{as_exact_i64, canonical};
+use crate::local_package_policy::state_directory as package_state_directory;
 use crate::package_exceptions::Exceptions;
 use crate::package_intelligence::{package_name, parse_version, PolicyStore, MAX_BYTES};
+use crate::package_scripts::{
+    discover_verified_endpoint, fetch_control_status_with_challenge, handle_identity_challenge,
+    verify_endpoint_on, verify_proxy_identity, DeadlineReader, ProxyIdentity,
+};
 use crate::package_transport::{download_conditional, ConditionalDownload, DownloadResponse};
 use base64::Engine as _;
 use chrono::{DateTime, SecondsFormat, Utc};
 use hmac::{Hmac, KeyInit, Mac};
 use percent_encoding::{percent_decode_str, utf8_percent_encode, NON_ALPHANUMERIC};
 use regex::Regex;
+use rustix::event::{poll, PollFd, PollFlags};
 use serde_json::{json, Map, Value};
 use sha2::Sha256;
 use std::collections::{BTreeSet, HashMap};
 use std::io::{self, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::MetadataExt;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use url::Url;
 
 type HmacSha256 = Hmac<Sha256>;
@@ -1397,19 +1404,145 @@ impl Firewall {
     }
 }
 
+/// Legacy default registry proxy port. `PackageRuntime::default()` binds an
+/// ephemeral loopback port (`0`) discovered over the private `control.sock`.
+pub const DEFAULT_PORT: u16 = 8794;
+/// Distinct HMAC domain separating registry proxy identity proofs from the containment proxy.
+pub const REGISTRY_IDENTITY_DOMAIN: &str = "boxcop-registry-proxy-v1";
+const REGISTRY_HEADER_DEADLINE: Duration = Duration::from_secs(10);
+
 static NPM_FAILURE_PATH_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^/((?:@[^/]+/)?[^/]+)(?:/-/[^/]+|/[^/]+)?$").unwrap());
+
+pub fn firewall_status_json(firewall: &Firewall) -> Value {
+    let mut status_val = firewall
+        .store
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .status();
+    if let Some(obj) = status_val.as_object_mut() {
+        obj.insert(
+            "blocked_requests".into(),
+            Value::Number(firewall.block_count().into()),
+        );
+        obj.insert(
+            "scope".into(),
+            Value::String("Public npm/PyPI requests routed through this proxy only".into()),
+        );
+        obj.insert(
+            "release_age_policy".into(),
+            firewall
+                .npm_release_age()
+                .map(|p| p.status_json())
+                .unwrap_or(Value::Null),
+        );
+    }
+    status_val
+}
+
+/// Discover and cryptographically verify the running registry proxy for `directory`,
+/// returning its verified ephemeral loopback port.
+pub fn discover_registry_port(directory: &Path) -> Option<u16> {
+    discover_verified_endpoint(directory)
+}
+
+/// Discover and cryptographically verify the running registry proxy for `directory`.
+pub fn verify_registry_endpoint(directory: &Path) -> bool {
+    discover_verified_endpoint(directory).is_some()
+}
+
+/// Discover and verify the running registry proxy, requiring it to match `expected_port`.
+pub fn verify_registry_endpoint_on(directory: &Path, expected_port: u16) -> bool {
+    verify_endpoint_on(directory, expected_port)
+}
+
+/// Atomically fetch the registry proxy's port, challenge-bound HMAC proof, and
+/// firewall status JSON in a single request over `control.sock`, then verify that
+/// exact proof against `127.0.0.1:<port>/_boxcop/identity` over TCP so port and
+/// status cannot come from different engine generations.
+pub fn fetch_verified_status_with_port(directory: &Path) -> Option<(u16, Value)> {
+    let nonce = random_hex(16);
+    let (port, proof, status) = fetch_control_status_with_challenge(directory, &nonce)?;
+    verify_proxy_identity(port, &nonce, &proof).then_some((port, status))
+}
+
+/// One-shot CLI helper: `boxcop-engine --registry-url [--data-dir <abs>] [--format base|npm|pnpm|pypi]`.
+/// Verifies the active registry proxy via `control.sock` and `/_boxcop/identity` before printing.
+pub fn registry_url_main(arguments: &[String]) -> i32 {
+    let mut data_dir: Option<PathBuf> = None;
+    let mut format: Option<&str> = None;
+    let mut idx = 0;
+    while idx < arguments.len() {
+        match arguments[idx].as_str() {
+            "--data-dir" => {
+                let Some(val) = arguments.get(idx + 1) else {
+                    eprintln!("usage: --registry-url [--data-dir <abs-path>] [--format base|npm|pnpm|pypi]");
+                    return 2;
+                };
+                let path = PathBuf::from(val);
+                if data_dir.is_some() || !path.is_absolute() {
+                    eprintln!("usage: --registry-url [--data-dir <abs-path>] [--format base|npm|pnpm|pypi]");
+                    return 2;
+                }
+                data_dir = Some(path);
+                idx += 2;
+            }
+            "--format" => {
+                let Some(val) = arguments.get(idx + 1) else {
+                    eprintln!("usage: --registry-url [--data-dir <abs-path>] [--format base|npm|pnpm|pypi]");
+                    return 2;
+                };
+                if format.is_some() || !matches!(val.as_str(), "base" | "npm" | "pnpm" | "pypi") {
+                    eprintln!("usage: --registry-url [--data-dir <abs-path>] [--format base|npm|pnpm|pypi]");
+                    return 2;
+                }
+                format = Some(val.as_str());
+                idx += 2;
+            }
+            _ => {
+                eprintln!(
+                    "usage: --registry-url [--data-dir <abs-path>] [--format base|npm|pnpm|pypi]"
+                );
+                return 2;
+            }
+        }
+    }
+    let pkg_dir = match data_dir {
+        Some(dir) => dir.join("package-protection"),
+        None => package_state_directory(),
+    };
+    let Some(port) = discover_registry_port(&pkg_dir) else {
+        eprintln!("BoxCop registry proxy is unavailable or could not be verified.");
+        return 1;
+    };
+    let suffix = match format.unwrap_or("base") {
+        "npm" => "/npm/",
+        "pnpm" => "/pnpm/",
+        "pypi" => "/pypi/simple/",
+        _ => "",
+    };
+    println!("http://127.0.0.1:{port}{suffix}");
+    0
+}
 
 pub struct RegistryServer {
     pub firewall: Arc<Firewall>,
     pub port: u16,
+    identity: ProxyIdentity,
     stop: Arc<AtomicBool>,
+    wake: Mutex<Option<UnixStream>>,
     handle: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl RegistryServer {
     pub fn start(firewall: Arc<Firewall>, port: u16) -> io::Result<Self> {
         let (listener, actual_port) = bind_loopback(port)?;
+        listener.set_nonblocking(true)?;
+        let (wake_tx, wake_rx) = UnixStream::pair()?;
+        wake_tx.set_nonblocking(true)?;
+        wake_rx.set_nonblocking(true)?;
+        let identity = ProxyIdentity::generate_with_domain(actual_port, REGISTRY_IDENTITY_DOMAIN);
+        let id_clone = identity.clone();
         let stop = Arc::new(AtomicBool::new(false));
         let slots = Arc::new(Semaphore::new(16));
         let fw = firewall.clone();
@@ -1417,19 +1550,34 @@ impl RegistryServer {
         let handle = thread::Builder::new()
             .name("boxcop-registry-server".to_string())
             .spawn(move || {
-                Self::serve_loop(listener, actual_port, fw, slots, stop_clone);
+                Self::serve_loop(
+                    listener,
+                    wake_rx,
+                    actual_port,
+                    fw,
+                    id_clone,
+                    slots,
+                    stop_clone,
+                );
             })?;
         Ok(Self {
             firewall,
             port: actual_port,
+            identity,
             stop,
+            wake: Mutex::new(Some(wake_tx)),
             handle: Mutex::new(Some(handle)),
         })
     }
 
+    pub fn identity(&self) -> ProxyIdentity {
+        self.identity.clone()
+    }
+
     pub fn shutdown(&self) {
-        if !self.stop.swap(true, Ordering::SeqCst) {
-            wake_loopback(self.port);
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(mut tx) = self.wake.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = tx.write_all(&[1]);
         }
         if let Some(handle) = self.handle.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let _ = handle.join();
@@ -1438,32 +1586,64 @@ impl RegistryServer {
 
     fn serve_loop(
         listener: TcpListener,
+        wake_rx: UnixStream,
         port: u16,
         firewall: Arc<Firewall>,
+        identity: ProxyIdentity,
         slots: Arc<Semaphore>,
         stop: Arc<AtomicBool>,
     ) {
         let connections = Arc::new(Semaphore::new(MAX_CONNECTIONS));
-        for stream in listener.incoming() {
-            if stop.load(Ordering::SeqCst) {
+        while !stop.load(Ordering::SeqCst) {
+            let mut fds = [
+                PollFd::new(&listener, PollFlags::IN),
+                PollFd::new(&wake_rx, PollFlags::IN),
+            ];
+            match poll(&mut fds, None) {
+                Ok(_) => {}
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(_) => {
+                    accept_backoff();
+                    continue;
+                }
+            }
+            if stop.load(Ordering::SeqCst) || !fds[1].revents().is_empty() {
                 break;
             }
-            let Ok(stream) = stream else {
-                accept_backoff();
-                continue;
-            };
-            // Over the limit the connection is closed unanswered; npm and pnpm retry.
-            let Some(permit) = connections.try_acquire() else {
-                continue;
-            };
-            let fw = firewall.clone();
-            let sl = slots.clone();
-            let _ = thread::Builder::new()
-                .name("boxcop-registry-conn".to_string())
-                .spawn(move || {
-                    let _permit = permit;
-                    handle_connection(stream, port, fw, sl);
-                });
+            if !fds[0].revents().is_empty() {
+                loop {
+                    if stop.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            if stream.set_nonblocking(false).is_err() {
+                                continue;
+                            }
+                            // Over the limit the connection is closed unanswered; npm and pnpm retry.
+                            let Some(permit) = connections.try_acquire() else {
+                                continue;
+                            };
+                            let fw = firewall.clone();
+                            let id = identity.clone();
+                            let sl = slots.clone();
+                            let st = stop.clone();
+                            let _ = thread::Builder::new()
+                                .name("boxcop-registry-conn".to_string())
+                                .spawn(move || {
+                                    let _permit = permit;
+                                    handle_connection(stream, port, fw, id, sl, st);
+                                });
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(_) => {
+                            accept_backoff();
+                            break;
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -1571,29 +1751,43 @@ fn handle_connection(
     mut stream: TcpStream,
     port: u16,
     firewall: Arc<Firewall>,
+    identity: ProxyIdentity,
     slots: Arc<Semaphore>,
+    stop: Arc<AtomicBool>,
 ) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+    if stop.load(Ordering::Acquire) {
+        return;
+    }
+    let _ = stream.set_read_timeout(Some(REGISTRY_HEADER_DEADLINE));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
     let Ok(read_clone) = stream.try_clone() else {
         return;
     };
-    let mut reader = BufReader::new(read_clone);
+    let header_deadline = Instant::now() + REGISTRY_HEADER_DEADLINE;
+    let mut reader = BufReader::new(DeadlineReader::new(
+        read_clone,
+        header_deadline,
+        Some(stop.clone()),
+    ));
     let Ok(Some(req)) = read_http_request(&mut reader) else {
         return;
     };
-    handle_request(&req, &mut stream, port, &firewall, &slots);
+    drop(reader);
+    if stop.load(Ordering::Acquire) {
+        return;
+    }
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+    handle_request(&req, &mut stream, port, &firewall, &identity, &slots, &stop);
     let _ = stream.flush();
     // Graceful HTTP/1.1 teardown (RFC 7230 §6.6): half-close write and drain a small
     // bounded pending request body so the OS sends FIN rather than RST on rejected POSTs.
     let _ = stream.shutdown(std::net::Shutdown::Write);
-    let _ = reader
-        .get_ref()
-        .set_read_timeout(Some(Duration::from_millis(200)));
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+    let drain_deadline = Instant::now() + Duration::from_millis(200);
     let mut discard = [0u8; 4096];
     let mut drained = 0usize;
-    while drained < 65536 {
-        match reader.read(&mut discard) {
+    while drained < 65536 && Instant::now() < drain_deadline && !stop.load(Ordering::Acquire) {
+        match stream.read(&mut discard) {
             Ok(0) | Err(_) => break,
             Ok(n) => drained += n,
         }
@@ -1615,8 +1809,13 @@ fn handle_request(
     stream: &mut TcpStream,
     port: u16,
     firewall: &Firewall,
+    identity: &ProxyIdentity,
     slots: &Arc<Semaphore>,
+    stop: &AtomicBool,
 ) {
+    if stop.load(Ordering::Acquire) {
+        return;
+    }
     if !matches!(req.method.as_str(), "GET" | "HEAD") {
         respond_json(
             stream,
@@ -1632,7 +1831,8 @@ fn handle_request(
     }
     let is_head = req.method == "HEAD";
     let expected_host = format!("127.0.0.1:{port}");
-    let content_length_ok = matches!(req.header("Content-Length"), None | Some("0"));
+    let content_length_ok = req.header_count("Content-Length") <= 1
+        && matches!(req.header("Content-Length"), None | Some("0"));
     if req.header("Host") != Some(expected_host.as_str())
         || req.header_count("Host") != 1
         || req.header("Origin").is_some()
@@ -1687,6 +1887,12 @@ fn handle_request(
         );
         return;
     }
+    if req.method == "GET" && target == "/_boxcop/identity" {
+        if !stop.load(Ordering::Acquire) {
+            handle_identity_challenge(req, stream, identity);
+        }
+        return;
+    }
     let Some(_slot_guard) = slots.try_acquire() else {
         record_registry_failure(
             firewall,
@@ -1704,28 +1910,7 @@ fn handle_request(
 
     let outcome: Result<(), FirewallError> = (|| {
         if target == "/status" {
-            let mut status_val = firewall
-                .store
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .status();
-            if let Some(obj) = status_val.as_object_mut() {
-                obj.insert(
-                    "blocked_requests".into(),
-                    Value::Number(firewall.block_count().into()),
-                );
-                obj.insert(
-                    "scope".into(),
-                    Value::String("Public npm/PyPI requests routed through this proxy only".into()),
-                );
-                obj.insert(
-                    "release_age_policy".into(),
-                    firewall
-                        .npm_release_age()
-                        .map(|p| p.status_json())
-                        .unwrap_or(Value::Null),
-                );
-            }
+            let status_val = firewall_status_json(firewall);
             respond_json(stream, is_head, 200, &status_val, "application/json", None);
             return Ok(());
         }
@@ -1748,7 +1933,7 @@ fn handle_request(
         if decoded_target.contains("/-/") {
             let item = firewall.npm_artifact(target)?;
             current_item = Some(item.clone());
-            return stream_artifact_response(stream, is_head, target, firewall, &item);
+            return stream_artifact_response(stream, is_head, target, firewall, &item, stop);
         }
         if target.starts_with("/npm/") || target.starts_with("/pnpm/") {
             let accept = req.header("Accept").unwrap_or("");
@@ -1760,11 +1945,17 @@ fn handle_request(
                 .header("User-Agent")
                 .is_some_and(|ua| ua.contains("pnpm/"));
             let value = firewall.npm(target, &base, pnpm_client, compact)?;
+            if stop.load(Ordering::Acquire) {
+                return Ok(());
+            }
             respond_json(stream, is_head, 200, &value, "application/json", None);
             return Ok(());
         }
         if target.starts_with("/pypi/simple/") {
             let value = firewall.pypi(target, &base)?;
+            if stop.load(Ordering::Acquire) {
+                return Ok(());
+            }
             respond_json(
                 stream,
                 is_head,
@@ -1785,7 +1976,7 @@ fn handle_request(
             if verdict["refused"].is_string() {
                 return Err(FirewallError::Blocked(verdict));
             }
-            return stream_artifact_response(stream, is_head, target, firewall, &item);
+            return stream_artifact_response(stream, is_head, target, firewall, &item, stop);
         }
         respond_json(
             stream,
@@ -1799,6 +1990,9 @@ fn handle_request(
     })();
 
     if let Err(err) = outcome {
+        if stop.load(Ordering::Acquire) {
+            return;
+        }
         match err {
             FirewallError::Blocked(verdict) => {
                 firewall.record_blocked(&verdict);
@@ -1919,6 +2113,7 @@ fn stream_artifact_response(
     target: &str,
     firewall: &Firewall,
     item: &Value,
+    stop: &AtomicBool,
 ) -> Result<(), FirewallError> {
     let url = item["url"]
         .as_str()
@@ -1926,6 +2121,9 @@ fn stream_artifact_response(
     let mut art = firewall
         .upstream
         .stream_artifact(if is_head { "HEAD" } else { "GET" }, url)?;
+    if stop.load(Ordering::Acquire) {
+        return Ok(());
+    }
     if let Some(size) = art.content_length {
         if size > ARTIFACT_LIMIT {
             return Err(FirewallError::Upstream(UpstreamError::SizeLimit(
@@ -1959,6 +2157,9 @@ fn stream_artifact_response(
     let mut total: u64 = 0;
     let mut buf = [0u8; 65536];
     loop {
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
         match art.reader.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
@@ -2084,6 +2285,7 @@ pub fn refresh(store: &RwLock<PolicyStore>, url_str: &str) -> Result<(), String>
 mod tests {
     use super::*;
     use crate::fs_util::now_iso_utc;
+    use crate::http_util::wake_loopback;
     use crate::package_intelligence::{report, sign, SCHEMA};
     use crate::package_transport::download_conditional_loopback_for_test;
     use ed25519_dalek::SigningKey;

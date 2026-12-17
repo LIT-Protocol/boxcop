@@ -5,14 +5,14 @@ use crate::event_log::EventLog;
 use crate::fs_util::{
     atomic_write, create_private_new, current_uid, flock_exclusive, flock_unlock,
     format_iso_utc_secs, fstat_fd, home_dir, is_executable, lstat_path, open_lock_file,
-    open_readonly_nofollow, private_directory, random_hex,
+    open_readonly_nofollow, private_directory, random_hex, Mode, OFlags,
 };
 use crate::http_util::{
     accept_backoff, bind_loopback, read_http_request, write_http_response, HttpRequest, Semaphore,
     MAX_CONNECTIONS,
 };
 use crate::json_util::canonical;
-use crate::package_routing::read_config;
+use crate::package_routing::{read_config, with_npmrc_lock};
 use base64::Engine as _;
 use chrono::Utc;
 use hmac::digest::CtOutput;
@@ -45,6 +45,9 @@ pub const END: &str = "# END BOXCOP INSTALL SCRIPT PROTECTION";
 /// Legacy default containment proxy port. `ScriptRuntime::default()` binds an
 /// ephemeral loopback port (`0`) discovered over the private `control.sock`.
 pub const PORT: u16 = 8795;
+/// Legacy default registry proxy port. `profile()` and `wrapper()` now discover
+/// the active ephemeral registry port dynamically via `boxcop-engine --registry-url`
+/// and ignore the legacy parameter.
 pub const REGISTRY_PORT: u16 = 8794;
 pub const CONTAINMENT_LOG: &str = "blocked-connections.json";
 pub const SANDBOX: &str = "/usr/bin/sandbox-exec";
@@ -104,42 +107,62 @@ fn is_hex_len(value: &str, len: usize) -> bool {
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-/// Compute the port-bound HMAC-SHA256 identity proof for a containment proxy challenge.
-pub fn compute_identity_proof(key: &[u8; 32], port: u16, nonce: &str) -> String {
+/// Compute a domain-separated, port-bound HMAC-SHA256 identity proof for a local proxy challenge.
+pub fn compute_domain_proof(domain: &str, key: &[u8; 32], port: u16, nonce: &str) -> String {
     let mut mac = HmacSha256::new_from_slice(key).expect("32-byte HMAC key");
-    mac.update(format!("{IDENTITY_DOMAIN}:{port}:{nonce}").as_bytes());
+    mac.update(format!("{domain}:{port}:{nonce}").as_bytes());
     hex::encode(mac.finalize().into_bytes())
 }
 
-/// In-memory per-start identity of a `ProxyServer`. Never persisted or printed
+/// Compute the port-bound HMAC-SHA256 identity proof for a containment proxy challenge.
+pub fn compute_identity_proof(key: &[u8; 32], port: u16, nonce: &str) -> String {
+    compute_domain_proof(IDENTITY_DOMAIN, key, port, nonce)
+}
+
+/// In-memory per-start identity of a local proxy server. Never persisted or printed
 /// (not explicitly zeroized on drop).
 #[derive(Clone)]
 pub struct ProxyIdentity {
     pub port: u16,
+    domain: &'static str,
     key: Arc<[u8; 32]>,
 }
 
 impl ProxyIdentity {
     fn generate(port: u16) -> Self {
+        Self::generate_with_domain(port, IDENTITY_DOMAIN)
+    }
+
+    pub(crate) fn generate_with_domain(port: u16, domain: &'static str) -> Self {
         let mut key = [0u8; 32];
         SysRng
             .try_fill_bytes(&mut key)
             .expect("operating system randomness unavailable");
         Self {
             port,
+            domain,
             key: Arc::new(key),
         }
     }
 
     pub fn from_parts(port: u16, key: [u8; 32]) -> Self {
+        Self::from_parts_with_domain(port, key, IDENTITY_DOMAIN)
+    }
+
+    pub fn from_parts_with_domain(port: u16, key: [u8; 32], domain: &'static str) -> Self {
         Self {
             port,
+            domain,
             key: Arc::new(key),
         }
     }
 
+    pub fn domain(&self) -> &'static str {
+        self.domain
+    }
+
     pub fn proof(&self, nonce: &str) -> String {
-        compute_identity_proof(&self.key, self.port, nonce)
+        compute_domain_proof(self.domain, &self.key, self.port, nonce)
     }
 }
 
@@ -147,6 +170,7 @@ impl std::fmt::Debug for ProxyIdentity {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ProxyIdentity")
             .field("port", &self.port)
+            .field("domain", &self.domain)
             .field("key", &"<redacted>")
             .finish()
     }
@@ -395,6 +419,10 @@ fn script_shell_setting(text: &str) -> Option<String> {
 }
 
 pub fn enable_routing(home: &Path, state: &Path, shell: &Path) -> Result<(), String> {
+    with_npmrc_lock(state, || enable_routing_locked(home, state, shell))
+}
+
+fn enable_routing_locked(home: &Path, state: &Path, shell: &Path) -> Result<(), String> {
     let path = home.join(".npmrc");
     let receipt = state.join("npm-script-shell.json");
     let shell_str = shell.to_string_lossy();
@@ -436,6 +464,10 @@ pub fn enable_routing(home: &Path, state: &Path, shell: &Path) -> Result<(), Str
 }
 
 pub fn disable_routing(home: &Path, state: &Path) -> Result<(), String> {
+    with_npmrc_lock(state, || disable_routing_locked(home, state))
+}
+
+fn disable_routing_locked(home: &Path, state: &Path) -> Result<(), String> {
     let path = home.join(".npmrc");
     let receipt = state.join("npm-script-shell.json");
     let text = read_config(&path)?;
@@ -684,16 +716,22 @@ pub fn wrapper(directory: &Path, port: u16, registry_port: u16) -> String {
 pub fn wrapper_with_engine(
     directory: &Path,
     _port: u16,
-    registry_port: u16,
+    _registry_port: u16,
     engine: &Path,
 ) -> String {
     let dir_q = sh_quote(&directory.to_string_lossy());
+    let data_dir_q = directory
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| sh_quote(&p.to_string_lossy()))
+        .unwrap_or_else(|| "''".to_string());
     let engine_q = sh_quote(&engine.to_string_lossy());
     let home_caches = home_cache_cases();
     format!(
         "#!/bin/sh\n\
 # Managed by BoxCop install-script protection. Turn it off in BoxCop; do not edit.\n\
 D={dir_q}\n\
+DATA_DIR={data_dir_q}\n\
 E={engine_q}\n\
 contain=\n\
 case \"$npm_lifecycle_event\" in\n\
@@ -816,6 +854,7 @@ trap 'on_signal 130 INT' INT\n\
 trap 'on_signal 143 TERM' TERM\n\
 trap 'on_signal 129 HUP' HUP\n\
 proxy_port=''\n\
+registry_port=''\n\
 unset HTTP_PROXY HTTPS_PROXY http_proxy https_proxy ALL_PROXY all_proxy npm_config_proxy npm_config_https_proxy NO_PROXY no_proxy npm_config_noproxy\n\
 uid=$(/usr/bin/id -u 2>/dev/null) || uid=''\n\
 dir_stat=$(/usr/bin/stat -f '%HT:%u:%Mp%Lp' -- \"$D\" 2>/dev/null) || dir_stat=''\n\
@@ -856,7 +895,22 @@ if [ -n \"$uid\" ] && [ \"$dir_stat\" = \"Directory:$uid:0700\" ] && [ \"$sock_s
         proxy=\"http://boxcop:$reg_token@127.0.0.1:$proxy_port\"\n\
         export HTTP_PROXY=\"$proxy\" HTTPS_PROXY=\"$proxy\" http_proxy=\"$proxy\" https_proxy=\"$proxy\"\n\
         export npm_config_proxy=\"$proxy\" npm_config_https_proxy=\"$proxy\" NODE_USE_ENV_PROXY=1\n\
-        export NO_PROXY=\"127.0.0.1:{registry_port}\" no_proxy=\"127.0.0.1:{registry_port}\" npm_config_noproxy=\"127.0.0.1:{registry_port}\"\n\
+        if [ -n \"$DATA_DIR\" ]; then\n\
+          reg_url=$(\"$E\" --registry-url --data-dir \"$DATA_DIR\" --format base 2>/dev/null) || reg_url=''\n\
+          [ \"${{#reg_url}}\" -le 32 ] || reg_url=''\n\
+          case \"$reg_url\" in\n\
+            http://127.0.0.1:*)\n\
+              cand_rp=\"${{reg_url#http://127.0.0.1:}}\"\n\
+              case \"$cand_rp\" in\n\
+                ''|0*|*[!0-9]*) ;;\n\
+                *) if [ \"$cand_rp\" -le 65535 ] 2>/dev/null; then\n\
+                     registry_port=\"$cand_rp\"\n\
+                     export NO_PROXY=\"127.0.0.1:$registry_port\" no_proxy=\"127.0.0.1:$registry_port\" npm_config_noproxy=\"127.0.0.1:$registry_port\"\n\
+                   fi;;\n\
+              esac;;\n\
+          esac\n\
+          unset reg_url cand_rp\n\
+        fi\n\
       fi\n\
     fi\n\
     unset reg reg_port reg_token reg_proof reg_extra got_proof proxy valid_reg nonce\n\
@@ -869,7 +923,7 @@ fi\n\
 # Other npm configuration files can hold tokens too (the installing project's, a\n\
 # custom user or global one). The engine finds them and passes them to the sandbox.\n\
 [ -n \"$sig_rc\" ] && exit \"$sig_rc\"\n\
-\"$E\" --script-env --npmrc-out \"$tmp_dir/boxcop-npmrc\" --npm-config-params -- {SANDBOX} -D \"PROXY_PORT=$proxy_port\" -D \"PACKAGE_DIR=$pkg_dir\" -D \"CACHE_DIR=$cache_dir\" -D \"TMP_DIR=$tmp_dir\" -D \"PACKAGE_CACHE_DIR=$pkg_cache\" -f \"$D/profile.sb\" /bin/sh \"$@\" &\n\
+\"$E\" --script-env --npmrc-out \"$tmp_dir/boxcop-npmrc\" --npm-config-params -- {SANDBOX} -D \"PROXY_PORT=$proxy_port\" -D \"REGISTRY_PORT=$registry_port\" -D \"PACKAGE_DIR=$pkg_dir\" -D \"CACHE_DIR=$cache_dir\" -D \"TMP_DIR=$tmp_dir\" -D \"PACKAGE_CACHE_DIR=$pkg_cache\" -f \"$D/profile.sb\" /bin/sh \"$@\" &\n\
 child=$!\n\
 while :; do\n\
   wait \"$child\"\n\
@@ -886,7 +940,7 @@ exit \"$rc\"\n"
     )
 }
 
-pub fn profile(home: &Path, directory: &Path, _port: u16, registry_port: u16) -> String {
+pub fn profile(home: &Path, directory: &Path, _port: u16, _registry_port: u16) -> String {
     let home_real = realpath_best_effort(home);
     let dir_real = realpath_best_effort(directory);
     let pkg_dir = Path::new(&dir_real)
@@ -897,9 +951,7 @@ pub fn profile(home: &Path, directory: &Path, _port: u16, registry_port: u16) ->
         "(version 1)".to_string(),
         "(allow default)".to_string(),
         "(deny network*)".to_string(),
-        format!(
-            "(if (and (param \"PROXY_PORT\") (not (string=? (param \"PROXY_PORT\") \"\"))) (allow network-outbound (remote ip \"localhost:{registry_port}\")))"
-        ),
+        "(if (and (param \"PROXY_PORT\") (not (string=? (param \"PROXY_PORT\") \"\")) (param \"REGISTRY_PORT\") (not (string=? (param \"REGISTRY_PORT\") \"\"))) (allow network-outbound (remote ip (string-append \"localhost:\" (param \"REGISTRY_PORT\")))))".to_string(),
         "(if (and (param \"PROXY_PORT\") (not (string=? (param \"PROXY_PORT\") \"\"))) (allow network-outbound (remote ip (string-append \"localhost:\" (param \"PROXY_PORT\")))))".to_string(),
         // LaunchServices and Apple Events start work in processes outside this sandbox
         // (`open some.app`, `osascript -e 'tell application ...'`), which would get
@@ -1513,14 +1565,14 @@ fn write_all_with_deadline<W: Write + AsFd>(
     stream.flush()
 }
 
-struct DeadlineReader<T> {
+pub(crate) struct DeadlineReader<T> {
     inner: T,
     deadline: Instant,
     stop: Option<Arc<AtomicBool>>,
 }
 
 impl<T> DeadlineReader<T> {
-    fn new(inner: T, deadline: Instant, stop: Option<Arc<AtomicBool>>) -> Self {
+    pub(crate) fn new(inner: T, deadline: Instant, stop: Option<Arc<AtomicBool>>) -> Self {
         Self {
             inner,
             deadline,
@@ -2003,7 +2055,11 @@ fn relay_bidirectional(left: &mut TcpStream, right: &mut TcpStream, stop: &Atomi
     }
 }
 
-fn handle_identity_challenge(req: &HttpRequest, stream: &mut TcpStream, identity: &ProxyIdentity) {
+pub(crate) fn handle_identity_challenge(
+    req: &HttpRequest,
+    stream: &mut TcpStream,
+    identity: &ProxyIdentity,
+) {
     let expected_host = format!("127.0.0.1:{}", identity.port);
     let content_length_ok = req.header_count("Content-Length") <= 1
         && matches!(req.header("Content-Length"), None | Some("0"));
@@ -2336,6 +2392,115 @@ fn handle_proxy_connection(
 // --- ControlServer (Unix domain socket) ------------------------------------
 
 pub type InitiatorFn = Arc<dyn Fn(i32) -> Option<String> + Send + Sync>;
+pub type StatusFn = Arc<dyn Fn() -> Value + Send + Sync>;
+
+#[derive(Clone)]
+enum ControlMode {
+    Script {
+        guard: Arc<Guard>,
+        initiator_fn: InitiatorFn,
+    },
+    Registry {
+        status_fn: StatusFn,
+    },
+}
+
+/// Exclusive `flock` guard on a service directory's `control.lock`.
+/// Automatically unlocks when dropped.
+pub(crate) struct ControlLock(File);
+
+impl Drop for ControlLock {
+    fn drop(&mut self) {
+        flock_unlock(&self.0);
+    }
+}
+
+/// Acquire the nonblocking exclusive ownership lock for `socket_path` (`control.lock`)
+/// after validating the 100-byte Unix socket path budget.
+pub(crate) fn acquire_control_lock(
+    socket_path: &Path,
+    service_label: &str,
+) -> Result<ControlLock, String> {
+    if socket_path.as_os_str().as_bytes().len() > 100 {
+        return Err(format!(
+            "The BoxCop data folder path is too long for {service_label}"
+        ));
+    }
+    let lock_path = socket_path.with_extension("lock");
+    if lock_path == socket_path {
+        return Err("Invalid control socket path".into());
+    }
+    let lock_file = open_lock_file(&lock_path).map_err(|e| e.to_string())?;
+    let lock_stat = fstat_fd(&lock_file).map_err(|e| e.to_string())?;
+    if !lock_stat.is_reg() || lock_stat.uid != current_uid() {
+        return Err("Control lock file is not an owned regular file".into());
+    }
+    if lock_stat.permissions() != 0o600 {
+        lock_file
+            .set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|e| e.to_string())?;
+    }
+    if let Err(e) = flock_exclusive(&lock_file, true) {
+        if e.kind() == io::ErrorKind::WouldBlock {
+            return Err(format!(
+                "Another instance of BoxCop is already running {service_label}; close it and retry"
+            ));
+        }
+        return Err(e.to_string());
+    }
+    Ok(ControlLock(lock_file))
+}
+
+/// Non-blockingly lock an existing `control.lock` inside `directory` without creating
+/// the directory or lock file, preserving offline cleanup when no engine is active.
+pub(crate) fn try_lock_existing_control(
+    directory: &Path,
+    folder_label: &str,
+    service_label: &str,
+) -> Result<Option<ControlLock>, String> {
+    match lstat_path(directory) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.to_string()),
+        Ok(st) if !st.is_dir() || st.uid != current_uid() => {
+            return Err(format!(
+                "The BoxCop {folder_label} folder is not private and owned"
+            ));
+        }
+        Ok(_) => {}
+    }
+    let lock_path = directory.join("control.lock");
+    match lstat_path(&lock_path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.to_string()),
+        Ok(st) if st.is_symlink() => {
+            return Err("Control lock file is not an owned regular file".into());
+        }
+        Ok(_) => {}
+    }
+    let opened = rustix::fs::open(
+        &lock_path,
+        OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map(File::from)
+    .map_err(io::Error::from);
+    let file = match opened {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.to_string()),
+    };
+    let st = fstat_fd(&file).map_err(|e| e.to_string())?;
+    if !st.is_reg() || st.uid != current_uid() {
+        return Err("Control lock file is not an owned regular file".into());
+    }
+    match flock_exclusive(&file, true) {
+        Ok(()) => Ok(Some(ControlLock(file))),
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => Err(format!(
+            "Another instance of BoxCop is already running {service_label}; close it and retry"
+        )),
+        Err(e) => Err(e.to_string()),
+    }
+}
 
 pub struct ControlServer {
     pub path: PathBuf,
@@ -2344,13 +2509,35 @@ pub struct ControlServer {
     stop: Arc<AtomicBool>,
     wake: Mutex<Option<UnixStream>>,
     handle: Mutex<Option<JoinHandle<()>>>,
-    lock_file: Mutex<Option<File>>,
+    lock_file: Mutex<Option<ControlLock>>,
 }
 
-fn ensure_private_control_dir(dir: &Path) -> Result<(), String> {
+/// Ensure `directory` exists and is an owned, non-symlink `0o700` directory,
+/// tightening drifted permissions via the opened descriptor (`O_NOFOLLOW`).
+pub(crate) fn tighten_private_dir(directory: &Path, label: &str) -> Result<(), String> {
+    private_directory(directory).map_err(|e| e.to_string())?;
+    let dir_file = open_readonly_nofollow(directory)
+        .map_err(|_| format!("The BoxCop {label} folder is not private and owned"))?;
+    let dir_stat = fstat_fd(&dir_file).map_err(|e| e.to_string())?;
+    if !dir_stat.is_dir() || dir_stat.uid != current_uid() {
+        return Err(format!(
+            "The BoxCop {label} folder is not private and owned"
+        ));
+    }
+    if dir_stat.permissions() != 0o700 {
+        dir_file
+            .set_permissions(fs::Permissions::from_mode(0o700))
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn ensure_private_control_dir(dir: &Path, label: &str) -> Result<(), String> {
     let st = lstat_path(dir).map_err(|e| e.to_string())?;
     if !st.is_dir() || st.uid != current_uid() || st.permissions() != 0o700 {
-        return Err("The BoxCop script-protection folder is not private and owned".into());
+        return Err(format!(
+            "The BoxCop {label} folder is not private and owned"
+        ));
     }
     Ok(())
 }
@@ -2362,56 +2549,86 @@ impl ControlServer {
         identity: ProxyIdentity,
         initiator_fn: Option<InitiatorFn>,
     ) -> Result<Self, String> {
+        let mode = ControlMode::Script {
+            guard,
+            initiator_fn: initiator_fn.unwrap_or_else(|| Arc::new(initiator)),
+        };
+        Self::start_inner(
+            mode,
+            path,
+            identity,
+            "script-protection",
+            "install-script protection",
+            "boxcop-script-control",
+            None,
+        )
+    }
+
+    pub fn start_registry(
+        path: PathBuf,
+        identity: ProxyIdentity,
+        status_fn: StatusFn,
+    ) -> Result<Self, String> {
+        Self::start_inner(
+            ControlMode::Registry { status_fn },
+            path,
+            identity,
+            "package-protection",
+            "package protection",
+            "boxcop-registry-control",
+            None,
+        )
+    }
+
+    pub(crate) fn start_registry_with_lock(
+        path: PathBuf,
+        identity: ProxyIdentity,
+        status_fn: StatusFn,
+        lock: ControlLock,
+    ) -> Result<Self, String> {
+        Self::start_inner(
+            ControlMode::Registry { status_fn },
+            path,
+            identity,
+            "package-protection",
+            "package protection",
+            "boxcop-registry-control",
+            Some(lock),
+        )
+    }
+
+    fn start_inner(
+        mode: ControlMode,
+        path: PathBuf,
+        identity: ProxyIdentity,
+        folder_label: &str,
+        service_label: &str,
+        thread_prefix: &str,
+        existing_lock: Option<ControlLock>,
+    ) -> Result<Self, String> {
         if path.as_os_str().as_bytes().len() > 100 {
-            return Err(
-                "The BoxCop data folder path is too long for install-script protection".into(),
-            );
+            return Err(format!(
+                "The BoxCop data folder path is too long for {service_label}"
+            ));
         }
         let parent = path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .ok_or_else(|| "Invalid control socket path".to_string())?;
-        ensure_private_control_dir(parent)?;
-        let lock_path = path.with_extension("lock");
-        if lock_path == path {
-            return Err("Invalid control socket path".into());
-        }
-        let lock_file = open_lock_file(&lock_path).map_err(|e| e.to_string())?;
-        let lock_stat = fstat_fd(&lock_file).map_err(|e| e.to_string())?;
-        if !lock_stat.is_reg() || lock_stat.uid != current_uid() {
-            return Err("Control lock file is not an owned regular file".into());
-        }
-        if lock_stat.permissions() != 0o600 {
-            lock_file
-                .set_permissions(fs::Permissions::from_mode(0o600))
-                .map_err(|e| e.to_string())?;
-        }
-        if let Err(e) = flock_exclusive(&lock_file, true) {
-            if e.kind() == io::ErrorKind::WouldBlock {
-                return Err(
-                    "Another instance of BoxCop is already running install-script protection; close it and retry".into(),
-                );
-            }
-            return Err(e.to_string());
-        }
+        ensure_private_control_dir(parent, folder_label)?;
+        let lock_file = match existing_lock {
+            Some(lock) => lock,
+            None => acquire_control_lock(&path, service_label)?,
+        };
         if let Ok(existing) = lstat_path(&path) {
             if !existing.is_socket() || existing.uid != current_uid() {
-                flock_unlock(&lock_file);
                 return Err("Control socket path is not an owned socket".into());
             }
-            if let Err(e) = fs::remove_file(&path) {
-                flock_unlock(&lock_file);
-                return Err(e.to_string());
-            }
+            fs::remove_file(&path).map_err(|e| e.to_string())?;
         }
-        let listener = match UnixListener::bind(&path) {
-            Ok(l) => l,
-            Err(e) => {
-                flock_unlock(&lock_file);
-                return Err(e.to_string());
-            }
-        };
+        let listener = UnixListener::bind(&path).map_err(|e| e.to_string())?;
         type ControlParts = (u64, u64, Arc<AtomicBool>, UnixStream, JoinHandle<()>);
+        let conn_thread_name = format!("{thread_prefix}-conn");
         let setup = (|| -> Result<ControlParts, String> {
             fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
                 .map_err(|e| e.to_string())?;
@@ -2425,10 +2642,9 @@ impl ControlServer {
             wake_rx.set_nonblocking(true).map_err(|e| e.to_string())?;
             let stop = Arc::new(AtomicBool::new(false));
             let stop_clone = stop.clone();
-            let init_fn = initiator_fn.unwrap_or_else(|| Arc::new(initiator));
             let connections = Arc::new(Semaphore::new(MAX_CONNECTIONS));
             let handle = thread::Builder::new()
-                .name("boxcop-script-control".to_string())
+                .name(thread_prefix.to_string())
                 .spawn(move || {
                     while !stop_clone.load(Ordering::SeqCst) {
                         let mut fds = [
@@ -2459,15 +2675,14 @@ impl ControlServer {
                                         let Some(permit) = connections.try_acquire() else {
                                             continue;
                                         };
-                                        let g = guard.clone();
+                                        let m = mode.clone();
                                         let id = identity.clone();
-                                        let inf = init_fn.clone();
                                         let st = stop_clone.clone();
                                         let _ = thread::Builder::new()
-                                            .name("boxcop-script-control-conn".to_string())
+                                            .name(conn_thread_name.clone())
                                             .spawn(move || {
                                                 let _permit = permit;
-                                                handle_control_connection(stream, g, id, inf, st);
+                                                handle_control_connection(stream, m, id, st);
                                             });
                                     }
                                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
@@ -2492,7 +2707,7 @@ impl ControlServer {
                         let _ = fs::remove_file(&path);
                     }
                 }
-                flock_unlock(&lock_file);
+                drop(lock_file);
                 return Err(err);
             }
         };
@@ -2528,7 +2743,7 @@ impl ControlServer {
                     let _ = fs::remove_file(&self.path);
                 }
             }
-            flock_unlock(&lock);
+            drop(lock);
         }
     }
 }
@@ -2570,9 +2785,8 @@ fn peer_uid(_stream: &UnixStream) -> Option<u32> {
 
 fn handle_control_connection(
     mut stream: UnixStream,
-    guard: Arc<Guard>,
+    mode: ControlMode,
     identity: ProxyIdentity,
-    initiator_fn: InitiatorFn,
     stop: Arc<AtomicBool>,
 ) {
     if stop.load(Ordering::Acquire) {
@@ -2608,7 +2822,8 @@ fn handle_control_connection(
         );
         return;
     }
-    let res: Result<Vec<u8>, ()> = if req.method == "GET" && req.target == "/probe" {
+    let res: Result<(&'static str, Vec<u8>), ()> = if req.method == "GET" && req.target == "/probe"
+    {
         (|| {
             if req.header_count("Content-Length") > 1
                 || !matches!(req.header("Content-Length"), None | Some("0"))
@@ -2621,51 +2836,90 @@ fn handle_control_connection(
                 .filter(|n| is_valid_nonce(n))
                 .ok_or(())?;
             let proof = identity.proof(nonce);
-            Ok(format!("{} {proof}", identity.port).into_bytes())
+            Ok((
+                "text/plain",
+                format!("{} {proof}", identity.port).into_bytes(),
+            ))
         })()
-    } else if req.method == "POST" && req.target == "/run" {
-        (|| {
-            if req.header_count("Content-Length") > 1 {
-                return Err(());
-            }
-            let len: usize = req
-                .header("Content-Length")
-                .unwrap_or("0")
-                .parse()
-                .map_err(|_| ())?;
-            if len > 8192 {
-                return Err(());
-            }
-            let mut body = vec![0u8; len];
-            reader.read_exact(&mut body).map_err(|_| ())?;
-            if stop.load(Ordering::Acquire) {
-                return Err(());
-            }
-            let mut form = std::collections::HashMap::new();
-            for (k, v) in url::form_urlencoded::parse(&body) {
-                if form.insert(k.into_owned(), v.into_owned()).is_some() {
+    } else if req.method == "GET" && req.target == "/status" {
+        match mode {
+            ControlMode::Registry { ref status_fn } => (|| {
+                if req.header_count("Content-Length") > 1
+                    || !matches!(req.header("Content-Length"), None | Some("0"))
+                    || req.header_count("X-BoxCop-Challenge") != 1
+                {
                     return Err(());
                 }
-            }
-            let nonce = form
-                .get("nonce")
-                .map(String::as_str)
-                .filter(|n| is_valid_nonce(n))
-                .ok_or(())?;
-            let agent = peer_pid(&stream).and_then(|pid| initiator_fn(pid));
-            if stop.load(Ordering::Acquire) {
-                return Err(());
-            }
-            let token = guard.register(
-                form.get("package").map(|s| s.as_str()),
-                form.get("version").map(|s| s.as_str()),
-                form.get("event").map(|s| s.as_str()),
-                form.get("project").map(|s| s.as_str()),
-                agent,
-            );
-            let proof = identity.proof(nonce);
-            Ok(format!("{} {token} {proof}", identity.port).into_bytes())
-        })()
+                let nonce = req
+                    .header("X-BoxCop-Challenge")
+                    .filter(|n| is_valid_nonce(n))
+                    .ok_or(())?;
+                if stop.load(Ordering::Acquire) {
+                    return Err(());
+                }
+                let proof = identity.proof(nonce);
+                let body = canonical(&json!({
+                    "port": identity.port,
+                    "proof": proof,
+                    "status": status_fn(),
+                }))
+                .map_err(|_| ())?;
+                Ok(("application/json", body))
+            })(),
+            ControlMode::Script { .. } => Err(()),
+        }
+    } else if req.method == "POST" && req.target == "/run" {
+        match mode {
+            ControlMode::Script {
+                ref guard,
+                ref initiator_fn,
+            } => (|| {
+                if req.header_count("Content-Length") > 1 {
+                    return Err(());
+                }
+                let len: usize = req
+                    .header("Content-Length")
+                    .unwrap_or("0")
+                    .parse()
+                    .map_err(|_| ())?;
+                if len > 8192 {
+                    return Err(());
+                }
+                let mut body = vec![0u8; len];
+                reader.read_exact(&mut body).map_err(|_| ())?;
+                if stop.load(Ordering::Acquire) {
+                    return Err(());
+                }
+                let mut form = std::collections::HashMap::new();
+                for (k, v) in url::form_urlencoded::parse(&body) {
+                    if form.insert(k.into_owned(), v.into_owned()).is_some() {
+                        return Err(());
+                    }
+                }
+                let nonce = form
+                    .get("nonce")
+                    .map(String::as_str)
+                    .filter(|n| is_valid_nonce(n))
+                    .ok_or(())?;
+                let agent = peer_pid(&stream).and_then(|pid| initiator_fn(pid));
+                if stop.load(Ordering::Acquire) {
+                    return Err(());
+                }
+                let token = guard.register(
+                    form.get("package").map(|s| s.as_str()),
+                    form.get("version").map(|s| s.as_str()),
+                    form.get("event").map(|s| s.as_str()),
+                    form.get("project").map(|s| s.as_str()),
+                    agent,
+                );
+                let proof = identity.proof(nonce);
+                Ok((
+                    "text/plain",
+                    format!("{} {token} {proof}", identity.port).into_bytes(),
+                ))
+            })(),
+            ControlMode::Registry { .. } => Err(()),
+        }
     } else {
         Err(())
     };
@@ -2673,15 +2927,16 @@ fn handle_control_connection(
         return;
     }
     match res {
-        Ok(body) => {
+        Ok((content_type, body)) => {
             let ls = body.len().to_string();
             let _ = write_http_response(
                 &mut stream,
                 200,
                 None,
                 &[
-                    ("Content-Type", "text/plain"),
+                    ("Content-Type", content_type),
                     ("Cache-Control", "no-store"),
+                    ("X-Content-Type-Options", "nosniff"),
                     ("Content-Length", ls.as_str()),
                 ],
                 Some(&body),
@@ -2885,17 +3140,16 @@ pub fn verify_proxy_identity(port: u16, nonce: &str, expected_proof: &str) -> bo
         && constant_time_eq(body.as_bytes(), expected_proof.as_bytes())
 }
 
-/// Discover and cryptographically verify the running containment proxy for `directory`.
-pub fn verify_script_endpoint(directory: &Path) -> bool {
+/// Discover and cryptographically verify the running proxy endpoint for `directory`,
+/// returning its verified ephemeral loopback port.
+pub(crate) fn discover_verified_endpoint(directory: &Path) -> Option<u16> {
     let nonce = random_hex(16);
-    let Some((port, proof)) = probe_control_socket(directory, &nonce) else {
-        return false;
-    };
-    verify_proxy_identity(port, &nonce, &proof)
+    let (port, proof) = probe_control_socket(directory, &nonce)?;
+    verify_proxy_identity(port, &nonce, &proof).then_some(port)
 }
 
-/// Discover and verify the running containment proxy, requiring it to match `expected_port`.
-pub fn verify_script_endpoint_on(directory: &Path, expected_port: u16) -> bool {
+/// Discover and verify the running proxy endpoint, requiring it to match `expected_port`.
+pub(crate) fn verify_endpoint_on(directory: &Path, expected_port: u16) -> bool {
     if expected_port == 0 {
         return false;
     }
@@ -2904,6 +3158,56 @@ pub fn verify_script_endpoint_on(directory: &Path, expected_port: u16) -> bool {
         return false;
     };
     port == expected_port && verify_proxy_identity(port, &nonce, &proof)
+}
+
+/// Atomically read the registry proxy's port, challenge-bound HMAC proof, and
+/// JSON status payload in a single request over the owner-only `control.sock`.
+pub(crate) fn fetch_control_status_with_challenge(
+    directory: &Path,
+    nonce: &str,
+) -> Option<(u16, String, Value)> {
+    if !is_valid_nonce(nonce) {
+        return None;
+    }
+    let deadline = Instant::now() + PROBE_TIMEOUT;
+    let sock_path = check_private_control_socket(directory)?;
+    let mut stream = connect_unix_timeout(&sock_path, deadline)?;
+    let _ = stream.set_read_timeout(Some(PROBE_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(PROBE_TIMEOUT));
+    if peer_uid(&stream) != Some(current_uid()) {
+        return None;
+    }
+    let req =
+        format!("GET /status HTTP/1.0\r\nHost: boxcop\r\nX-BoxCop-Challenge: {nonce}\r\n\r\n");
+    write_all_with_deadline(&mut stream, req.as_bytes(), deadline, None).ok()?;
+    let (code, _, body) = read_bounded_http_response(&mut stream, 64 * 1024, deadline)?;
+    if code != 200 {
+        return None;
+    }
+    let mut parsed: Value = serde_json::from_str(&body).ok()?;
+    let obj = parsed.as_object_mut()?;
+    let port = u16::try_from(obj.get("port")?.as_u64()?)
+        .ok()
+        .filter(|&p| p > 0)?;
+    let proof = obj.get("proof")?.as_str()?.to_string();
+    if !is_hex_len(&proof, 64) {
+        return None;
+    }
+    let status = obj.remove("status")?;
+    if !status.is_object() {
+        return None;
+    }
+    Some((port, proof, status))
+}
+
+/// Discover and cryptographically verify the running containment proxy for `directory`.
+pub fn verify_script_endpoint(directory: &Path) -> bool {
+    discover_verified_endpoint(directory).is_some()
+}
+
+/// Discover and verify the running containment proxy, requiring it to match `expected_port`.
+pub fn verify_script_endpoint_on(directory: &Path, expected_port: u16) -> bool {
+    verify_endpoint_on(directory, expected_port)
 }
 
 // --- Engine-owned ScriptRuntime --------------------------------------------
@@ -3067,23 +3371,7 @@ impl ScriptRuntime {
                     .into(),
             );
         }
-        private_directory(&self.directory).map_err(|e| e.to_string())?;
-        {
-            // Tighten pre-existing owned non-symlink directories (e.g. upgraded 0755 folders)
-            // via the opened descriptor so symlinks cannot be followed.
-            let dir_file = open_readonly_nofollow(&self.directory).map_err(|_| {
-                "The BoxCop script-protection folder is not private and owned".to_string()
-            })?;
-            let dir_stat = fstat_fd(&dir_file).map_err(|e| e.to_string())?;
-            if !dir_stat.is_dir() || dir_stat.uid != current_uid() {
-                return Err("The BoxCop script-protection folder is not private and owned".into());
-            }
-            if dir_stat.permissions() != 0o700 {
-                dir_file
-                    .set_permissions(fs::Permissions::from_mode(0o700))
-                    .map_err(|e| e.to_string())?;
-            }
-        }
+        tighten_private_dir(&self.directory, "script-protection")?;
         let started_here = st.proxy.is_none();
         if started_here {
             let guard = Arc::new(Guard::new(

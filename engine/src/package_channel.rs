@@ -4,13 +4,14 @@ use crate::fs_util::{atomic_write, home_dir};
 use crate::json_util::as_exact_i64;
 use crate::local_package_policy::state_directory;
 use crate::package_intelligence::{verify, Policy, PolicyStore, MAX_BYTES};
+use crate::package_proxy::fetch_verified_status_with_port;
 use crate::package_routing;
+use crate::package_scripts::try_lock_existing_control;
 use crate::package_transport::{download, DownloadResponse};
 use base64::Engine as _;
 use serde_json::{json, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 use url::Url;
 
 pub const MAX_RETIRED_KEYS: usize = 8;
@@ -289,21 +290,26 @@ pub fn bootstrap(channel: &Value, directory: &Path) -> Result<Policy, String> {
 }
 
 pub fn management_status(home: &Path, channel_override: Option<Option<Value>>) -> Value {
+    management_status_in(home, &state_directory(), channel_override)
+}
+
+pub fn management_status_in(
+    home: &Path,
+    state_dir: &Path,
+    channel_override: Option<Option<Value>>,
+) -> Value {
     let channel = channel_override.unwrap_or_else(|| bundled_channel().ok().flatten());
-    let routing = package_routing::status(home).unwrap_or(package_routing::RoutingStatus {
+    let verified = fetch_verified_status_with_port(state_dir);
+    let routing_res = match verified.as_ref() {
+        Some((port, _)) => package_routing::status_for_port(home, *port),
+        None => package_routing::status(home),
+    };
+    let routing = routing_res.unwrap_or(package_routing::RoutingStatus {
         configured: false,
         managed: true,
         scope: package_routing::SCOPE.to_string(),
     });
-    let helper: Option<Value> = (|| {
-        let agent = ureq::AgentBuilder::new()
-            .redirects(0)
-            .timeout(Duration::from_secs(2))
-            .build();
-        let resp = agent.get("http://127.0.0.1:8794/status").call().ok()?;
-        let body = resp.into_string().ok()?;
-        serde_json::from_str(&body).ok()
-    })();
+    let helper = verified.map(|(_, val)| val);
     let available = helper
         .as_ref()
         .and_then(|h| h.get("available").and_then(|v| v.as_bool()))
@@ -340,7 +346,11 @@ pub fn management_main(args: &[String]) -> i32 {
     let op = args[0].as_str();
     let res: Result<(), String> = match op {
         "enable" => Err("Turn on package protection in the BoxCop app".into()),
-        "disable" => package_routing::disable(&home, &state_directory()),
+        "disable" => {
+            let state_dir = state_directory();
+            try_lock_existing_control(&state_dir, "package-protection", "package protection")
+                .and_then(|_lock| package_routing::disable(&home, &state_dir))
+        }
         _ => Ok(()),
     };
     match res {

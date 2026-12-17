@@ -1,7 +1,7 @@
 //! Registry protection runtime owned by the BoxCop engine.
 
 use crate::event_log::EventLog;
-use crate::fs_util::{atomic_write, create_private_new, home_dir, private_directory};
+use crate::fs_util::{atomic_write, create_private_new, home_dir};
 use crate::local_package_policy::state_directory;
 use crate::package_channel::{
     bootstrap_store, bundled_channel, retired_public_keys, rotate_store, KEY_MISMATCH,
@@ -9,9 +9,11 @@ use crate::package_channel::{
 use crate::package_exceptions::{normalize_release, ExceptionError, Exceptions};
 use crate::package_intelligence::PolicyStore;
 use crate::package_proxy::{
-    is_self_test, refresh, Firewall, RegistryServer, ReleaseAgeSettings, UpstreamClient,
+    firewall_status_json, is_self_test, refresh, Firewall, RegistryServer, ReleaseAgeSettings,
+    UpstreamClient,
 };
 use crate::package_routing;
+use crate::package_scripts::{tighten_private_dir, ControlServer};
 use crate::security_events::FIREWALL_LOG;
 use base64::Engine as _;
 use rand::{rngs::SysRng, TryRng};
@@ -29,6 +31,7 @@ struct RuntimeState {
     busy: bool,
     message: String,
     server: Option<Arc<RegistryServer>>,
+    control: Option<ControlServer>,
     store: Option<Arc<RwLock<PolicyStore>>>,
     updater_started: bool,
     closed: bool,
@@ -50,7 +53,7 @@ pub struct PackageRuntime {
 
 impl Default for PackageRuntime {
     fn default() -> Self {
-        Self::new(None, None, None, 8794)
+        Self::new(None, None, None, 0)
     }
 }
 
@@ -87,6 +90,7 @@ impl PackageRuntime {
                 busy: false,
                 message,
                 server: None,
+                control: None,
                 store: None,
                 updater_started: false,
                 closed: false,
@@ -120,7 +124,12 @@ impl PackageRuntime {
 
     pub fn status(&self, exception_error: Option<String>) -> Value {
         let st = self.lock_state();
-        let (routed, configured) = match package_routing::status(&self.home) {
+        let available = st.server.is_some() && !st.closed;
+        let routing_res = match st.server.as_ref().filter(|_| !st.closed) {
+            Some(srv) => package_routing::status_for_port(&self.home, srv.port),
+            None => package_routing::status(&self.home),
+        };
+        let (routed, configured) = match routing_res {
             Ok(r) => (r.managed, r.configured),
             Err(_) => (true, false),
         };
@@ -129,7 +138,6 @@ impl PackageRuntime {
             .as_ref()
             .map(|s| s.read().unwrap_or_else(|e| e.into_inner()).status())
             .unwrap_or_else(|| json!({}));
-        let available = st.server.is_some() && !st.closed;
         let mut message = st.message.clone();
         if !st.busy && available && configured {
             message = "npm and pnpm protection enabled in BoxCop".to_string();
@@ -308,11 +316,11 @@ impl PackageRuntime {
                 )?)));
             }
         }
-        if self.lock_state().server.is_some() {
-            package_routing::enable(&self.home, &self.directory)?;
+        if let Some(existing_port) = self.lock_state().server.as_ref().map(|s| s.port) {
+            package_routing::enable_for_port(&self.home, &self.directory, existing_port)?;
             return Ok(());
         }
-        private_directory(&self.directory).map_err(|e| e.to_string())?;
+        tighten_private_dir(&self.directory, "package-protection")?;
         let existing_store = rotated.or_else(|| self.lock_state().store.clone());
         let mut store = match existing_store {
             Some(s) => s,
@@ -357,13 +365,13 @@ impl PackageRuntime {
             )
             .with_release_age_settings(self.release_age.clone()),
         );
-        let server = match RegistryServer::start(firewall, self.port) {
+        let server = match RegistryServer::start(firewall.clone(), self.port) {
             Ok(srv) => Arc::new(srv),
             Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
-                return Err(
-                    "Port 8794 is already in use; close the other instance of BoxCop and retry"
-                        .into(),
-                );
+                return Err(format!(
+                    "Port {} is already in use; close the other instance of BoxCop and retry",
+                    self.port
+                ));
             }
             Err(e) => {
                 return Err(format!(
@@ -372,20 +380,35 @@ impl PackageRuntime {
                 ));
             }
         };
+        let fw_for_status = firewall.clone();
+        let control = match ControlServer::start_registry(
+            self.directory.join("control.sock"),
+            server.identity(),
+            Arc::new(move || firewall_status_json(&fw_for_status)),
+        ) {
+            Ok(ctrl) => ctrl,
+            Err(err) => {
+                server.shutdown();
+                return Err(err);
+            }
+        };
         let start_updater = {
             let mut st = self.lock_state();
             if st.closed {
+                control.shutdown();
                 server.shutdown();
                 return Ok(());
             }
-            st.server = Some(server);
-            st.store = Some(store);
-            if let Err(err) = package_routing::enable(&self.home, &self.directory) {
-                if let Some(srv) = st.server.take() {
-                    srv.shutdown();
-                }
+            if let Err(err) =
+                package_routing::enable_for_port(&self.home, &self.directory, server.port)
+            {
+                control.shutdown();
+                server.shutdown();
                 return Err(err);
             }
+            st.server = Some(server);
+            st.control = Some(control);
+            st.store = Some(store);
             st.message = "npm and pnpm protection enabled in BoxCop".to_string();
             if !st.updater_started {
                 st.updater_started = true;
@@ -442,7 +465,13 @@ impl PackageRuntime {
     }
 
     fn stop_server(&self) {
-        let srv = self.lock_state().server.take();
+        let (ctrl, srv) = {
+            let mut st = self.lock_state();
+            (st.control.take(), st.server.take())
+        };
+        if let Some(c) = ctrl {
+            c.shutdown();
+        }
         if let Some(s) = srv {
             s.shutdown();
         }

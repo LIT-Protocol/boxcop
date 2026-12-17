@@ -110,11 +110,14 @@ interception, so it also works in a limited-development build.
    HMAC-SHA256 proof derived from the engine's in-memory per-start key. If
    `control.sock` is absent or untrusted, or the proxy fails the proof check,
    the wrapper discards the token, unsets all proxy variables (including
-   `NO_PROXY`), and leaves `PROXY_PORT` empty so the script runs with all
-   network access denied — including `127.0.0.1:8794` (fail closed). Note that
-   when discovery succeeds, `localhost:8794` remains permitted for the install
-   gate until its follow-up lands, and installs run as `root` (`sudo npm`) fail
-   closed because `control.sock` requires an exact UID match.
+   `NO_PROXY`), and leaves both `PROXY_PORT` and `REGISTRY_PORT` empty so the
+   script runs with all network access denied (fail closed). When containment
+   discovery succeeds, the wrapper separately queries
+   `boxcop-engine --registry-url` (which verifies `package-protection/control.sock`
+   and the registry proxy's `/_boxcop/identity` proof) and opens
+   `localhost:$REGISTRY_PORT` only if the install gate is active and verified.
+   Installs run as `root` (`sudo npm`) fail closed because `control.sock`
+   requires an exact UID match.
    The package name, version and event come from npm before the script has run,
    so a script cannot claim another package's approvals. The coding agent label
    (Claude Code, Codex, Cursor) is read from the live process ancestry at that

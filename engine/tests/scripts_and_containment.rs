@@ -2016,7 +2016,18 @@ fn seatbelt_denies_registry_port_when_proxy_port_empty_or_missing() {
     let prof_path = state.join("profile.sb");
     fs::write(&prof_path, profile(&home, &state, 0, dummy_reg.port)).unwrap();
 
-    for extra_args in [vec!["-D", "PROXY_PORT="], vec![]] {
+    let reg_param = format!("REGISTRY_PORT={}", dummy_reg.port);
+    let cases: Vec<(Vec<&str>, &str)> = vec![
+        (vec!["-D", "PROXY_PORT=", "-D", &reg_param], "DENIED"),
+        (vec!["-D", &reg_param], "DENIED"),
+        (
+            vec!["-D", "PROXY_PORT=12345", "-D", "REGISTRY_PORT="],
+            "DENIED",
+        ),
+        (vec!["-D", "PROXY_PORT=12345"], "DENIED"),
+        (vec!["-D", "PROXY_PORT=12345", "-D", &reg_param], "REG_OK"),
+    ];
+    for (extra_args, expected_out) in cases {
         let mut cmd = Command::new("/usr/bin/sandbox-exec");
         cmd.args(extra_args)
             .args([
@@ -2038,6 +2049,6 @@ fn seatbelt_denies_registry_port_when_proxy_port_empty_or_missing() {
                 ),
             ]);
         let out = cmd.output().unwrap();
-        assert_eq!(String::from_utf8_lossy(&out.stdout), "DENIED");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), expected_out);
     }
 }

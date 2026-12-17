@@ -9,7 +9,9 @@ use crate::fs_util::home_dir;
 use crate::models::EventInput;
 use crate::package_channel::bundled_channel;
 use crate::package_intelligence::{build_payload, datadog_records, sign, PolicyStore};
-use crate::package_proxy::{ArtifactStream, Firewall, UpstreamClient, UpstreamError, TEST_PACKAGE};
+use crate::package_proxy::{
+    self, ArtifactStream, Firewall, UpstreamClient, UpstreamError, TEST_PACKAGE,
+};
 use crate::package_routing;
 use crate::package_scripts::{self, profile, Guard, ProxyGuard};
 use crate::software_inventory::Scan;
@@ -20,7 +22,6 @@ use rand::{rngs::SysRng, TryRng};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
 use tempfile::Builder;
 
 struct NullUpstream;
@@ -202,26 +203,6 @@ pub fn main() -> i32 {
     }
 }
 
-pub fn registry_listening(port: u16) -> bool {
-    let agent = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(2))
-        .try_proxy_from_env(false)
-        .build();
-    let url = format!("http://127.0.0.1:{port}/status");
-    let Ok(resp) = agent.get(&url).call() else {
-        return false;
-    };
-    let Ok(text) = resp.into_string() else {
-        return false;
-    };
-    let Ok(value) = serde_json::from_str::<Value>(&text) else {
-        return false;
-    };
-    value
-        .as_object()
-        .is_some_and(|o| o.contains_key("unknown_policy") && o.contains_key("blocked_requests"))
-}
-
 pub fn protection_status_value(
     arguments: &[String],
     home: Option<&Path>,
@@ -235,6 +216,7 @@ pub fn protection_status_value(
         return Err(2);
     }
     let home_path = home.map(PathBuf::from).unwrap_or_else(home_dir);
+    let package_dir = Path::new(&arguments[1]).join("package-protection");
     let script_dir = Path::new(&arguments[1]).join("script-protection");
     let shell = script_dir.join("boxcop-script-shell");
     let configured = bundled_channel().ok().flatten().is_some();
@@ -244,6 +226,10 @@ pub fn protection_status_value(
     let scripts_routed = package_scripts::routing_status(&home_path, &shell)
         .map(|(managed, _)| managed)
         .unwrap_or(true);
+    let package_up = match registry_port {
+        Some(port) => package_proxy::verify_registry_endpoint_on(&package_dir, port),
+        None => package_proxy::verify_registry_endpoint(&package_dir),
+    };
     let scripts_up = match script_port {
         Some(port) => package_scripts::verify_script_endpoint_on(&script_dir, port),
         None => package_scripts::verify_script_endpoint(&script_dir),
@@ -253,7 +239,7 @@ pub fn protection_status_value(
         "package": {
             "configured": configured,
             "routed": package_routed,
-            "listening": registry_listening(registry_port.unwrap_or(package_scripts::REGISTRY_PORT)),
+            "listening": package_up,
         },
         "scripts": {
             "routed": scripts_routed,

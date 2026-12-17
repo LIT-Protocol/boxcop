@@ -181,7 +181,10 @@ console.log(JSON.stringify({output,times,blocked,churnBlocked}));
             observed = json.loads(probe.stdout)
             for op, actual in zip(operations, observed['output']):
                 if op['mode'] == 'npm':
-                    if op['key'] == 'registry': right = actual['value'] == 'http://127.0.0.1:8794/npm/'
+                    if op['key'] == 'registry':
+                        val = actual['value'] or ''
+                        m = __import__('re').fullmatch(r'http://127\.0\.0\.1:([1-9][0-9]{0,4})/npm/', val)
+                        right = bool(m) and int(m.group(1)) <= 65535
                     else: right = actual['value'] == str(Path.home() / 'Library/Application Support/BoxCop/script-protection/boxcop-script-shell')
                     record(op['name'], actual['error'] is None and right, value=actual['value'], error=actual['error'])
                     continue

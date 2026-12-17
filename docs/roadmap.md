@@ -34,13 +34,12 @@ broader ecosystem coverage, then optional team workflows.
 5. **Broaden machine health.** General OSV vulnerability matching alongside
    reviewed advisories, embedded Electron/Chromium/Tauri runtime checks, and a
    local plaintext-secret scan.
-6. **Local hardening & publisher integrity.** Replace the remaining fixed
-   unauthenticated localhost port (`8794`, the install gate; the containment
-   proxy now uses an ephemeral port with Unix-socket discovery, HMAC-SHA256
-   service identity, and mandatory per-run tokens — see
-   [local-service-discovery.md](local-service-discovery.md)) and
-   hash-chain unsigned publisher cache state on `package-feed-v2` against the
-   last signed feed.
+6. **Local hardening & publisher integrity.** Hash-chain unsigned publisher
+   cache state on the `package-feed-v2` branch against the last signed feed, and
+   optionally add per-connection authentication (Unix socket or local bridge)
+   for `npm`/`pnpm`/`pip`/`uv` traffic beyond the ephemeral UDS + HMAC discovery
+   implemented for both proxies in
+   [local-service-discovery.md](local-service-discovery.md).
 7. **Optional team workflows**, if enough individual users and teams ask for it:
    shared policy bundles and allowlists, lightweight posture visibility, and
    audit export designed for high-trust engineering teams (not invasive MDM).

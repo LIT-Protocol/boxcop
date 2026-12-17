@@ -15,9 +15,9 @@ deliberate: the gate does not silently step aside. No launchd job is installed,
 and no TLS interception is involved.
 
 The registry firewall decides which releases may be downloaded. The proxy
-currently binds `127.0.0.1:8794`; the follow-up design for authenticated/ephemeral
-local discovery is documented in
-[local-service-discovery.md](local-service-discovery.md). What an allowed
+binds an ephemeral loopback port discovered over an owner-only Unix socket with
+HMAC-SHA256 identity verification (see
+[local-service-discovery.md](local-service-discovery.md)). What an allowed
 package's install scripts may connect to is covered by
 [install script protection](install-script-protection.md).
 
@@ -272,19 +272,24 @@ absent. That polling interval is not a malware-detection latency guarantee.
 
 ## The local proxy
 
-While the install gate is on, the proxy listens on `127.0.0.1:8794` and
-`http://127.0.0.1:8794/status` reports its health. The listener binds only to
-`127.0.0.1` and requires that literal Host header. Browser-origin requests,
-credentials, cookies, write requests, arbitrary proxy destinations and redirects
-are rejected.
+While the install gate is on, the proxy listens on an ephemeral loopback port
+on `127.0.0.1` (discovered over `package-protection/control.sock` and verified
+with an HMAC-SHA256 challenge-response on `/_boxcop/identity`; see
+[local-service-discovery.md](local-service-discovery.md)). The listener binds
+only to `127.0.0.1` and requires that literal `Host: 127.0.0.1:<port>` header.
+Browser-origin requests, credentials, cookies, write requests, arbitrary proxy
+destinations and redirects are rejected.
 
-The app routes npm and pnpm for you. You can also route a single install by hand:
+The app updates `~/.npmrc` automatically for npm and pnpm on each start. You
+can also discover the verified URL with `boxcop-engine --registry-url` and
+route a single install by hand:
 
 ```sh
-npm install --registry=http://127.0.0.1:8794/npm/ --no-audit PACKAGE
-pnpm add --registry=http://127.0.0.1:8794/pnpm/ PACKAGE
-python -m pip install --index-url http://127.0.0.1:8794/pypi/simple/ PACKAGE
-uv pip install --default-index http://127.0.0.1:8794/pypi/simple/ PACKAGE
+ENGINE="/Applications/BoxCop.app/Contents/Resources/engine/boxcop-engine"
+npm install --registry="$("$ENGINE" --registry-url --format npm)" --no-audit PACKAGE
+pnpm add --registry="$("$ENGINE" --registry-url --format pnpm)" PACKAGE
+python -m pip install --index-url "$("$ENGINE" --registry-url --format pypi)" PACKAGE
+uv pip install --default-index "$("$ENGINE" --registry-url --format pypi)" PACKAGE
 ```
 
 npm, pnpm, pip and uv pip are covered by automated tests that run the real
@@ -339,11 +344,15 @@ without passing through BoxCop. `--no-config` does not ignore environment
 variables, so also check that `UV_INDEX`, `UV_EXTRA_INDEX_URL` and
 `UV_INDEX_URL` are unset (`env | grep '^UV_'`) before running the `uv` steps.
 
-First confirm BoxCop is running with **Install gate** turned on, and note the
-current `blocked_requests` count:
+First confirm BoxCop is running with **Install gate** turned on, resolve the
+verified proxy URL (it exits non-zero if the proxy is stopped or cannot be
+verified), and note the current `blocked_requests` count:
 
 ```sh
-curl -fsS http://127.0.0.1:8794/status
+ENGINE="/Applications/BoxCop.app/Contents/Resources/engine/boxcop-engine"
+REGISTRY_BASE="$("$ENGINE" --registry-url)"
+PYPI_INDEX="$("$ENGINE" --registry-url --format pypi)"
+curl -fsS "$REGISTRY_BASE/status"
 ```
 
 Create a disposable scratch directory so nothing touches your workspace or
@@ -364,13 +373,13 @@ python3 -m venv "$SMOKE_DIR/venv-pip"
 # 1. Blocked test package (must fail; never hits PyPI)
 "$SMOKE_DIR/venv-pip/bin/python" -m pip install \
   --isolated --no-cache-dir \
-  --index-url http://127.0.0.1:8794/pypi/simple/ \
+  --index-url "$PYPI_INDEX" \
   boxcop-test-malware
 
 # 2. Fresh allowed package (--no-cache-dir + -v proves the request hit BoxCop)
 "$SMOKE_DIR/venv-pip/bin/python" -m pip install \
   --isolated --no-cache-dir -v \
-  --index-url http://127.0.0.1:8794/pypi/simple/ \
+  --index-url "$PYPI_INDEX" \
   six==1.16.0
 ```
 
@@ -378,13 +387,13 @@ How to confirm a fresh request reached BoxCop:
 
 - For `boxcop-test-malware`, `pip` fails with `No matching distribution found`
   (it hides the HTTP 403 JSON body by default). Re-running
-  `curl -fsS http://127.0.0.1:8794/status` shows `blocked_requests` increased by
+  `curl -fsS "$REGISTRY_BASE/status"` shows `blocked_requests` increased by
   1, and the `BOXCOP_KNOWN_MALWARE` block appears in BoxCop's **Events** view.
   You can also inspect the raw refusal directly with
-  `curl -i http://127.0.0.1:8794/pypi/simple/boxcop-test-malware/`.
+  `curl -i "${PYPI_INDEX}boxcop-test-malware/"`.
 - For `six==1.16.0`, `--no-cache-dir` bypasses local wheel caches and `-v`
-  prints both `Looking in indexes: http://127.0.0.1:8794/pypi/simple/` and
-  `Downloading http://127.0.0.1:8794/artifacts/.../six-1.16.0-py2.py3-none-any.whl`.
+  prints both `Looking in indexes: http://127.0.0.1:<port>/pypi/simple/` and
+  `Downloading http://127.0.0.1:<port>/artifacts/.../six-1.16.0-py2.py3-none-any.whl`.
 
 ### Walkthrough with `uv`
 
@@ -399,7 +408,7 @@ uv pip install \
   --no-config \
   --python "$SMOKE_DIR/venv-uv/bin/python" \
   --no-cache \
-  --default-index http://127.0.0.1:8794/pypi/simple/ \
+  --default-index "$PYPI_INDEX" \
   boxcop-test-malware
 
 # 2. Fresh allowed package (--no-cache + -v proves the request hit BoxCop)
@@ -407,19 +416,19 @@ uv pip install \
   --no-config \
   --python "$SMOKE_DIR/venv-uv/bin/python" \
   --no-cache -v \
-  --default-index http://127.0.0.1:8794/pypi/simple/ \
+  --default-index "$PYPI_INDEX" \
   six==1.16.0
 ```
 
 How to confirm a fresh request reached BoxCop:
 
 - For `boxcop-test-malware`, `uv` exits non-zero with a hint that
-  `http://127.0.0.1:8794/pypi/simple/` returned `403 Forbidden`,
+  `http://127.0.0.1:<port>/pypi/simple/` returned `403 Forbidden`,
   `blocked_requests` in `/status` increases by 1, and the block appears in
   **Events**.
 - For `six==1.16.0`, `--no-cache` forces a fresh network fetch and `-v` prints
-  `DEBUG Sending fresh GET request for: http://127.0.0.1:8794/pypi/simple/six/`
-  followed by `DEBUG Sending fresh GET request for: http://127.0.0.1:8794/artifacts/.../six-1.16.0-py2.py3-none-any.whl`.
+  `DEBUG Sending fresh GET request for: http://127.0.0.1:<port>/pypi/simple/six/`
+  followed by `DEBUG Sending fresh GET request for: http://127.0.0.1:<port>/artifacts/.../six-1.16.0-py2.py3-none-any.whl`.
 
 ### Returning to normal
 

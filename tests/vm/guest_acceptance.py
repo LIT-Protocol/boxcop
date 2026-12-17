@@ -29,7 +29,13 @@ HOME = Path.home()
 STATE = HOME / 'Library/Application Support/BoxCop'
 WORK = HOME / 'SentinelLab/boxcop-acceptance'
 NODE_BIN = WORK / 'node/bin'
-REGISTRY = 'http://127.0.0.1:8794'
+def discover_registry():
+    p = subprocess.run([str(ENGINE), '--registry-url', '--data-dir', str(STATE)],
+                       capture_output=True, text=True, timeout=10)
+    return p.stdout.strip() if p.returncode == 0 else ''
+
+
+REGISTRY = discover_registry()
 SOCKET = '/var/run/local.boxcop.network.sock'
 DNS_PORT, HTTP_PORT = 5354, 8099
 MARKER = '# boxcop-acceptance-marker'
@@ -93,9 +99,12 @@ def check_status(label):
 
 # ---------------------------------------------------------------- layer 1
 def install_gate(listed, reported):
+    global REGISTRY
+    if not REGISTRY:
+        REGISTRY = discover_registry()
     reg = run(['npm', 'config', 'get', 'registry'])
-    routed = reg['rc'] == 0 and reg['out'].strip() == REGISTRY + '/npm/'
-    record('install_gate', 'npm-routed-through-boxcop', routed, registry=reg['out'].strip())
+    routed = bool(REGISTRY) and reg['rc'] == 0 and reg['out'].strip() == REGISTRY + '/npm/'
+    record('install_gate', 'npm-routed-through-boxcop', routed, registry=reg['out'].strip(), discovered=REGISTRY)
 
     d = fresh('gate-test-package')
     (d / 'package.json').write_text('{"name":"gate-a","version":"1.0.0"}')

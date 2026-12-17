@@ -26,11 +26,9 @@ MAC = ROOT / "desktop/macos"
 NETWORK_FILES = {
     "engine/src/package_transport.rs": "HTTPS GET helper: signed feed, and the publisher's sources",
     "engine/src/package_channel.rs": "fetches the signed package feed through package_transport",
-    "engine/src/package_proxy.rs": "install gate: registry metadata and artifacts from npm and PyPI",
-    "engine/src/package_scripts.rs": "containment proxy: relays approved connections, plus loopback UDS (control.sock) and 127.0.0.1 /_boxcop/identity nonce checks",
+    "engine/src/package_proxy.rs": "install gate: registry metadata and artifacts from npm and PyPI, plus loopback UDS (package-protection/control.sock) and 127.0.0.1 /_boxcop/identity verification",
+    "engine/src/package_scripts.rs": "containment proxy: relays approved connections, plus loopback UDS (script-protection/control.sock) and 127.0.0.1 /_boxcop/identity nonce checks",
     "engine/src/http_util.rs": "loopback only: wakes a local listener for shutdown",
-    "engine/src/package_service.rs": "loopback only: checks whether the local listener is up",
-    "engine/src/self_test.rs": "loopback only: offline self-test",
     "engine/src/local_inference.rs": "disabled in this build: model download and loopback inference",
     "tools/src/package_feed.rs": "feed publisher (CI): Datadog, OpenSSF/OSV and GitHub advisory sources",
     "tools/src/package_publisher.rs": "feed publisher (CI): runs the collector; optional local server",
@@ -87,7 +85,11 @@ def test_networking_code_lives_only_in_audited_files():
 
 def test_audited_files_name_only_documented_hosts():
     document = (ROOT / "docs/network-egress.md").read_text(encoding="utf-8")
-    for required_local in ("control.sock", "/_boxcop/identity"):
+    for required_local in (
+        "script-protection/control.sock",
+        "package-protection/control.sock",
+        "/_boxcop/identity",
+    ):
         assert required_local in document, f"{required_local} is missing from docs/network-egress.md"
     for host in sorted(DOCUMENTED_HOSTS):
         assert host in document, f"{host} is allowed here but missing from docs/network-egress.md"

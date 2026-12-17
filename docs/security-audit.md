@@ -126,21 +126,24 @@ These are not fixed. Most are design limits that need more than a patch.
   start, credential protection does not start either.
 - **"Allow for five minutes"** on a credential block is keyed to the blocked
   process, so a retried `git` or `ssh`, being a new process, is blocked again.
-- **Fixed local port for the install gate (`127.0.0.1:8794`).** The containment
-  proxy now binds an ephemeral loopback port (bound with `127.0.0.1:0`), is
-  discovered via an owner-only `control.sock` (`0600` in a verified `0700`
-  directory with `LOCAL_PEERCRED` / `SO_PEERCRED` UID checks and an exclusive
-  `control.lock` `flock`), proves its per-start identity with a port-bound
-  HMAC-SHA256 challenge-response before receiving a token or opening the port in
-  `sandbox-exec`, and requires a valid per-run token (stored as a keyed HMAC tag
-  and constant-time checked) for every host including `DEFAULT_HOSTS`. Note that
-  a port-reuse window remains for the lifetime of an already-started script
-  after any engine stop, crash, or restart (see
-  [local-service-discovery.md](local-service-discovery.md)). The registry proxy
-  (install gate) still listens on `127.0.0.1:8794` without authentication (and
-  remains reachable inside the sandbox when containment discovery succeeds), so
-  another local user who binds `8794` first can still receive routed package
-  requests.
+- **Local-service port-reuse window and plaintext loopback registry traffic.**
+  Both the containment proxy and the registry proxy (install gate) now bind
+  ephemeral loopback ports (bound with `127.0.0.1:0`), are discovered via
+  owner-only `control.sock` sockets (`0600` in verified `0700` directories with
+  `LOCAL_PEERCRED` / `SO_PEERCRED` UID checks and exclusive `control.lock`
+  `flock` locks), and prove their per-start identities with domain-separated,
+  port-bound HMAC-SHA256 challenge-responses (`boxcop-script-proxy-v1` and
+  `boxcop-registry-proxy-v1`). The containment proxy requires a valid per-run
+  token (stored as a keyed HMAC tag and constant-time checked) for every host
+  including `DEFAULT_HOSTS`. Status probes for the registry proxy verify
+  `/_boxcop/identity` and read status JSON directly from `control.sock`, and
+  `boxcop-engine --registry-url` discovers/verifies the active URL for `pip`,
+  `uv`, and the containment wrapper's `REGISTRY_PORT` parameter. Residual
+  limits: (1) a port-reuse window remains for the lifetime of an already-started
+  script or package-manager invocation after any engine stop, crash, or restart;
+  (2) `npm`/`pnpm`/`pip`/`uv` package requests themselves remain unauthenticated
+  read-only plaintext loopback TCP (no credentials are forwarded or embedded in
+  `~/.npmrc`). See [local-service-discovery.md](local-service-discovery.md).
 - **The Endpoint Security handler is serial and unmuted.** Every file open on
   the machine passes through it (non-agent and write-only opens now take a
   zero-lock fast path, but kernel-level path/process muting is still needed to

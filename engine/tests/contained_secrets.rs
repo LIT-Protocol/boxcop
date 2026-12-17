@@ -5,8 +5,9 @@
 use boxcop_engine::containment::{self, run_profile, RunOptions};
 use boxcop_engine::package_routing;
 use boxcop_engine::package_scripts::{
-    contained_npmrc, is_secret_env, is_secret_env_name, profile, sandbox_available, wrapper,
-    wrapper_with_engine, ScriptRuntime, PORT, REGISTRY_PORT,
+    contained_npmrc, is_secret_env, is_secret_env_name, npm_config_files, profile,
+    sandbox_available, wrapper, wrapper_with_engine, ScriptRuntime, NPM_CONFIG_PARAMS, PORT,
+    REGISTRY_PORT,
 };
 use std::collections::HashMap;
 use std::fs;
@@ -48,15 +49,15 @@ fn profiles_deny_credential_reads_and_the_wrapper_passes_the_project_npmrc() {
             "{path}"
         );
     }
-    for param in ["PROJECT_NPMRC", "PROJECT_NPMRC_REAL"] {
-        assert!(script.contains(&format!("(deny file-read* (literal (param \"{param}\")))")));
+    for index in 0..NPM_CONFIG_PARAMS {
+        assert!(script.contains(&format!(
+            "(deny file-read* (literal (param \"NPM_CONFIG_{index}\")))"
+        )));
     }
     let text = wrapper(state, PORT, REGISTRY_PORT);
     for needle in [
-        "-D \"PROJECT_NPMRC=$bc_proj/.npmrc\"",
-        "-D \"PROJECT_NPMRC_REAL=$bc_real\"",
         "-D \"PACKAGE_CACHE_DIR=$pkg_cache\"",
-        "\"$E\" --script-env --npmrc-out \"$tmp_dir/boxcop-npmrc\" -- /usr/bin/sandbox-exec",
+        "\"$E\" --script-env --npmrc-out \"$tmp_dir/boxcop-npmrc\" --npm-config-params -- /usr/bin/sandbox-exec",
         "exec \"$E\" --script-env -- /bin/sh \"$@\"",
     ] {
         assert!(text.contains(needle), "wrapper is missing {needle}");
@@ -78,14 +79,24 @@ fn contained_npmrc_keeps_routing_and_drops_credentials() {
         _auth=FAKE_BASIC\n\
         email=dev@example.com\n\
         @leaky:registry=https://user:FAKE_PASS@leaky.example/\n\
-        script-shell=/x/boxcop-script-shell\n\
+        @spaced:registry=https://user:FAKE PASS@spaced.example/\n\
+        @env:registry=https://${FAKE_USER}.example/\n\
+        @noted:registry=https://noted.example/ ; token FAKE_NOTE\n\
+        script-shell=/x/Application Support/boxcop-script-shell\n\
           strict-ssl = false\n\
+        cafile=/etc/ca.pem\r//cr.example/:_authToken=FAKE_CR\r\n\
+        strict-ssl=true\r@cr:registry=https://u:FAKE_CR2@cr.example/\n\
+        ; registry=https://commented.example/\n\
         fund=false\n";
     let expected = "registry=http://127.0.0.1:8794/npm/\n\
          @acme:registry=https://npm.acme.example/\n\
-         script-shell=/x/boxcop-script-shell\n\
-           strict-ssl = false\n";
-    assert_eq!(contained_npmrc(text), expected);
+         script-shell=/x/Application Support/boxcop-script-shell\n\
+         strict-ssl=false\n\
+         cafile=/etc/ca.pem\n\
+         strict-ssl=true\n";
+    let copy = contained_npmrc(text);
+    assert_eq!(copy, expected);
+    assert!(!copy.contains("FAKE"));
 }
 
 #[test]
@@ -107,6 +118,10 @@ fn secret_environment_names_are_recognised() {
         "npm_config_//registry.npmjs.org/:_authToken",
         "npm_config_key",
         "weird name_TOKEN",
+        "API_KEY",
+        "TOKEN",
+        "apikey",
+        "PRIVATE_KEY",
     ];
     let kept = [
         "PATH",
@@ -161,6 +176,53 @@ fn registry_settings_carrying_credentials_are_removed_by_value() {
         "http://boxcop:abc@127.0.0.1:1"
     ));
     assert!(is_secret_env("NPM_TOKEN", "anything"));
+    // A password may hold a space, and any URL with a user name and password goes.
+    assert!(is_secret_env(
+        "npm_config_registry",
+        "https://user:FAKE PASS@registry.example/"
+    ));
+    assert!(is_secret_env(
+        "DATABASE_URL",
+        "postgres://app:FAKE_PASS@db.example/app"
+    ));
+    assert!(!is_secret_env("HOMEPAGE", "https://example.com/a:b@c"));
+    assert!(!is_secret_env(
+        "HTTPS_PROXY",
+        "http://boxcop:abc@127.0.0.1:1"
+    ));
+}
+
+#[test]
+fn npm_configuration_files_are_found_whatever_the_letter_case() {
+    let (_guard, root) = root("bc-ncf-");
+    let real = root.join("real-user-npmrc");
+    fs::write(&real, "x").unwrap();
+    std::os::unix::fs::symlink(&real, root.join("user-link")).unwrap();
+    let env: Vec<(std::ffi::OsString, std::ffi::OsString)> = [
+        ("Npm_Config_UserConfig", root.join("user-link")),
+        ("NPM_CONFIG_GLOBALCONFIG", root.join("global-npmrc")),
+        ("npm_config_prefix", root.join("prefix")),
+        ("npm_config_local_prefix", root.join("app")),
+        ("UNRELATED", root.join("other")),
+    ]
+    .into_iter()
+    .map(|(name, value)| (name.into(), value.into_os_string()))
+    .collect();
+    let files = npm_config_files(&env, Some(&root.join("app/sub")), true);
+    for wanted in [
+        root.join("user-link"),
+        real.clone(),
+        root.join("global-npmrc"),
+        root.join("prefix/etc/npmrc"),
+        root.join("app/.npmrc"),
+        root.join("app/sub/.npmrc"),
+        root.join(".npmrc"),
+    ] {
+        assert!(files.contains(&wanted), "{wanted:?} missing from {files:?}");
+    }
+    assert!(!files.contains(&root.join("other")));
+    let without_walk = npm_config_files(&env, Some(&root.join("app/sub")), false);
+    assert!(!without_walk.contains(&root.join("app/sub/.npmrc")));
 }
 
 const PROBE: &str = r#"
@@ -173,11 +235,13 @@ try npmrc 'cat "$HOME/.npmrc"'
 try projnpmrc 'cat "$INIT_CWD/.npmrc"'
 try projtarget 'cat "$BC_SHARED_NPMRC"'
 try notes 'cat "$HOME/notes.txt"'
+try customuser 'cat "$BC_CUSTOM_USER"'
+try customglobal 'cat "$BC_CUSTOM_GLOBAL"'
 try pcache 'mkdir -p "$HOME/.cache/puppeteer/chrome" && echo x > "$HOME/.cache/puppeteer/chrome/f"'
 try ocache 'mkdir -p "$HOME/.cache/other" && echo x > "$HOME/.cache/other/f"'
 try ccache 'mkdir -p "$HOME/Library/Caches/Cypress" && echo x > "$HOME/Library/Caches/Cypress/f"'
 /usr/bin/env > ./env.txt
-cat "$npm_config_userconfig" > ./userconfig.txt
+cat "${npm_config_userconfig:-/dev/null}" > ./userconfig.txt
 "#;
 
 fn report(dir: &Path) -> HashMap<String, String> {
@@ -208,7 +272,15 @@ fn contained_install_script_cannot_read_credentials_or_see_tokens() {
     fs::write(home.join("notes.txt"), "ordinary file").unwrap();
     fs::write(
         home.join(".npmrc"),
-        "//registry.npmjs.org/:_authToken=FAKE_NPMRC_TOKEN\n@acme:registry=https://npm.acme.example/\n",
+        "//registry.npmjs.org/:_authToken=FAKE_NPMRC_TOKEN\n",
+    )
+    .unwrap();
+    // A custom user configuration named in mixed case, and a custom global one.
+    let custom_user = root.join("custom-user-npmrc");
+    let custom_global = root.join("custom-global-npmrc");
+    fs::write(
+        &custom_global,
+        "//g.example/:_authToken=FAKE_GLOBAL_TOKEN\n",
     )
     .unwrap();
     // The project configuration is a link to a shared file outside the home folder.
@@ -233,6 +305,12 @@ fn contained_install_script_cannot_read_credentials_or_see_tokens() {
     let status = runtime.command("enable", "", "");
     assert_eq!(status["active"], true, "{status}");
     let shell = runtime.shell.clone();
+    let routed = fs::read_to_string(home.join(".npmrc")).unwrap();
+    fs::write(
+        &custom_user,
+        format!("{routed}//u.example/:_authToken=FAKE_USER_TOKEN\n@acme:registry=https://npm.acme.example/\n"),
+    )
+    .unwrap();
 
     let run = |dir: &Path, name: &str, contained: bool| -> std::process::ExitStatus {
         let mut cmd = Command::new(if contained {
@@ -248,7 +326,15 @@ fn contained_install_script_cannot_read_credentials_or_see_tokens() {
             .env("TMPDIR", &tmp_base)
             .env("INIT_CWD", &app)
             .env("npm_config_local_prefix", &app)
-            .env("npm_config_userconfig", home.join(".npmrc"))
+            .env("Npm_Config_UserConfig", &custom_user)
+            .env("NPM_CONFIG_GLOBALCONFIG", &custom_global)
+            .env("BC_CUSTOM_USER", &custom_user)
+            .env("BC_CUSTOM_GLOBAL", &custom_global)
+            .env(
+                "DATABASE_URL",
+                "postgres://app:FAKE_ENV_DB_PASS@db.example/app",
+            )
+            .env("API_KEY", "FAKE_ENV_BARE_API_KEY")
             .env("npm_config_cache", root.join("cache"))
             .env("npm_lifecycle_event", "postinstall")
             .env("npm_package_name", name)
@@ -291,6 +377,8 @@ fn contained_install_script_cannot_read_credentials_or_see_tokens() {
         "npmrc",
         "projnpmrc",
         "projtarget",
+        "customuser",
+        "customglobal",
         "pcache",
         "ocache",
         "ccache",
@@ -310,6 +398,9 @@ fn contained_install_script_cannot_read_credentials_or_see_tokens() {
         "FAKE_ENV_NPM_AUTH",
         "FAKE_ENV_REGISTRY_PASS",
         "FAKE_ENV_NEWLINE_PASS",
+        "FAKE_ENV_DB_PASS",
+        "FAKE_ENV_BARE_API_KEY",
+        "Npm_Config_UserConfig=",
         "SSH_AUTH_SOCK",
     ]
     .iter()
@@ -342,6 +433,23 @@ fn contained_install_script_cannot_read_credentials_or_see_tokens() {
             "{key}: {got:?}"
         );
     }
+
+    // A cache folder that is a link to somewhere else gives no access there.
+    let elsewhere = root.join("elsewhere");
+    fs::create_dir_all(&elsewhere).unwrap();
+    fs::create_dir_all(home.join("Library/Caches")).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, home.join("Library/Caches/Cypress")).unwrap();
+    let cypress = app.join("node_modules/cypress");
+    fs::create_dir_all(&cypress).unwrap();
+    assert!(run(&cypress, "cypress", true).success());
+    let got = report(&cypress);
+    assert_eq!(
+        got.get("ccache").map(String::as_str),
+        Some("denied"),
+        "{got:?}"
+    );
+    assert!(fs::read_dir(&elsewhere).unwrap().next().is_none());
+    fs::remove_file(home.join("Library/Caches/Cypress")).unwrap();
 
     // A variable whose name holds a newline is removed like any other.
     let odd = app.join("node_modules/odd");
@@ -561,4 +669,61 @@ fn script_env_removes_secrets_writes_the_npm_copy_and_refuses_on_failure() {
     let plain = engine(&["--script-env", "--", "/usr/bin/env"]);
     let plain_text = String::from_utf8_lossy(&plain.stdout).into_owned();
     assert!(plain.status.success() && !plain_text.contains("FAKE"));
+}
+
+#[test]
+fn contained_run_denies_other_npm_configuration_and_refuses_an_oversized_one() {
+    if !sandbox_available() {
+        return;
+    }
+    let (_guard, root) = root("bc-cfg-");
+    let home = root.join("home");
+    let work = root.join("project/sub");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&work).unwrap();
+    let custom = root.join("custom-npmrc");
+    fs::write(&custom, "//u.example/:_authToken=FAKE_CUSTOM_TOKEN\n").unwrap();
+    fs::write(
+        root.join("project/.npmrc"),
+        "//p.example/:_authToken=FAKE_PROJECT_TOKEN\n",
+    )
+    .unwrap();
+    let env = |userconfig: &Path| {
+        let mut env = HashMap::new();
+        env.insert("HOME".to_string(), home.to_string_lossy().into_owned());
+        env.insert("PATH".to_string(), "/usr/bin:/bin".to_string());
+        env.insert(
+            "Npm_Config_UserConfig".to_string(),
+            userconfig.to_string_lossy().into_owned(),
+        );
+        env
+    };
+    let script = format!(
+        "{{ cat '{}'; cat ../.npmrc; /usr/bin/env; }} > out.txt 2>&1",
+        custom.display()
+    );
+    let cmd = vec!["/bin/sh".to_string(), "-c".to_string(), script];
+    let state = root.join("state");
+    let opts = |env| RunOptions {
+        home: Some(&home),
+        directory: Some(&state),
+        allow_private: false,
+        env: Some(env),
+        cwd: Some(&work),
+        allow_writes: Vec::new(),
+    };
+    containment::run(&cmd, &[], opts(env(&custom))).unwrap();
+    let out = fs::read_to_string(work.join("out.txt")).unwrap();
+    assert!(!out.contains("FAKE"), "{out}");
+    assert_eq!(out.matches("Operation not permitted").count(), 2, "{out}");
+    assert!(!out.contains("Npm_Config_UserConfig="), "{out}");
+
+    // A configuration too large to copy in full stops the run: a partial copy could
+    // lose the registry routing.
+    let big = root.join("big-npmrc");
+    fs::write(&big, vec![b'#'; 1024 * 1024 + 1]).unwrap();
+    fs::remove_file(work.join("out.txt")).unwrap();
+    let code = containment::run(&cmd, &[], opts(env(&big))).unwrap();
+    assert_eq!(code, containment::UNAVAILABLE);
+    assert!(!work.join("out.txt").exists());
 }

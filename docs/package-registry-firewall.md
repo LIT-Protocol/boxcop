@@ -498,7 +498,9 @@ format and when BoxCop looks up a tarball. Clients requesting full npm metadata
 also receive fields such as per-version publication times. BoxCop limits decoded
 registry responses to 128 MiB for full npm metadata and 64 MiB for compact npm
 and PyPI metadata. (A package with thousands of versions, such as
-`@prisma/client`, has 37 MiB of compact and 66 MiB of full metadata.)
+`@prisma/client`, has 37 MiB of compact and 66 MiB of full metadata.) Up to 16
+requests are processed at once; only one of them at a time may hold a response
+larger than 32 MiB, and the others that meet one wait for it.
 
 **Python artifact URLs still depend on the local proxy.** Do not use this route to
 generate shared `uv.lock` or other artifact-URL lockfiles yet. Plain pip/uv pip

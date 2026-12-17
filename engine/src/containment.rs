@@ -4,10 +4,10 @@ use crate::event_log::EventLog;
 use crate::fs_util::{home_dir, private_directory, random_hex};
 use crate::package_scripts::{
     append_device_write_allows, constant_time_eq, contained_npmrc, initiator,
-    is_inside_project_metadata, is_safe_write_root, is_secret_env, is_valid_host,
+    is_inside_project_metadata, is_safe_write_root, is_secret_env, is_valid_host, npm_config_files,
     realpath_best_effort, resolve_address, resolve_existing_or_ancestor, sandbox_available,
     sb_quote, state_directory, with_resolved, ProxyDecision, ProxyGuard, ProxyServer,
-    CONTAINMENT_LOG, ESCAPE_DENIALS, SANDBOX,
+    CONTAINMENT_LOG, ESCAPE_DENIALS, NPM_CONFIG_PARAMS, SANDBOX,
 };
 use rustix::process::{kill_process, Pid, Signal};
 use serde_json::{Map, Value};
@@ -15,7 +15,7 @@ use signal_hook::consts::signal::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::flag::register_conditional_default;
 use signal_hook::iterator::{Handle as SignalHandle, Signals};
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
 use std::net::SocketAddr;
@@ -89,6 +89,17 @@ pub fn run_profile_with_writes(
     state: &Path,
     port: u16,
     allow_writes: &[PathBuf],
+) -> String {
+    run_profile_with(home, state, port, allow_writes, &[])
+}
+
+/// `deny_reads` are further files (npm configuration in use) no contained command may read.
+pub fn run_profile_with(
+    home: &Path,
+    state: &Path,
+    port: u16,
+    allow_writes: &[PathBuf],
+    deny_reads: &[PathBuf],
 ) -> String {
     let home_real = realpath_best_effort(home);
     let home_real_path = Path::new(&home_real);
@@ -165,6 +176,13 @@ pub fn run_profile_with_writes(
         lines.push(")".to_string());
     }
     lines.push(read_denials(&home_real));
+    if !deny_reads.is_empty() {
+        lines.push("(deny file-read*".to_string());
+        for path in deny_reads {
+            lines.push(format!("  (literal {})", sb_quote(&path.to_string_lossy())));
+        }
+        lines.push(")".to_string());
+    }
     lines.push(String::new());
     lines.join("\n")
 }
@@ -186,65 +204,115 @@ pub fn read_denials(home_real: &str) -> String {
     lines.join("\n")
 }
 
-/// The npm user configuration a `--contain` run would have read: the copy given to the
-/// contained command keeps only its registry routing lines (see `contained_npmrc`).
-fn npm_userconfig(env: &HashMap<String, String>, home: &Path) -> PathBuf {
-    ["npm_config_userconfig", "NPM_CONFIG_USERCONFIG"]
-        .iter()
-        .find_map(|key| env.get(*key).filter(|v| !v.is_empty()))
-        .map(PathBuf::from)
+const NPMRC_LIMIT: u64 = 1024 * 1024;
+
+fn is_npm_userconfig(name: &OsStr) -> bool {
+    name.to_str()
+        .is_some_and(|n| n.eq_ignore_ascii_case("npm_config_userconfig"))
+}
+
+/// The npm user configuration a contained process would have read. npm reads the
+/// variable's name in any letter case.
+fn npm_userconfig(env: &[(OsString, OsString)], home: &Path) -> PathBuf {
+    env.iter()
+        .find(|(name, value)| is_npm_userconfig(name) && !value.is_empty())
+        .map(|(_, value)| PathBuf::from(value))
         .unwrap_or_else(|| home.join(".npmrc"))
 }
 
-fn read_limited(path: &Path, limit: u64) -> String {
+/// The token-free copy of the npm user configuration (see `contained_npmrc`). A missing
+/// file, or one that is not a regular file, gives an empty copy. A file that cannot be
+/// read in full is an error: a partial copy could lose the registry routing.
+fn npmrc_copy(env: &[(OsString, OsString)], home: &Path) -> Result<String, String> {
     use std::io::Read as _;
     use std::os::unix::fs::OpenOptionsExt as _;
+    const FAILED: &str = "the npm configuration could not be read in full";
     // Opening a FIFO with no writer would block forever, so it is opened without
     // blocking and only read once the open file is known to be a regular one.
-    let mut bytes = Vec::new();
     let opened = fs::OpenOptions::new()
         .read(true)
         .custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32)
-        .open(path);
-    if let Ok(file) = opened {
-        if file.metadata().is_ok_and(|m| m.is_file()) {
-            let _ = file.take(limit).read_to_end(&mut bytes);
-        }
+        .open(npm_userconfig(env, home));
+    let file = match opened {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(String::new()),
+        Err(_) => return Err(FAILED.into()),
+    };
+    if !file.metadata().map_err(|_| FAILED)?.is_file() {
+        return Ok(String::new());
     }
-    String::from_utf8_lossy(&bytes).into_owned()
+    let mut bytes = Vec::new();
+    file.take(NPMRC_LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| FAILED)?;
+    if bytes.len() as u64 > NPMRC_LIMIT {
+        return Err(FAILED.into());
+    }
+    Ok(contained_npmrc(&String::from_utf8_lossy(&bytes)))
 }
 
-/// `--script-env [--npmrc-out FILE] -- COMMAND [ARGUMENTS...]`: replace this process
-/// with the command, without the secrets in the environment. With `--npmrc-out`, the
-/// token-free copy of the npm user configuration is written there first and npm is
-/// pointed at it. The install-script wrapper runs every contained script through this.
-/// Nothing is run when any step fails.
+/// `--script-env [--npmrc-out FILE] [--npm-config-params] -- COMMAND [ARGUMENTS...]`:
+/// replace this process with the command, without the secrets in the environment. With
+/// `--npmrc-out`, the token-free copy of the npm user configuration is written there
+/// first and npm is pointed at it. With `--npm-config-params`, the command is
+/// `sandbox-exec` and gets one `-D NPM_CONFIG_<n>=FILE` for each other npm configuration
+/// file in use, which its profile makes unreadable. The install-script wrapper runs every
+/// contained script through this. Nothing is run when any step fails.
 pub fn script_env_main(arguments: &[OsString]) -> i32 {
     use std::os::unix::fs::OpenOptionsExt as _;
     use std::os::unix::process::CommandExt as _;
-    const USAGE: &str = "Usage: --script-env [--npmrc-out FILE] -- COMMAND [ARGUMENTS...]";
-    let (npmrc_out, command) = match arguments {
-        [flag, file, dashes, command @ ..]
-            if flag == "--npmrc-out" && dashes == "--" && !command.is_empty() =>
-        {
-            (Some(PathBuf::from(file)), command)
-        }
-        [dashes, command @ ..] if dashes == "--" && !command.is_empty() => (None, command),
-        _ => {
-            eprintln!("{USAGE}");
-            return 2;
+    const USAGE: &str =
+        "Usage: --script-env [--npmrc-out FILE] [--npm-config-params] -- COMMAND [ARGUMENTS...]";
+    let refuse = |why: &str| {
+        eprintln!("BoxCop install-script protection: {why}, so the script was not run.");
+        UNAVAILABLE
+    };
+    let mut npmrc_out: Option<PathBuf> = None;
+    let mut config_params = false;
+    let mut rest = arguments;
+    let command = loop {
+        match rest {
+            [flag, file, tail @ ..] if flag == "--npmrc-out" && npmrc_out.is_none() => {
+                npmrc_out = Some(PathBuf::from(file));
+                rest = tail;
+            }
+            [flag, tail @ ..] if flag == "--npm-config-params" && !config_params => {
+                config_params = true;
+                rest = tail;
+            }
+            [dashes, command @ ..] if dashes == "--" && !command.is_empty() => break command,
+            _ => {
+                eprintln!("{USAGE}");
+                return 2;
+            }
         }
     };
-    let mut env: Vec<(OsString, OsString)> = std::env::vars_os()
+    let original: Vec<(OsString, OsString)> = std::env::vars_os().collect();
+    let mut env: Vec<(OsString, OsString)> = original
+        .iter()
         .filter(|(name, value)| !is_secret_env(&name.to_string_lossy(), &value.to_string_lossy()))
+        .cloned()
         .collect();
+    let mut inserted: Vec<OsString> = Vec::new();
+    if config_params {
+        let files = npm_config_files(&original, std::env::current_dir().ok().as_deref(), false);
+        if files.len() > NPM_CONFIG_PARAMS {
+            return refuse("there are more npm configuration files than can be protected");
+        }
+        for index in 0..NPM_CONFIG_PARAMS {
+            let mut value = OsString::from(format!("NPM_CONFIG_{index}="));
+            if let Some(file) = files.get(index) {
+                value.push(file);
+            }
+            inserted.push("-D".into());
+            inserted.push(value);
+        }
+    }
     if let Some(out) = npmrc_out {
-        let source = ["npm_config_userconfig", "NPM_CONFIG_USERCONFIG"]
-            .iter()
-            .find_map(|key| std::env::var_os(key).filter(|v| !v.is_empty()))
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home_dir().join(".npmrc"));
-        let text = contained_npmrc(&read_limited(&source, 1024 * 1024));
+        let text = match npmrc_copy(&original, &home_dir()) {
+            Ok(text) => text,
+            Err(why) => return refuse(&why),
+        };
         let written = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -252,23 +320,20 @@ pub fn script_env_main(arguments: &[OsString]) -> i32 {
             .open(&out)
             .and_then(|mut file| io::Write::write_all(&mut file, text.as_bytes()));
         if written.is_err() {
-            eprintln!(
-                "BoxCop install-script protection: the npm configuration could not be copied, so the script was not run."
-            );
-            return UNAVAILABLE;
+            return refuse("the npm configuration could not be copied");
         }
-        env.retain(|(name, _)| name != "npm_config_userconfig" && name != "NPM_CONFIG_USERCONFIG");
+        env.retain(|(name, _)| !is_npm_userconfig(name));
         for key in ["npm_config_userconfig", "NPM_CONFIG_USERCONFIG"] {
             env.push((key.into(), out.clone().into_os_string()));
         }
     }
     let error = Command::new(&command[0])
+        .args(inserted)
         .args(&command[1..])
         .env_clear()
         .envs(env)
         .exec();
-    eprintln!("BoxCop install-script protection: the script could not be started ({error}).");
-    UNAVAILABLE
+    refuse(&format!("the script could not be started ({error})"))
 }
 
 pub fn parse_host(value: &str) -> Result<(String, Option<u16>), String> {
@@ -564,10 +629,21 @@ pub fn run(
         }
         allow_writes.push(run_tmp_real);
     }
+    // Other npm configuration files in use (a custom user or global one, the project's
+    // and its parents') are unreadable too, under their own and their resolved names.
+    let original: Vec<(OsString, OsString)> = env
+        .iter()
+        .map(|(name, value)| (name.into(), value.into()))
+        .collect();
+    let run_cwd = opts
+        .cwd
+        .map(PathBuf::from)
+        .or_else(|| std::env::current_dir().ok());
+    let npm_files = npm_config_files(&original, run_cwd.as_deref(), true);
     let profile_path = temp_dir.path().join("profile.sb");
     fs::write(
         &profile_path,
-        run_profile_with_writes(&home, &directory, port, &allow_writes),
+        run_profile_with(&home, &directory, port, &allow_writes, &npm_files),
     )
     .map_err(|e| e.to_string())?;
 
@@ -576,9 +652,18 @@ pub fn run(
     // configuration as empty and would quietly fall back to the public registry, so the
     // command gets a token-free copy of the routing lines instead.
     let npmrc_path = temp_dir.path().join("npmrc");
-    let npmrc = contained_npmrc(&read_limited(&npm_userconfig(&env, &home), 1024 * 1024));
+    let npmrc = match npmrc_copy(&original, &home) {
+        Ok(text) => text,
+        Err(why) => {
+            eprintln!("BoxCop: {why}, so the command was not run.");
+            proxy.shutdown();
+            return Ok(UNAVAILABLE);
+        }
+    };
     fs::write(&npmrc_path, npmrc).map_err(|e| e.to_string())?;
-    env.retain(|name, value| !is_secret_env(name, value));
+    env.retain(|name, value| {
+        !is_secret_env(name, value) && !name.eq_ignore_ascii_case("npm_config_userconfig")
+    });
     let npmrc_value = npmrc_path.to_string_lossy().into_owned();
     for key in ["npm_config_userconfig", "NPM_CONFIG_USERCONFIG"] {
         env.insert(key.to_string(), npmrc_value.clone());

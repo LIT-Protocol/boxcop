@@ -8,7 +8,7 @@ final class CredentialProtectionPolicyTests: XCTestCase {
         for home in ["/Users/alice", "/Volumes/Homes/bob"] {
             for file in [".aws/credentials", ".aws/sso/cache/session.json", ".ssh/id_ed25519",
                          ".config/gcloud/application_default_credentials.json", ".pypirc", ".netrc",
-                         ".ssh/work_github", ".config/gh/hosts.yml", ".kube/config", ".docker/config.json",
+                         ".ssh/work_github", ".ssh/config_work", ".ssh/known_hosts_key", ".config/gh/hosts.yml", ".kube/config", ".docker/config.json",
                          ".git-credentials", ".azure/msal_token_cache.json", ".config/gcloud/credentials.db",
                          ".config/gcloud/legacy_credentials/a@example.com/adc.json",
                          ".gnupg/private-keys-v1.d/ABCDEF.key", ".gnupg/secring.gpg"] {

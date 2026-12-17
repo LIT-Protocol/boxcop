@@ -203,61 +203,144 @@ pub const PACKAGE_HOME_CACHES: &[(&[&str], &str)] = &[
 /// Environment variable names (matched case-insensitively) that are removed before a
 /// contained process starts.
 pub const SECRET_ENV_PATTERN: &str = concat!(
-    "^(NPM_TOKEN|NODE_AUTH_TOKEN|GITHUB_TOKEN|GH_TOKEN|AWS_ACCESS_KEY_ID|",
-    "AWS_SECRET_ACCESS_KEY|AWS_SESSION_TOKEN|SSH_AUTH_SOCK)$",
-    "|(_TOKEN|_SECRET|_API_KEY|_APIKEY|_ACCESS_KEY|_PRIVATE_KEY|_PASSWORD|_PASSWD|_PASS|_AUTH)$",
+    "^(AWS_ACCESS_KEY_ID|SSH_AUTH_SOCK)$",
+    "|(^|_)(TOKEN|API_KEY|APIKEY|ACCESS_KEY|PRIVATE_KEY|PASS|AUTH)$",
     "|SECRET|PASSWORD|PASSWD|CREDENTIAL",
     "|^npm_config_.*(auth|token|password|otp|//)|^npm_config_key$"
 );
 /// npm also exports its registry settings to scripts. One whose URL carries credentials
-/// (a user name and token before the host) is removed by value: `NAME=value` matching
+/// (anything before an `@` in the host part) is removed by value: `NAME=value` matching
 /// this.
-pub const REGISTRY_USERINFO_ENV_PATTERN: &str =
-    "^npm_config_[^=]*registry[^=]*=.*://[^/[:space:]]*@";
+pub const REGISTRY_USERINFO_ENV_PATTERN: &str = "^npm_config_[^=]*registry[^=]*=.*://[^/]*@";
+/// Any other variable whose value is a URL with a user name and a password
+/// (`DATABASE_URL=postgres://user:password@host/db`) is removed as well.
+pub const CREDENTIAL_URL_PATTERN: &str = "^[[:space:]]*[a-z][a-z0-9+.-]*://[^/?#]*:[^/?#]*@";
+/// The proxy variables are set by BoxCop itself and carry only its per-run token.
+pub const PROXY_ENV_PATTERN: &str =
+    "^(https?_proxy|all_proxy|npm_config_proxy|npm_config_https_proxy)$";
 /// Names kept even when they match `SECRET_ENV_PATTERN`: what npm reports about the
 /// package and script being run, which the package itself supplies.
 pub const KEPT_ENV_PATTERN: &str = "^npm_(package|lifecycle)_";
-/// npm configuration lines copied into the token-free user configuration a contained
-/// process sees: registry routing and the script shell, nothing that authenticates.
-pub const NPMRC_KEEP_PATTERN: &str = concat!(
-    "^[[:space:]]*(registry|@[^:=[:space:]]+:registry|script-shell|strict-ssl|cafile|",
-    "replace-registry-host)[[:space:]]*="
-);
-/// Lines whose URL carries credentials (a user name and token before the host) are dropped.
-pub const NPMRC_USERINFO_PATTERN: &str = "://[^/[:space:]]*@";
 
 static SECRET_ENV_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(&format!("(?i){SECRET_ENV_PATTERN}")).unwrap());
 static KEPT_ENV_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(&format!("(?i){KEPT_ENV_PATTERN}")).unwrap());
-static NPMRC_KEEP_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(NPMRC_KEEP_PATTERN).unwrap());
-static NPMRC_USERINFO_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(NPMRC_USERINFO_PATTERN).unwrap());
 static REGISTRY_USERINFO_ENV_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(&format!("(?is){REGISTRY_USERINFO_ENV_PATTERN}")).unwrap());
+static CREDENTIAL_URL_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(&format!("(?i){CREDENTIAL_URL_PATTERN}")).unwrap());
+static PROXY_ENV_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(&format!("(?i){PROXY_ENV_PATTERN}")).unwrap());
+static NPMRC_SCOPED_REGISTRY_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^@[^:=\s]+:registry$").unwrap());
+static URL_USERINFO_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new("://[^/]*@").unwrap());
 
 /// Whether an environment variable is removed before a contained process starts.
 pub fn is_secret_env_name(name: &str) -> bool {
     SECRET_ENV_RE.is_match(name) && !KEPT_ENV_RE.is_match(name)
 }
 
-/// Whether an environment variable is removed before a contained process starts, by its
-/// name or because it is an npm registry setting whose URL carries credentials.
+/// Whether an environment variable is removed before a contained process starts: by its
+/// name, because it is an npm registry setting whose URL carries credentials, or because
+/// its value is a URL with a user name and password.
 pub fn is_secret_env(name: &str, value: &str) -> bool {
-    is_secret_env_name(name) || REGISTRY_USERINFO_ENV_RE.is_match(&format!("{name}={value}"))
+    is_secret_env_name(name)
+        || REGISTRY_USERINFO_ENV_RE.is_match(&format!("{name}={value}"))
+        || (CREDENTIAL_URL_RE.is_match(value)
+            && !PROXY_ENV_RE.is_match(name)
+            && !KEPT_ENV_RE.is_match(name))
 }
 
 /// The npm user configuration a contained process gets in place of the real one: only
-/// the lines that route registries and scripts, without credentials.
+/// the settings that route registries and scripts, written out again as `key=value`.
+/// Nothing that authenticates is kept: a registry value with anything before an `@` in
+/// its host part, with white space, or filled in from the environment (`${NAME}`) is
+/// dropped. Records end at a carriage return as well as a line feed, as npm reads them.
 pub fn contained_npmrc(text: &str) -> String {
     let mut out = String::new();
-    for line in text.lines() {
-        if NPMRC_KEEP_RE.is_match(line) && !NPMRC_USERINFO_RE.is_match(line) {
-            out.push_str(line);
-            out.push('\n');
+    for line in text.split(['\n', '\r']) {
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let (key, value) = (key.trim(), value.trim());
+        let bare = value.trim_matches(['"', '\'']);
+        if bare.is_empty() || bare.contains("${") || bare.chars().any(char::is_control) {
+            continue;
+        }
+        let keep = match key {
+            "strict-ssl" => matches!(bare, "true" | "false"),
+            "script-shell" | "cafile" => !bare.contains([';', '#']),
+            "registry" | "replace-registry-host" => registry_value(bare),
+            _ => NPMRC_SCOPED_REGISTRY_RE.is_match(key) && registry_value(bare),
+        };
+        if keep {
+            let _ = writeln!(out, "{key}={value}");
         }
     }
     out
+}
+
+fn registry_value(value: &str) -> bool {
+    !value.chars().any(char::is_whitespace)
+        && !value.contains([';', '#', '\\'])
+        && !URL_USERINFO_RE.is_match(value)
+}
+
+/// How many `NPM_CONFIG_<n>` parameters the install-script profile takes.
+pub const NPM_CONFIG_PARAMS: usize = 12;
+
+/// The npm configuration files a contained process could read tokens from, other than
+/// `~/.npmrc` (always denied): the user and global configuration the environment names
+/// (npm reads those names in any letter case), the global configuration under npm's
+/// prefix and the installing project's `.npmrc`. With `walk_up`, also `.npmrc` in the
+/// working folder and every folder above it. Each is listed under its own name and under
+/// the name of the file it resolves to, because the sandbox matches resolved paths.
+pub fn npm_config_files(
+    env: &[(std::ffi::OsString, std::ffi::OsString)],
+    cwd: Option<&Path>,
+    walk_up: bool,
+) -> Vec<PathBuf> {
+    let mut named: Vec<PathBuf> = Vec::new();
+    for (name, value) in env {
+        let Some(name) = name.to_str().map(str::to_ascii_lowercase) else {
+            continue;
+        };
+        if value.is_empty() {
+            continue;
+        }
+        let value = Path::new(value);
+        match name.as_str() {
+            "npm_config_userconfig" | "npm_config_globalconfig" => named.push(value.into()),
+            "npm_config_prefix" | "npm_config_global_prefix" => {
+                named.push(value.join("etc/npmrc"));
+            }
+            "npm_config_local_prefix" | "init_cwd" => named.push(value.join(".npmrc")),
+            _ => {}
+        }
+    }
+    if let (true, Some(cwd)) = (walk_up, cwd) {
+        named.extend(cwd.ancestors().map(|dir| dir.join(".npmrc")));
+    }
+    let mut files: Vec<PathBuf> = Vec::new();
+    for path in named {
+        let path = match cwd {
+            Some(cwd) if path.is_relative() => cwd.join(path),
+            _ => path,
+        };
+        if !path.is_absolute() {
+            continue;
+        }
+        let resolved = fs::canonicalize(&path)
+            .ok()
+            .or_else(|| resolve_existing_or_ancestor(&path));
+        for candidate in std::iter::once(path).chain(resolved) {
+            if !files.contains(&candidate) {
+                files.push(candidate);
+            }
+        }
+    }
+    files
 }
 
 pub fn package_default_hosts(package: &str) -> &'static [&'static str] {
@@ -582,7 +665,7 @@ fn home_cache_cases() -> String {
         let pattern: Vec<String> = names.iter().map(|n| sh_quote(n)).collect();
         let _ = writeln!(
             text,
-            "    {}) pkg_cache=$(safe_dir \"$home_real\"/{} 2>/dev/null) || pkg_cache='';;",
+            "    {}) pkg_want=\"$home_real\"/{};;",
             pattern.join("|"),
             sh_quote(folder)
         );
@@ -622,8 +705,6 @@ case \"$npm_lifecycle_event\" in\n\
 esac\n\
 [ -n \"$contain\" ] || exec /bin/sh \"$@\"\n\
 fail() {{ echo \"BoxCop install-script protection: $1, so the script was not run.\" >&2; exit 1; }}\n\
-bc_nl='\n\
-'\n\
 # The engine removes secrets from the environment before the script starts.\n\
 [ -f \"$E\" ] && [ -x \"$E\" ] || fail 'BoxCop is missing or was moved (open BoxCop again, or turn the protection off)'\n\
 # A sandbox cannot be nested. Inside an agent's own sandbox (or one of ours), that\n\
@@ -693,12 +774,17 @@ case \"$pkg_dir\" in\n\
 esac\n\
 # A few packages download a large binary into a cache folder of their own in the home\n\
 # folder. Only that package gets its own folder, and only when it runs from node_modules.\n\
+# The folder must be that very folder: if any part of it is a link to somewhere else,\n\
+# before or after it is created, the package gets no extra access.\n\
 pkg_cache=''\n\
+pkg_want=''\n\
 if [ -n \"$home_real\" ] && [ -n \"$pkg_dir\" ]; then\n\
   case \"$npm_package_name\" in\n\
 {home_caches}  esac\n\
-  case \"$pkg_cache/\" in */node_modules/*|*/.git/*) pkg_cache='';; esac\n\
-  [ -z \"$pkg_cache\" ] || /bin/mkdir -p -- \"$pkg_cache\" 2>/dev/null || pkg_cache=''\n\
+  if [ -n \"$pkg_want\" ] && [ \"$(safe_dir \"$pkg_want\" 2>/dev/null)\" = \"$pkg_want\" ]; then\n\
+    /bin/mkdir -p -- \"$pkg_want\" 2>/dev/null\n\
+    if [ -d \"$pkg_want\" ] && [ \"$(safe_dir \"$pkg_want\" 2>/dev/null)\" = \"$pkg_want\" ]; then pkg_cache=$pkg_want; fi\n\
+  fi\n\
 fi\n\
 base_tmp=\"${{TMPDIR:-$(/usr/bin/getconf DARWIN_USER_TEMP_DIR 2>/dev/null)}}\"\n\
 base_tmp=\"${{base_tmp:-/tmp}}\"\n\
@@ -780,16 +866,10 @@ fi\n\
 # npm would treat it as empty and fall back to the public registry, so nested npm gets\n\
 # a copy of its routing lines only, written by the engine below.\n\
 [ -n \"$tmp_dir\" ] || fail 'a temporary folder could not be created'\n\
-# The installing project's npm configuration can hold tokens too. It may be a link;\n\
-# the sandbox matches the file it names. A name may end in a newline, which command\n\
-# substitution would drop.\n\
-bc_proj=${{npm_config_local_prefix:-${{INIT_CWD:-}}}}\n\
-if bc_q=$(CDPATH= cd -P -- \"${{bc_proj:-/}}\" 2>/dev/null && pwd -P && echo x); then bc_q=${{bc_q%x}}; bc_proj=${{bc_q%\"$bc_nl\"}}; else bc_proj=/var/empty; fi\n\
-bc_real=$(/bin/realpath -q -- \"$bc_proj/.npmrc\" 2>/dev/null && echo x)\n\
-bc_real=${{bc_real%x}}; bc_real=${{bc_real%\"$bc_nl\"}}\n\
-case \"$bc_real\" in /?*) ;; *) bc_real=$bc_proj/.npmrc;; esac\n\
+# Other npm configuration files can hold tokens too (the installing project's, a\n\
+# custom user or global one). The engine finds them and passes them to the sandbox.\n\
 [ -n \"$sig_rc\" ] && exit \"$sig_rc\"\n\
-\"$E\" --script-env --npmrc-out \"$tmp_dir/boxcop-npmrc\" -- {SANDBOX} -D \"PROXY_PORT=$proxy_port\" -D \"PACKAGE_DIR=$pkg_dir\" -D \"CACHE_DIR=$cache_dir\" -D \"TMP_DIR=$tmp_dir\" -D \"PACKAGE_CACHE_DIR=$pkg_cache\" -D \"PROJECT_NPMRC=$bc_proj/.npmrc\" -D \"PROJECT_NPMRC_REAL=$bc_real\" -f \"$D/profile.sb\" /bin/sh \"$@\" &\n\
+\"$E\" --script-env --npmrc-out \"$tmp_dir/boxcop-npmrc\" --npm-config-params -- {SANDBOX} -D \"PROXY_PORT=$proxy_port\" -D \"PACKAGE_DIR=$pkg_dir\" -D \"CACHE_DIR=$cache_dir\" -D \"TMP_DIR=$tmp_dir\" -D \"PACKAGE_CACHE_DIR=$pkg_cache\" -f \"$D/profile.sb\" /bin/sh \"$@\" &\n\
 child=$!\n\
 while :; do\n\
   wait \"$child\"\n\
@@ -861,10 +941,11 @@ pub fn profile(home: &Path, directory: &Path, _port: u16, registry_port: u16) ->
         }
     }
     lines.push(")".to_string());
-    // Credentials are unreadable. The wrapper supplies the installing project's
-    // `.npmrc` and the file it names when it is a link.
+    // Credentials are unreadable. The engine supplies the other npm configuration
+    // files in use (see `npm_config_files`).
     lines.push(read_denials(&home_real));
-    for param in ["PROJECT_NPMRC", "PROJECT_NPMRC_REAL"] {
+    for index in 0..NPM_CONFIG_PARAMS {
+        let param = format!("NPM_CONFIG_{index}");
         lines.push(format!(
             "(if (and (param \"{param}\") (not (string=? (param \"{param}\") \"\"))) (deny file-read* (literal (param \"{param}\"))))"
         ));

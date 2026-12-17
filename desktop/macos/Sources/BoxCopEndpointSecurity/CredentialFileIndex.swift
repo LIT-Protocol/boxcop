@@ -32,6 +32,7 @@ enum CredentialFileIndex {
         var snapshot = Snapshot()
         for home in homes {
             var names = Array(CredentialProtectionPolicy.files.keys)
+            names += CredentialProtectionPolicy.conventionalSSHKeys.map { ".ssh/" + $0 }
             // Every entry is put through the same policy as ES events below, so the index
             // never protects a file the path rules would allow at its canonical path.
             for (folder, depth) in [(".ssh", 1), (".aws/sso/cache", 1), (".gnupg/private-keys-v1.d", 1),

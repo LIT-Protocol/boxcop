@@ -61,8 +61,14 @@ listed, `listed.example` and `cdn.listed.example` are blocked, but
 DNS labels, never by substring), and a bare top-level domain is never looked up.
 The blocked event records the listed entry that matched. Before December 2026
 only exact hostnames matched, so subdomains of listed domains passed. A listed
-domain that hosts many unrelated tenants blocks all of them; in the December 2026
-snapshot the only such shared-hosting domain spotted was `glitch.me`. There are
+entry that is itself a public suffix (the registry part of the Public Suffix
+List, for example `firm.in`) matches only that exact name, because the names
+under it belong to unrelated owners; the refresh records these in the
+manifest's `exactOnly` (`5g.in`, `6g.in` and `firm.in` in the December 2026
+snapshot). Hosting platforms from the list's private section are not treated
+this way: a listed domain that hosts many unrelated tenants blocks all of them;
+in the December 2026 snapshot the only such shared-hosting domain spotted was
+`glitch.me`. There are
 no shared-IP or "strange-looking name" rules. Punycode labels work; raw Unicode,
 malformed names and IP literals are not domain matches. No reverse DNS is used.
 Direct-IP flows, missing/spoofed hostname metadata, proxies/VPN tunnels, encrypted DNS,

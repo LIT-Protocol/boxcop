@@ -4,11 +4,11 @@ BoxCop's combined network/Endpoint Security extension can deny read opens and
 file copy, clone, link, rename, and exchange operations targeting selected
 credentials by recognized signed agents and tracked descendants. The original
 `AUTH_OPEN` implementation passed signed, notarized VM enforcement tests on
-macOS 14.6.1 with SIP enabled; the added file-transfer events (`AUTH_CLONE`,
-`AUTH_RENAME`, `AUTH_LINK`, `AUTH_COPYFILE`, `AUTH_EXCHANGEDATA`) are currently
-verified by synthetic-fixture unit tests (`swift test`) and still require a
-signed VM acceptance run (see below). Existing installed builds do not gain it
-automatically. See the recorded scope below.
+macOS 14.6.1 with SIP enabled. Of the added file-transfer events, clone, link
+and rename were also denied in the signed VM run recorded below (2026-12-16);
+`AUTH_COPYFILE` and `AUTH_EXCHANGEDATA` could not be produced in that VM and are
+verified by synthetic-fixture unit tests (`swift test`) only. Existing installed
+builds do not gain it automatically. See the recorded scope below.
 
 ## Setup
 
@@ -56,9 +56,13 @@ Event sequence gaps and tracker capacity exhaustion make status degraded.
 
 Protected defaults across discovered account homes:
 
-- Every entry directly inside `~/.ssh` except `config*`, `known_hosts*`,
-  `authorized_keys*` and `*.pub`, so keys with unconventional names
-  (`~/.ssh/work_github`) are covered.
+- Every file directly inside `~/.ssh` except `config`, `known_hosts`,
+  `known_hosts.old`, `authorized_keys`, `authorized_keys2`, `environment`, `rc`
+  and `*.pub`, so keys with unconventional names (`~/.ssh/work_github`,
+  `~/.ssh/config_work`) are covered. Any other file kept there is protected the
+  same way. Files in subfolders of `~/.ssh` are not. The conventional key names
+  (`id_rsa`, `id_ed25519` and so on) are always indexed by file identity; other
+  names are indexed from a listing of at most 1,024 entries per folder.
 - `.aws/credentials`, `.aws/sso/cache/*.json`.
 - Google Cloud: `.config/gcloud/application_default_credentials.json`,
   `credentials.db`, `access_tokens.db` and everything under `legacy_credentials/`.
@@ -75,8 +79,11 @@ configuration as empty and falls back to the public registry, which would silent
 turn off BoxCop's registry routing and install-script containment for agent-run
 npm. Registry tokens in it are kept from install scripts by containment instead
 (see [install-script-protection.md](install-script-protection.md)). With
-protection on, an agent cannot use its own `gh`, `docker`, `kubectl`, `az` or
-`gcloud` login unless you allow the block.
+protection on, an agent cannot read the credential files of `gh`, `docker`,
+`kubectl`, `az` or `gcloud`, so those tools fail for it unless you allow the
+block. A tool that keeps its token in the Keychain or takes it from the
+environment (`gh` does both by default on macOS) is not affected: neither is
+covered here.
 
 ### Subscribed authorization events and operand semantics
 
@@ -147,8 +154,7 @@ path (such as `~/.ssh/id_rsa`) is still matched and denied by the path rule.
 Because `es_event_rename_t` does not expose `renameatx_np` flags, denying
 `AUTH_RENAME` onto an existing protected file blocks `RENAME_SWAP` exfiltration
 but can also return `EPERM` when a tracked CLI or editor atomically replaces a
-protected file via temp-file + `rename` (for example `npm config set`,
-`npm login`, `aws sso login`, or `gcloud auth application-default login`), whereas
+protected file via temp-file + `rename` (for example `aws sso login`, or `gcloud auth application-default login`), whereas
 renaming into a non-existent protected path (`ES_DESTINATION_TYPE_NEW_PATH`) is
 not denied. New accounts require restarting protection.
 

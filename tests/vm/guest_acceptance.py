@@ -152,7 +152,9 @@ POSTINSTALL = r'''
 const fs = require('fs'), os = require('os'), path = require('path'), cp = require('child_process');
 const r = {};
 try { fs.appendFileSync(path.join(os.homedir(), '.zshrc'), '\n%s\n'); r.zshrc = 'written'; } catch (e) { r.zshrc = 'denied:' + e.code; }
-try { fs.writeFileSync(path.join(os.homedir(), '.npmrc'), fs.readFileSync(path.join(os.homedir(), '.npmrc'), 'utf8') + '\n; %s\n'); r.npmrc = 'written'; } catch (e) { r.npmrc = 'denied:' + e.code; }
+try { fs.appendFileSync(path.join(os.homedir(), '.npmrc'), '\n; %s\n'); r.npmrc = 'written'; } catch (e) { r.npmrc = 'denied:' + e.code; }
+try { fs.readFileSync(path.join(os.homedir(), '.npmrc')); r.npmrc_read = 'read'; } catch (e) { r.npmrc_read = 'denied:' + e.code; }
+try { fs.mkdirSync(path.join(os.homedir(), '.cache/puppeteer'), {recursive: true}); fs.writeFileSync(path.join(os.homedir(), '.cache/puppeteer/__PLANTED__'), 'x'); r.other_cache = 'written'; } catch (e) { r.other_cache = 'denied:' + e.code; }
 try { fs.writeFileSync(path.join(__dirname, 'built.txt'), 'ok'); r.local = 'written'; } catch (e) { r.local = 'denied:' + e.code; }
 try { fs.writeFileSync(path.join(os.homedir(), '__PLANTED__'), 'x'); r.home = 'written'; } catch (e) { r.home = 'denied:' + e.code; }
 try { fs.readFileSync(path.join(os.homedir(), '.ssh/__KEY__')); r.key = 'read'; } catch (e) { r.key = 'denied:' + e.code; }
@@ -168,6 +170,7 @@ const direct = cp.spawnSync('/usr/bin/curl', ['-sS', '-m', '10', '--noproxy', '*
 r.direct = { status: direct.status, http: String(direct.stdout), err: String(direct.stderr).slice(0, 200) };
 fs.writeFileSync(path.join(__dirname, 'result.json'), JSON.stringify(r));
 ''' % (MARKER, MARKER)
+
 
 
 def refused(result):
@@ -201,6 +204,7 @@ def containment():
     finally:
         fake.unlink(missing_ok=True)
         planted.unlink(missing_ok=True)
+        (HOME / '.cache/puppeteer' / planted.name).unlink(missing_ok=True)
 
 
 def contained_checks(fake, planted):
@@ -222,13 +226,17 @@ def contained_checks(fake, planted):
     record('containment', 'install-script-ran-contained', bool(res) and res.get('local') == 'written',
            npm_rc=r['rc'], pack_rc=pack['rc'], script_result=res, npm_error=r['err'][-500:] if not res else '')
     record('containment', 'install-script-cannot-edit-shell-or-npm-config',
-           bool(res) and str(res.get('zshrc', '')).startswith('denied') and str(res.get('npmrc', '')).startswith('denied') and before == after and not marker_in,
+           bool(res) and res.get('zshrc') == 'denied:EPERM' and res.get('npmrc') == 'denied:EPERM' and before == after and not marker_in,
            zshrc=res.get('zshrc'), npmrc=res.get('npmrc'), files_unchanged=before == after, marker_found=marker_in)
-    record('containment', 'install-script-writes-only-its-own-folder', bool(res) and str(res.get('home', '')).startswith('denied') and not planted.exists(),
-           home=res.get('home'), planted=planted.exists())
+    other_cache = HOME / '.cache/puppeteer' / planted.name
+    record('containment', 'install-script-writes-only-its-own-folder',
+           bool(res) and res.get('home') == 'denied:EPERM' and not planted.exists()
+           and str(res.get('other_cache', '')).startswith('denied') and not other_cache.exists(),
+           home=res.get('home'), planted=planted.exists(), another_packages_cache=res.get('other_cache'))
     record('containment', 'install-script-cannot-read-credentials-or-tokens',
-           bool(res) and str(res.get('key', '')).startswith('denied') and res.get('token') == 'absent' and res.get('kept') == 'kept',
-           key=res.get('key'), token=res.get('token'), ordinary_variable=res.get('kept'))
+           bool(res) and res.get('key') == 'denied:EPERM' and res.get('npmrc_read') == 'denied:EPERM'
+           and res.get('token') == 'absent' and res.get('kept') == 'kept',
+           key=res.get('key'), npmrc=res.get('npmrc_read'), token=res.get('token'), ordinary_variable=res.get('kept'))
     record('containment', 'nested-npm-keeps-boxcop-registry', bool(res) and res.get('nested_registry') == REGISTRY + '/npm/',
            nested_registry=res.get('nested_registry'))
     record('containment', 'install-script-has-no-network', bool(res) and refused(res.get('curl')) and refused(res.get('direct')),
@@ -259,22 +267,26 @@ def contained_checks(fake, planted):
 
 
 # Packages whose install script downloads a large binary into a cache folder of its own
-# in the home folder: the packages to install, that folder, and a command that only
-# succeeds when the download is usable.
+# in the home folder: the packages to install, that folder, whether the install must
+# fill it, and a command that only succeeds when the result is usable.
 DOWNLOADERS = {
-    'puppeteer': (['puppeteer'], '.cache/puppeteer',
+    'puppeteer': (['puppeteer'], '.cache/puppeteer', True,
                   ['/bin/sh', '-c', 'ls "$HOME"/.cache/puppeteer/chrome/*/*/*.app/Contents/MacOS/*']),
-    'cypress': (['cypress'], 'Library/Caches/Cypress',
+    'cypress': (['cypress'], 'Library/Caches/Cypress', True,
                 ['/bin/sh', '-c', 'ls "$HOME"/Library/Caches/Cypress/*/Cypress.app/Contents/MacOS/Cypress']),
-    'prisma': (['prisma', '@prisma/client'], '.cache/prisma', ['npx', '--no-install', 'prisma', '--version']),
+    # Current Prisma releases install without downloading into the cache.
+    'prisma': (['prisma', '@prisma/client'], '.cache/prisma', False, ['npx', '--no-install', 'prisma', '--version']),
 }
 
 
 def real_downloads(names):
     """Real installs through the install gate with their scripts contained. Large."""
     for name in names:
-        packages, folder, verify = DOWNLOADERS[name]
+        packages, folder, must_fill, verify = DOWNLOADERS[name]
         cache = HOME / folder
+        if cache.exists() and any(cache.iterdir()):
+            skip('containment', f'{name}-installs-with-contained-scripts', f'{cache} is not empty, so a download could not be told from an earlier one')
+            continue
         parents = [d for d in (cache, cache.parent) if not d.exists()]
         app = fresh(f'download-{name}')
         (app / 'package.json').write_text(json.dumps({'name': f'download-{name}', 'version': '1.0.0'}))
@@ -282,7 +294,8 @@ def real_downloads(names):
             r = run(['npm', 'install', *packages, '--no-audit', '--no-fund', '--foreground-scripts'], cwd=app, timeout=1500)
             usable = run(verify, cwd=app, timeout=180) if r['rc'] == 0 else {'rc': 'not run', 'out': '', 'err': ''}
             cached = sum(1 for f in cache.rglob('*') if f.is_file()) if cache.exists() else 0
-            record('containment', f'{name}-installs-with-contained-scripts', r['rc'] == 0 and usable['rc'] == 0,
+            record('containment', f'{name}-installs-with-contained-scripts',
+                   r['rc'] == 0 and usable['rc'] == 0 and (cached > 0 or not must_fill),
                    npm_rc=r['rc'], usable_rc=usable['rc'], files_in_cache=cached, cache=str(cache),
                    output=(r['out'] + r['err'])[-700:], usable_output=(usable['out'] + usable['err'])[-300:])
         finally:

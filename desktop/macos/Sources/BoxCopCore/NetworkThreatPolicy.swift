@@ -30,15 +30,18 @@ public struct NetworkThreatStatus: Codable, Sendable {
 /// together with all of its subdomains. A hostname therefore matches when it, or any parent
 /// domain of at least two labels, is listed. Matching is by whole DNS labels, so a listed
 /// `listed.example` blocks `cdn.listed.example` but not `notlisted.example`, and a bare
-/// top-level domain is never looked up. User rules (NetworkUserRulePolicy) keep their own
+/// top-level domain is never looked up. A listed entry that is a public suffix (`firm.in`:
+/// names under it belong to unrelated owners) is named in the manifest's `exactOnly` and
+/// matches only itself. User rules (NetworkUserRulePolicy) keep their own
 /// exact / `*.` semantics.
 public struct NetworkThreatPolicy: Sendable {
     public static let testHostname = "malware-test.boxcop.test"
     public let domains: Set<String>
+    public let exactOnly: Set<String>
     public let source: String
     public let revision: String
     public let publishedAt: String
-    public init(text: String, source: String, revision: String, publishedAt: String) throws {
+    public init(text: String, source: String, revision: String, publishedAt: String, exactOnly: [String] = []) throws {
         guard text.utf8.count <= 8 * 1024 * 1024 else { throw CocoaError(.fileReadCorruptFile) }
         var domains = Set<String>()
         for raw in text.split(whereSeparator: \.isNewline) {
@@ -48,7 +51,7 @@ public struct NetworkThreatPolicy: Sendable {
             domains.insert(domain)
         }
         guard !domains.isEmpty, domains.count <= 500_000 else { throw CocoaError(.fileReadCorruptFile) }
-        self.domains = domains; self.source = source; self.revision = revision; self.publishedAt = publishedAt
+        self.domains = domains; self.exactOnly = Set(exactOnly.map { $0.lowercased() }); self.source = source; self.revision = revision; self.publishedAt = publishedAt
     }
     public static func normalize(_ value: String?) -> String? {
         guard var host = value, host.utf8.count <= 254, host.utf8.allSatisfy({ $0 < 128 }) else { return nil }
@@ -87,7 +90,9 @@ public struct NetworkThreatPolicy: Sendable {
         var candidate = Substring(host)
         while true {
             guard let dot = candidate.firstIndex(of: ".") else { return nil }
-            if domains.contains(String(candidate)) { return String(candidate) }
+            if domains.contains(String(candidate)), candidate.count == host.count || !exactOnly.contains(String(candidate)) {
+                return String(candidate)
+            }
             candidate = candidate[candidate.index(after: dot)...]
         }
     }

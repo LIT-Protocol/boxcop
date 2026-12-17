@@ -39,17 +39,24 @@ public struct CredentialProtectionPolicy {
         (".gnupg/private-keys-v1.d", "GnuPG private key"),
         (".config/gcloud/legacy_credentials", "Google Cloud credentials"),
     ]
-    /// Entries directly inside `~/.ssh` that are not private keys.
-    private static let sshPublicPrefixes = ["config", "known_hosts", "authorized_keys"]
+    /// Entries directly inside `~/.ssh` that are not private keys. Exact names: a key
+    /// called `config_work` is still a key.
+    private static let sshPublicNames: Set<String> = [
+        "config", "known_hosts", "known_hosts.old", "authorized_keys", "authorized_keys2", "environment", "rc",
+    ]
+    /// Conventional private key names, indexed by inode even when `~/.ssh` is too large
+    /// to enumerate.
+    public static let conventionalSSHKeys = ["id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", "id_ecdsa_sk", "id_ed25519_sk"]
 
-    /// Any entry directly inside `~/.ssh` is treated as a private key unless it is a
-    /// configuration, host list, authorized-keys file or a `.pub` file, so keys with
-    /// unconventional names (`~/.ssh/work_github`) are covered.
+    /// Any file directly inside `~/.ssh` is treated as a private key unless it is the
+    /// configuration, a host list, an authorized-keys file or a `.pub` file, so keys with
+    /// unconventional names (`~/.ssh/work_github`) are covered. Other files kept there
+    /// are protected too; files in subfolders of `~/.ssh` are not.
     static func isSSHPrivateKey(_ relative: String) -> Bool {
         guard relative.hasPrefix(".ssh/") else { return false }
-        let name = relative.dropFirst(".ssh/".count)
+        let name = String(relative.dropFirst(".ssh/".count))
         guard !name.isEmpty, !name.contains("/"), !name.hasSuffix(".pub") else { return false }
-        return !sshPublicPrefixes.contains(where: { name.hasPrefix($0) })
+        return !sshPublicNames.contains(name)
     }
 
     /// Strict ancestor directories inside a user's home that contain protected

@@ -20,6 +20,7 @@ final class NetworkThreatProtection: @unchecked Sendable {
         let publishedAt: String
         let sha256: String
         let count: Int
+        let exactOnly: [String]?
     }
 
     init() {
@@ -30,7 +31,8 @@ final class NetworkThreatProtection: @unchecked Sendable {
             guard data.count <= 8 * 1024 * 1024,
                   SHA256.hash(data: data).map({ String(format: "%02x", $0) }).joined() == manifest.sha256,
                   let text = String(data: data, encoding: .utf8) else { throw CocoaError(.fileReadCorruptFile) }
-            let loaded = try NetworkThreatPolicy(text: text, source: manifest.source, revision: manifest.revision, publishedAt: manifest.publishedAt)
+            let loaded = try NetworkThreatPolicy(text: text, source: manifest.source, revision: manifest.revision, publishedAt: manifest.publishedAt,
+                                                 exactOnly: manifest.exactOnly ?? [])
             guard loaded.domains.count == manifest.count else { throw CocoaError(.fileReadCorruptFile) }
             policy = loaded
             loadError = nil

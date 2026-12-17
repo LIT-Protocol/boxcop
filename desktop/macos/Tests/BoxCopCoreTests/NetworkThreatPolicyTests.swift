@@ -16,6 +16,14 @@ final class NetworkThreatPolicyTests: XCTestCase {
         }
         XCTAssertNotNil(p.match(urlHost: "xn--bcher-kva.example", remoteHostname: nil, enabled: true))
     }
+    func testListedPublicSuffixMatchesOnlyItself() throws {
+        let p = try NetworkThreatPolicy(text: "firm.in\nbad.firm.in\nevil.example\n", source: "Synthetic fixture", revision: "test-v1",
+                                        publishedAt: "2026-11-02T00:00:00Z", exactOnly: ["Firm.IN"])
+        XCTAssertEqual(p.match(urlHost: "firm.in", remoteHostname: nil, enabled: true)?.rule, "firm.in")
+        XCTAssertNil(p.match(urlHost: "honest.firm.in", remoteHostname: nil, enabled: true))
+        XCTAssertEqual(p.match(urlHost: "cdn.bad.firm.in", remoteHostname: nil, enabled: true)?.rule, "bad.firm.in")
+        XCTAssertEqual(p.match(urlHost: "cdn.evil.example", remoteHostname: nil, enabled: true)?.rule, "evil.example")
+    }
     func testListedDomainCoversSubdomainsAndReportsTheListedParent() throws {
         let p = try policy()
         for host in ["cdn.evil.example", "a.b.c.EVIL.example.", "www.xn--bcher-kva.example"] {

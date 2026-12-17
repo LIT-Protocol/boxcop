@@ -6,6 +6,11 @@
   "sourceURL": "https://raw.githubusercontent.com/hagezi/dns-blocklists/33f5659229d3dd99056d002a3d51587d200e07e5/wildcard/tif.mini-onlydomains.txt",
   "sha256": "0e6e167c072eebeb80c098a7cf8ea294aa362028185a9b2025316e4660f0013a",
   "license": "GPL-3.0",
-  "matching": "listed domain and its subdomains, at DNS label boundaries",
-  "count": 125923
+  "matching": "listed domain and its subdomains, at DNS label boundaries; an entry in exactOnly (a public suffix) matches only itself",
+  "count": 125923,
+  "exactOnly": [
+    "5g.in",
+    "6g.in",
+    "firm.in"
+  ]
 }

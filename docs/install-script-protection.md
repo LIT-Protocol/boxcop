@@ -48,24 +48,39 @@ interception, so it also works in a limited-development build.
    **Credentials and tokens.** The same profile denies reads of `~/.ssh`,
    `~/.aws`, `~/.gnupg`, `~/.config/gcloud`, `~/.azure`, `~/.kube`,
    `~/.config/gh`, `~/Library/Keychains`, `~/.netrc`, `~/.git-credentials`,
-   `~/.pypirc`, `~/.docker/config.json`, `~/.npmrc` and the installing project's
-   `.npmrc` (under its own name and, when it is a link, the name of the file it
-   points to). `boxcop-engine --contain` denies the same home locations.
+   `~/.pypirc`, `~/.docker/config.json` and `~/.npmrc`, and the other npm
+   configuration files in use: the installing project's `.npmrc`, a user or
+   global configuration named by `npm_config_userconfig` or
+   `npm_config_globalconfig` (in any letter case, as npm reads them) and
+   `etc/npmrc` under npm's prefix. Each is denied under its own name and, when
+   it is a link, the name of the file it points to. `boxcop-engine --contain`
+   denies the same home locations and configuration files, and `.npmrc` in the
+   working folder and every folder above it. Not covered: a hard link to one of
+   these files under another name, and key or certificate files a configuration
+   points to.
 
    npm treats an unreadable user configuration as empty and would fall back to
    the public registry, so BoxCop writes a copy into the per-run temporary
-   directory that keeps only `registry`, scoped `@scope:registry`,
-   `script-shell`, `strict-ssl`, `cafile` and `replace-registry-host` lines
-   (dropping any whose URL carries a user name or password) and points
-   `npm_config_userconfig` at it.
+   directory that keeps only the `registry`, scoped `@scope:registry`,
+   `script-shell`, `strict-ssl`, `cafile` and `replace-registry-host` settings
+   and points `npm_config_userconfig` at it. Each setting is read the way npm
+   reads it (a record ends at a carriage return as well as a line feed) and
+   written out again. A registry value is dropped if it has anything before an
+   `@` in its host part, contains white space, or is filled in from the
+   environment (`${NAME}`). If the configuration cannot be read in full (it is
+   larger than 1 MiB, or reading fails), the script is not run, because a
+   partial copy could lose the registry routing.
 
    Before the sandbox starts, BoxCop removes `NPM_TOKEN`,
    `NODE_AUTH_TOKEN`, `GITHUB_TOKEN`, `GH_TOKEN`, the AWS key variables,
-   `SSH_AUTH_SOCK`, npm authentication settings and any variable whose name ends
-   in `_TOKEN`, `_SECRET`, `_API_KEY`, `_PASSWORD` (and similar) or contains
-   `SECRET`, `PASSWORD` or `CREDENTIAL` (`SECRET_ENV_PATTERN`), plus any npm
-   registry setting whose URL carries a user name or password. npm's own
-   `npm_package_*` and `npm_lifecycle_*` variables are kept.
+   `SSH_AUTH_SOCK`, npm authentication settings and any variable whose name is,
+   or ends in, `TOKEN`, `API_KEY`, `ACCESS_KEY`, `PRIVATE_KEY`, `PASS` or `AUTH`
+   or contains `SECRET`, `PASSWORD` or `CREDENTIAL` (`SECRET_ENV_PATTERN`). It
+   also removes, by value, any npm registry setting whose URL has something
+   before an `@` in its host part and any other variable whose value is a URL
+   with a user name and password (`DATABASE_URL=postgres://user:password@host/db`).
+   npm's own `npm_package_*` and `npm_lifecycle_*` variables are kept. A secret
+   under a name and in a form none of these rules recognise is not removed.
 
    The wrapper does none of this filtering in shell. It starts the script
    through BoxCop's engine (`boxcop-engine --script-env`), which reads the
@@ -193,7 +208,10 @@ folder; remove the marked block from `~/.npmrc` to stop using it.
     `~/Library/Caches/electron`. The rest of `~/.cache` and `~/Library/Caches`
     stays unwritable. A cache folder moved with `PUPPETEER_CACHE_DIR`,
     `CYPRESS_CACHE_FOLDER` or similar gets no extra access; place it inside the
-    npm cache. The package name is the one in the package's own `package.json`,
+    npm cache. The folder must be that very folder: if any part of its path is
+    a link to somewhere else (a `~/.cache` kept on another volume, a cache
+    folder linked into a project), the package gets no extra access. The
+    package name is the one in the package's own `package.json`,
     so a package installed from a URL or Git under one of these names gets the
     same folder (as it already gets that package's download hosts).
   - *Native packages and other caches:* `node-gyp` defaults its `devdir`

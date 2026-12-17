@@ -3,7 +3,7 @@
 
 Resolves the newest upstream commit of the list, downloads the list and LICENSE at
 that exact revision, validates them with the same host rules the Swift runtime
-uses, and rewrites desktop/macos/Resources/ThreatDomains. Run locally to commit a
+uses, records which entries are public suffixes (those match only themselves), and rewrites desktop/macos/Resources/ThreatDomains. Run locally to commit a
 new snapshot, or in the release job so every release ships the current list.
 Standard library only.
 """
@@ -23,6 +23,7 @@ SOURCE = 'HaGeZi Threat Intelligence Feeds Mini'
 REPO = 'hagezi/dns-blocklists'
 LIST_PATH = 'wildcard/tif.mini-onlydomains.txt'
 LICENSE_PATH = 'LICENSE'
+PSL_URL = 'https://publicsuffix.org/list/public_suffix_list.dat'
 DESTINATION = Path(__file__).resolve().parents[1] / 'Resources/ThreatDomains'
 # Must match NetworkThreatPolicy / NetworkThreatProtection limits.
 MAX_BYTES = 8 * 1024 * 1024
@@ -42,7 +43,8 @@ NEVER_LISTED = ['apple.com', 'google.com', 'github.com', 'cloudflare.com',
                 'registry.npmjs.org', 'pypi.org', 'files.pythonhosted.org', 'crates.io',
                 'nodejs.org', 'api.anthropic.com', 'api.openai.com']
 # Must describe NetworkThreatPolicy.match.
-MATCHING = 'listed domain and its subdomains, at DNS label boundaries'
+MATCHING = ('listed domain and its subdomains, at DNS label boundaries; '
+            'an entry in exactOnly (a public suffix) matches only itself')
 LABEL = re.compile(r'[a-z0-9-]{1,63}')
 SHA = re.compile(r'[0-9a-f]{40}')
 
@@ -102,6 +104,38 @@ def blocked_protected_hosts(domains):
     return sorted({parent for host in NEVER_LISTED for parent in covering_domains(host)} & domains)
 
 
+def public_suffixes(data):
+    """The ICANN section of the Public Suffix List: plain rules, `*.` parents, `!` exceptions.
+
+    Names registered under one of these belong to unrelated owners, so a listed entry
+    that is itself a public suffix must not cover its subdomains. The private section
+    (hosting platforms that asked to be treated as suffixes) is left to the list author.
+    """
+    text = data.decode('utf-8')
+    start, end = text.find('// ===BEGIN ICANN DOMAINS==='), text.find('// ===END ICANN DOMAINS===')
+    if start < 0 or end < start:
+        raise RefreshError('Public Suffix List has no ICANN section')
+    plain, wildcard, exceptions = set(), set(), set()
+    for raw in text[start:end].splitlines():
+        rule = raw.strip().split()[0] if raw.strip() else ''
+        if not rule or rule.startswith('//'):
+            continue
+        target = exceptions if rule.startswith('!') else wildcard if rule.startswith('*.') else plain
+        try:
+            target.add(rule.removeprefix('!').removeprefix('*.').encode('idna').decode().lower())
+        except UnicodeError:
+            continue
+    if len(plain) < 1000:
+        raise RefreshError('Public Suffix List is implausibly short')
+    return plain, wildcard, exceptions
+
+
+def exact_only(domains, suffixes):
+    """Listed entries that are public suffixes, and so match only themselves at runtime."""
+    plain, wildcard, exceptions = suffixes
+    return sorted(d for d in domains if d in plain or (d.partition('.')[2] in wildcard and d not in exceptions))
+
+
 def parse(data):
     if len(data) > MAX_BYTES:
         raise RefreshError('Threat list exceeds the runtime size limit')
@@ -149,6 +183,7 @@ def refresh(destination=DESTINATION, revision=None, max_age_days=None):
     if b'GNU GENERAL PUBLIC LICENSE' not in license_data or b'Version 3' not in license_data:
         raise RefreshError('Upstream license is no longer GPL-3.0; review before shipping')
     domains, published = parse(data)
+    exact = exact_only(domains, public_suffixes(fetch(PSL_URL)))
     if max_age_days is not None and (datetime.now(timezone.utc) - published).days > max_age_days:
         raise RefreshError(f'Newest upstream list was published {published.isoformat()}; refusing a stale release list')
 
@@ -166,6 +201,7 @@ def refresh(destination=DESTINATION, revision=None, max_age_days=None):
         'license': 'GPL-3.0',
         'matching': MATCHING,
         'count': len(domains),
+        'exactOnly': exact,
     }
     if previous.get('sha256') == manifest['sha256']:
         manifest['retrievedAt'] = previous.get('retrievedAt', manifest['retrievedAt'])

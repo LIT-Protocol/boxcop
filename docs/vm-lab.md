@@ -270,7 +270,7 @@ and Claude Code or Codex driven live.
 ### Third run: containment and credential changes
 
 Recorded on 2026-12-16 in the same VM with the signed and notarized build of commit
-`092328b` (build 1797470327), run with `--downloads prisma,puppeteer,cypress`. The
+`4f534e7` (build 1797470902), run with `--downloads prisma,puppeteer,cypress`. The
 report is
 [evidence/vm-acceptance-2026-12-16.json](evidence/vm-acceptance-2026-12-16.json):
 36 checks passed, none failed and none were skipped. Seen by hand and not in the
@@ -290,8 +290,8 @@ report: the extension was replaced on install without a new macOS approval.
 `node-env-resolver@6.5.1`, used in earlier runs, was no longer served by npm when
 checked by hand (404 for its tarball), so the confirmed-malware sample changed.
 The credential protection run is in
-[credential-protection.md](credential-protection.md); its 43 checks were repeated on
-this build with the same result; the five-minute exception was last timed on build
+[credential-protection.md](credential-protection.md); its 43 checks were last repeated on
+build 1797470327 (`092328b`) with the same result; the five-minute exception was last timed on build
 1797459746.
 
 `--downloads` is optional because it fetches several hundred megabytes. It removes

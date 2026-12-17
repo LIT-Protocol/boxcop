@@ -642,20 +642,20 @@ pub fn append_device_write_allows(lines: &mut Vec<String>) {
     lines.push(")".to_string());
 }
 
-/// The engine binary the wrapper hands the script to. It is this process in the app; a
-/// test binary uses the engine built beside it.
+static ENGINE_OVERRIDE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Name the engine binary for this process. Only a process that is not the engine
+/// itself needs this: the test binaries, which pass the engine Cargo built for them.
+pub fn set_engine_executable(path: &Path) {
+    let _ = ENGINE_OVERRIDE.set(path.to_path_buf());
+}
+
+/// The engine binary the wrapper hands the script to: this process, unless named with
+/// `set_engine_executable`.
 pub fn engine_executable() -> PathBuf {
-    let current = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("boxcop-engine"));
-    if current.file_name().is_some_and(|n| n == "boxcop-engine") {
-        return current;
-    }
-    current
-        .ancestors()
-        .skip(1)
-        .take(2)
-        .map(|dir| dir.join("boxcop-engine"))
-        .find(|path| is_executable(path))
-        .unwrap_or(current)
+    ENGINE_OVERRIDE.get().cloned().unwrap_or_else(|| {
+        std::env::current_exe().unwrap_or_else(|_| PathBuf::from("boxcop-engine"))
+    })
 }
 
 /// The `case` arms that pick a package's own download cache (see `PACKAGE_HOME_CACHES`).

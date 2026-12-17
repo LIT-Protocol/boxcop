@@ -33,6 +33,13 @@ use std::sync::{Arc, RwLock};
 use tempfile::TempDir;
 use uuid::Uuid;
 
+/// Wrappers written by this test process must run the engine Cargo built, not this binary.
+fn use_built_engine() {
+    boxcop_engine::package_scripts::set_engine_executable(std::path::Path::new(env!(
+        "CARGO_BIN_EXE_boxcop-engine"
+    )));
+}
+
 const ENGINE_BIN: &str = env!("CARGO_BIN_EXE_boxcop-engine");
 const SECRET: &str = "sk-proj-FAKEEXAMPLEONLY0123456789abcdef";
 
@@ -549,6 +556,7 @@ fn retired_hook_cli_self_test_and_protection_status_modes() {
         0,
     )
     .unwrap();
+    use_built_engine();
     let scripts = ScriptRuntime::new(
         Some(home.clone()),
         Some(data.join("script-protection")),

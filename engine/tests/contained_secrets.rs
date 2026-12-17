@@ -17,6 +17,13 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 
+/// Wrappers written by this test process must run the engine Cargo built, not this binary.
+fn use_built_engine() {
+    boxcop_engine::package_scripts::set_engine_executable(std::path::Path::new(env!(
+        "CARGO_BIN_EXE_boxcop-engine"
+    )));
+}
+
 const ENGINE_BIN: &str = env!("CARGO_BIN_EXE_boxcop-engine");
 
 fn root(prefix: &str) -> (tempfile::TempDir, PathBuf) {
@@ -54,6 +61,7 @@ fn profiles_deny_credential_reads_and_the_wrapper_passes_the_project_npmrc() {
             "(deny file-read* (literal (param \"NPM_CONFIG_{index}\")))"
         )));
     }
+    use_built_engine();
     let text = wrapper(state, PORT, REGISTRY_PORT);
     for needle in [
         "-D \"PACKAGE_CACHE_DIR=$pkg_cache\"",
@@ -292,6 +300,8 @@ fn contained_install_script_cannot_read_credentials_or_see_tokens() {
     .unwrap();
     std::os::unix::fs::symlink(&shared_npmrc, app.join(".npmrc")).unwrap();
     package_routing::enable(&home, &root.join("package-protection")).unwrap();
+
+    use_built_engine();
 
     let runtime = ScriptRuntime::new(
         Some(home.clone()),

@@ -107,7 +107,7 @@ $ENGINE --contain --allow-host registry.npmjs.org -- npm ci
 $ENGINE --contain -- ./untrusted-script.sh   # no network at all
 ```
 
-*Limits:* Automatic containment applies to npm install scripts at install time only, still allows file reads (use `--contain` to also deny credential reads), relies on Apple's deprecated `sandbox-exec`, and restricts writes strictly to the package directory, npm cache, and per-run `TMPDIR` (which can affect scripts writing outside their folder or to `~/Library/Caches/`). Details in [docs/install-script-protection.md](docs/install-script-protection.md).
+*Limits:* Automatic containment applies to npm install scripts at install time only, still allows reads of files other than the listed credential locations, relies on Apple's deprecated `sandbox-exec`, and restricts writes to the package directory, npm cache, per-run `TMPDIR` and, for Puppeteer, Cypress, Prisma and Electron, that package's own download cache (which can affect other scripts writing outside their folder or to `~/Library/Caches/`). Details in [docs/install-script-protection.md](docs/install-script-protection.md).
 
 ### 3. Outbound control *(signed release builds)*
 

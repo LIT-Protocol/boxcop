@@ -15,6 +15,7 @@ use signal_hook::consts::signal::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::flag::register_conditional_default;
 use signal_hook::iterator::{Handle as SignalHandle, Signals};
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::net::SocketAddr;
@@ -211,6 +212,63 @@ fn read_limited(path: &Path, limit: u64) -> String {
         }
     }
     String::from_utf8_lossy(&bytes).into_owned()
+}
+
+/// `--script-env [--npmrc-out FILE] -- COMMAND [ARGUMENTS...]`: replace this process
+/// with the command, without the secrets in the environment. With `--npmrc-out`, the
+/// token-free copy of the npm user configuration is written there first and npm is
+/// pointed at it. The install-script wrapper runs every contained script through this.
+/// Nothing is run when any step fails.
+pub fn script_env_main(arguments: &[OsString]) -> i32 {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    use std::os::unix::process::CommandExt as _;
+    const USAGE: &str = "Usage: --script-env [--npmrc-out FILE] -- COMMAND [ARGUMENTS...]";
+    let (npmrc_out, command) = match arguments {
+        [flag, file, dashes, command @ ..]
+            if flag == "--npmrc-out" && dashes == "--" && !command.is_empty() =>
+        {
+            (Some(PathBuf::from(file)), command)
+        }
+        [dashes, command @ ..] if dashes == "--" && !command.is_empty() => (None, command),
+        _ => {
+            eprintln!("{USAGE}");
+            return 2;
+        }
+    };
+    let mut env: Vec<(OsString, OsString)> = std::env::vars_os()
+        .filter(|(name, value)| !is_secret_env(&name.to_string_lossy(), &value.to_string_lossy()))
+        .collect();
+    if let Some(out) = npmrc_out {
+        let source = ["npm_config_userconfig", "NPM_CONFIG_USERCONFIG"]
+            .iter()
+            .find_map(|key| std::env::var_os(key).filter(|v| !v.is_empty()))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home_dir().join(".npmrc"));
+        let text = contained_npmrc(&read_limited(&source, 1024 * 1024));
+        let written = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&out)
+            .and_then(|mut file| io::Write::write_all(&mut file, text.as_bytes()));
+        if written.is_err() {
+            eprintln!(
+                "BoxCop install-script protection: the npm configuration could not be copied, so the script was not run."
+            );
+            return UNAVAILABLE;
+        }
+        env.retain(|(name, _)| name != "npm_config_userconfig" && name != "NPM_CONFIG_USERCONFIG");
+        for key in ["npm_config_userconfig", "NPM_CONFIG_USERCONFIG"] {
+            env.push((key.into(), out.clone().into_os_string()));
+        }
+    }
+    let error = Command::new(&command[0])
+        .args(&command[1..])
+        .env_clear()
+        .envs(env)
+        .exec();
+    eprintln!("BoxCop install-script protection: the script could not be started ({error}).");
+    UNAVAILABLE
 }
 
 pub fn parse_host(value: &str) -> Result<(String, Option<u16>), String> {

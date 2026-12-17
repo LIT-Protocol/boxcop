@@ -53,22 +53,28 @@ interception, so it also works in a limited-development build.
    points to). `boxcop-engine --contain` denies the same home locations.
 
    npm treats an unreadable user configuration as empty and would fall back to
-   the public registry, so the wrapper writes a copy into the per-run temporary
+   the public registry, so BoxCop writes a copy into the per-run temporary
    directory that keeps only `registry`, scoped `@scope:registry`,
    `script-shell`, `strict-ssl`, `cafile` and `replace-registry-host` lines
    (dropping any whose URL carries a user name or password) and points
    `npm_config_userconfig` at it.
 
-   Before the sandbox starts, the wrapper removes `NPM_TOKEN`,
+   Before the sandbox starts, BoxCop removes `NPM_TOKEN`,
    `NODE_AUTH_TOKEN`, `GITHUB_TOKEN`, `GH_TOKEN`, the AWS key variables,
    `SSH_AUTH_SOCK`, npm authentication settings and any variable whose name ends
    in `_TOKEN`, `_SECRET`, `_API_KEY`, `_PASSWORD` (and similar) or contains
    `SECRET`, `PASSWORD` or `CREDENTIAL` (`SECRET_ENV_PATTERN`), plus any npm
    registry setting whose URL carries a user name or password. npm's own
-   `npm_package_*` and `npm_lifecycle_*` variables are kept. If the wrapper
-   cannot list the environment, finds a variable whose name contains a newline
-   (it could not be removed by name), or cannot copy the npm configuration, the
-   script is not run.
+   `npm_package_*` and `npm_lifecycle_*` variables are kept.
+
+   The wrapper does none of this filtering in shell. It starts the script
+   through BoxCop's engine (`boxcop-engine --script-env`), which reads the
+   environment directly, so unusual names and values (newlines, bytes that are
+   not text) are handled like any other, and which then replaces itself with
+   the sandboxed script. If the engine is missing (BoxCop was deleted or moved
+   while the protection was on), cannot write the npm configuration copy or
+   cannot start the script, the script is not run. Opening BoxCop again
+   rewrites the wrapper with the engine's current location.
 4. **Approved destinations.** The wrapper discovers BoxCop's ephemeral loopback
    proxy port (bound on `127.0.0.1` with `:0`) over `control.sock`, verifies its per-start
    HMAC-SHA256 identity proof on `/_boxcop/identity` before exporting any proxy
@@ -178,10 +184,22 @@ folder; remove the marked block from `~/.npmrc` to stop using it.
     outside `node_modules` and `npm_config_cache` (such as some `file:` or
     `npm link` setups if invoked via `node_modules/`) do not receive a
     `PACKAGE_DIR` write grant.
-  - *Native packages and external binary caches:* `node-gyp` defaults its `devdir`
-    for downloaded Node headers to `~/Library/Caches/node-gyp`, and packages such
-    as `electron`, `playwright`, `puppeteer`, and `cypress` cache binaries under
-    `~/Library/Caches/`. Those paths are not on the write allowlist. Set
+  - *Download caches of known packages:* a few packages download a large binary
+    into a cache folder of their own in the home folder. The package with that
+    name, and no other, may also write to that one folder
+    (`PACKAGE_HOME_CACHES`): `puppeteer` to `~/.cache/puppeteer`, `cypress` to
+    `~/Library/Caches/Cypress`, `prisma`, `@prisma/engines` and
+    `@prisma/client` to `~/.cache/prisma`, and `electron` to
+    `~/Library/Caches/electron`. The rest of `~/.cache` and `~/Library/Caches`
+    stays unwritable. A cache folder moved with `PUPPETEER_CACHE_DIR`,
+    `CYPRESS_CACHE_FOLDER` or similar gets no extra access; place it inside the
+    npm cache. The package name is the one in the package's own `package.json`,
+    so a package installed from a URL or Git under one of these names gets the
+    same folder (as it already gets that package's download hosts).
+  - *Native packages and other caches:* `node-gyp` defaults its `devdir`
+    for downloaded Node headers to `~/Library/Caches/node-gyp`, and `playwright`
+    caches browsers under `~/Library/Caches/ms-playwright`. Those paths are not
+    on the write allowlist. Set
     `npm_config_devdir` inside `$TMPDIR` or the npm cache (or keep a pre-populated
     cache, since reads remain allowed) when building from source, or run with
     `--allow-write` in `--contain` mode. `prebuild-install` caches under

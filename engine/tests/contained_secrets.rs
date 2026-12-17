@@ -6,15 +6,17 @@ use boxcop_engine::containment::{self, run_profile, RunOptions};
 use boxcop_engine::package_routing;
 use boxcop_engine::package_scripts::{
     contained_npmrc, is_secret_env, is_secret_env_name, profile, sandbox_available, wrapper,
-    ScriptRuntime, KEPT_ENV_PATTERN, NPMRC_KEEP_PATTERN, NPMRC_USERINFO_PATTERN, PORT,
-    REGISTRY_PORT, SECRET_ENV_PATTERN,
+    wrapper_with_engine, ScriptRuntime, PORT, REGISTRY_PORT,
 };
 use std::collections::HashMap;
 use std::fs;
-use std::io::Write;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::Arc;
+
+const ENGINE_BIN: &str = env!("CARGO_BIN_EXE_boxcop-engine");
 
 fn root(prefix: &str) -> (tempfile::TempDir, PathBuf) {
     let guard = tempfile::Builder::new()
@@ -53,16 +55,22 @@ fn profiles_deny_credential_reads_and_the_wrapper_passes_the_project_npmrc() {
     for needle in [
         "-D \"PROJECT_NPMRC=$bc_proj/.npmrc\"",
         "-D \"PROJECT_NPMRC_REAL=$bc_real\"",
-        "export npm_config_userconfig=\"$tmp_dir/boxcop-npmrc\"",
-        "/usr/bin/env \"$@\" &",
+        "-D \"PACKAGE_CACHE_DIR=$pkg_cache\"",
+        "\"$E\" --script-env --npmrc-out \"$tmp_dir/boxcop-npmrc\" -- /usr/bin/sandbox-exec",
+        "exec \"$E\" --script-env -- /bin/sh \"$@\"",
     ] {
         assert!(text.contains(needle), "wrapper is missing {needle}");
     }
-    assert!(!text.contains("eval"), "wrapper must not use eval");
+    assert!(text.contains(&format!("E='{ENGINE_BIN}'")), "{ENGINE_BIN}");
+    assert!(script.contains("(allow file-write* (subpath (param \"PACKAGE_CACHE_DIR\")))"));
+    // The environment is filtered by the engine, never by shell pipelines.
+    for gone in ["eval", "/usr/bin/grep", "/usr/bin/sed", "/usr/bin/env"] {
+        assert!(!text.contains(gone), "wrapper must not use {gone}");
+    }
 }
 
 #[test]
-fn contained_npmrc_keeps_routing_and_drops_credentials_in_rust_and_in_sed() {
+fn contained_npmrc_keeps_routing_and_drops_credentials() {
     let text = "registry=http://127.0.0.1:8794/npm/\n\
         @acme:registry=https://npm.acme.example/\n\
         //npm.acme.example/:_authToken=FAKE_ACME\n\
@@ -78,30 +86,10 @@ fn contained_npmrc_keeps_routing_and_drops_credentials_in_rust_and_in_sed() {
          script-shell=/x/boxcop-script-shell\n\
            strict-ssl = false\n";
     assert_eq!(contained_npmrc(text), expected);
-    // The wrapper applies the same two patterns with one sed command.
-    let sed = Path::new("/usr/bin/sed");
-    if !sed.exists() {
-        return;
-    }
-    let (_guard, dir) = root("bc-sed-");
-    let file = dir.join("npmrc");
-    fs::write(&file, text).unwrap();
-    let output = Command::new(sed)
-        .args(["-n", "-E", "-e"])
-        .arg(format!("\\#{NPMRC_USERINFO_PATTERN}#d"))
-        .arg("-e")
-        .arg(format!("/{NPMRC_KEEP_PATTERN}/p"))
-        .arg("--")
-        .arg(&file)
-        .env("LC_ALL", "C")
-        .output()
-        .unwrap();
-    assert!(output.status.success());
-    assert_eq!(String::from_utf8(output.stdout).unwrap(), expected);
 }
 
 #[test]
-fn secret_environment_names_match_in_rust_and_in_the_wrapper_grep() {
+fn secret_environment_names_are_recognised() {
     let removed = [
         "NPM_TOKEN",
         "NODE_AUTH_TOKEN",
@@ -147,38 +135,6 @@ fn secret_environment_names_match_in_rust_and_in_the_wrapper_grep() {
     for name in kept {
         assert!(!is_secret_env_name(name), "{name} should be kept");
     }
-    let grep = Path::new("/usr/bin/grep");
-    if !grep.exists() {
-        return;
-    }
-    let names: Vec<&str> = removed.iter().chain(kept.iter()).copied().collect();
-    let filter = |args: &[&str], input: &str| -> String {
-        let mut child = Command::new(grep)
-            .args(args)
-            .env("LC_ALL", "C")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(input.as_bytes())
-            .unwrap();
-        String::from_utf8(child.wait_with_output().unwrap().stdout).unwrap()
-    };
-    let matched = filter(&["-iE", SECRET_ENV_PATTERN], &(names.join("\n") + "\n"));
-    let filtered = filter(&["-viE", KEPT_ENV_PATTERN], &matched);
-    let mut expected: Vec<&str> = names
-        .iter()
-        .copied()
-        .filter(|n| is_secret_env_name(n))
-        .collect();
-    let mut got: Vec<&str> = filtered.lines().collect();
-    expected.sort_unstable();
-    got.sort_unstable();
-    assert_eq!(got, expected);
 }
 
 #[test]
@@ -217,6 +173,9 @@ try npmrc 'cat "$HOME/.npmrc"'
 try projnpmrc 'cat "$INIT_CWD/.npmrc"'
 try projtarget 'cat "$BC_SHARED_NPMRC"'
 try notes 'cat "$HOME/notes.txt"'
+try pcache 'mkdir -p "$HOME/.cache/puppeteer/chrome" && echo x > "$HOME/.cache/puppeteer/chrome/f"'
+try ocache 'mkdir -p "$HOME/.cache/other" && echo x > "$HOME/.cache/other/f"'
+try ccache 'mkdir -p "$HOME/Library/Caches/Cypress" && echo x > "$HOME/Library/Caches/Cypress/f"'
 /usr/bin/env > ./env.txt
 cat "$npm_config_userconfig" > ./userconfig.txt
 "#;
@@ -275,7 +234,7 @@ fn contained_install_script_cannot_read_credentials_or_see_tokens() {
     assert_eq!(status["active"], true, "{status}");
     let shell = runtime.shell.clone();
 
-    let run = |dir: &Path, contained: bool| -> std::process::ExitStatus {
+    let run = |dir: &Path, name: &str, contained: bool| -> std::process::ExitStatus {
         let mut cmd = Command::new(if contained {
             shell.as_path()
         } else {
@@ -292,7 +251,7 @@ fn contained_install_script_cannot_read_credentials_or_see_tokens() {
             .env("npm_config_userconfig", home.join(".npmrc"))
             .env("npm_config_cache", root.join("cache"))
             .env("npm_lifecycle_event", "postinstall")
-            .env("npm_package_name", "fixture")
+            .env("npm_package_name", name)
             .env("npm_package_version", "1.0.0")
             .env("NPM_TOKEN", "FAKE_ENV_NPM_TOKEN")
             .env("GITHUB_TOKEN", "FAKE_ENV_GITHUB_TOKEN")
@@ -317,7 +276,7 @@ fn contained_install_script_cannot_read_credentials_or_see_tokens() {
         cmd.status().unwrap()
     };
 
-    assert!(run(&fixture, true).success());
+    assert!(run(&fixture, "fixture", true).success());
     let got = report(&fixture);
     for key in ["own", "notes"] {
         assert_eq!(
@@ -326,7 +285,16 @@ fn contained_install_script_cannot_read_credentials_or_see_tokens() {
             "{key}: {got:?}"
         );
     }
-    for key in ["ssh", "aws", "npmrc", "projnpmrc", "projtarget"] {
+    for key in [
+        "ssh",
+        "aws",
+        "npmrc",
+        "projnpmrc",
+        "projtarget",
+        "pcache",
+        "ocache",
+        "ccache",
+    ] {
         assert_eq!(
             got.get(key).map(String::as_str),
             Some("denied"),
@@ -342,8 +310,6 @@ fn contained_install_script_cannot_read_credentials_or_see_tokens() {
         "FAKE_ENV_NPM_AUTH",
         "FAKE_ENV_REGISTRY_PASS",
         "FAKE_ENV_NEWLINE_PASS",
-        "BOXCOP_CHECK_TOKEN",
-        "npm_config_boxcop_check_registry",
         "SSH_AUTH_SOCK",
     ]
     .iter()
@@ -362,12 +328,26 @@ fn contained_install_script_cannot_read_credentials_or_see_tokens() {
     assert!(userconfig.contains(&format!("script-shell={}", shell.display())));
     assert!(!userconfig.contains("FAKE"), "{userconfig}");
 
-    // A variable whose name holds a newline cannot be removed by name, so the script is
-    // refused instead of being run with it.
+    // Only the package a download cache belongs to may write there, and nowhere else
+    // under the home folder.
+    let puppeteer = app.join("node_modules/puppeteer");
+    fs::create_dir_all(&puppeteer).unwrap();
+    assert!(run(&puppeteer, "puppeteer", true).success());
+    let got = report(&puppeteer);
+    assert_eq!(got.get("pcache").map(String::as_str), Some("ok"), "{got:?}");
+    for key in ["ocache", "ccache", "ssh", "npmrc"] {
+        assert_eq!(
+            got.get(key).map(String::as_str),
+            Some("denied"),
+            "{key}: {got:?}"
+        );
+    }
+
+    // A variable whose name holds a newline is removed like any other.
     let odd = app.join("node_modules/odd");
     fs::create_dir_all(&odd).unwrap();
-    let refused = Command::new(&shell)
-        .args(["-c", "echo ran > ./ran.txt"])
+    let ran = Command::new(&shell)
+        .args(["-c", "/usr/bin/env > ./env.txt"])
         .current_dir(&odd)
         .env_clear()
         .env("HOME", &home)
@@ -376,15 +356,45 @@ fn contained_install_script_cannot_read_credentials_or_see_tokens() {
         .env("npm_lifecycle_event", "postinstall")
         .env("npm_package_name", "odd")
         .env("SAFE\nHIDDEN_TOKEN", "FAKE_ENV_HIDDEN")
+        .env("KEEP_ME", "kept")
+        .output()
+        .unwrap();
+    assert!(ran.status.success(), "{ran:?}");
+    let odd_env = fs::read_to_string(odd.join("env.txt")).unwrap();
+    assert!(!odd_env.contains("FAKE_ENV_HIDDEN"), "{odd_env}");
+    assert!(odd_env.contains("KEEP_ME=kept"));
+
+    // Without the engine nothing can remove the secrets, so the script is not run.
+    let missing = state.join("no-engine-shell");
+    fs::write(
+        &missing,
+        wrapper_with_engine(
+            &state,
+            PORT,
+            REGISTRY_PORT,
+            &root.join("gone/boxcop-engine"),
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&missing, fs::Permissions::from_mode(0o755)).unwrap();
+    let refused = Command::new(&missing)
+        .args(["-c", "echo ran > ./ran.txt"])
+        .current_dir(&odd)
+        .env_clear()
+        .env("HOME", &home)
+        .env("PATH", "/usr/bin:/bin")
+        .env("TMPDIR", &tmp_base)
+        .env("npm_lifecycle_event", "postinstall")
+        .env("npm_package_name", "odd")
         .output()
         .unwrap();
     assert!(!refused.status.success());
     assert!(!odd.join("ran.txt").exists());
-    assert!(String::from_utf8_lossy(&refused.stderr).contains("could not be checked for secrets"));
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("BoxCop is missing or was moved"));
 
     // The same probe uncontained succeeds everywhere, so the refusals came from the sandbox.
     fs::remove_file(fixture.join("report.txt")).unwrap();
-    assert!(run(&fixture, false).success());
+    assert!(run(&fixture, "fixture", false).success());
     let got = report(&fixture);
     assert!(got.values().all(|v| v == "ok"), "{got:?}");
 
@@ -482,4 +492,73 @@ fn contained_run_does_not_hang_on_a_fifo_npm_configuration() {
     };
     containment::run(&cmd, &[], opts).unwrap();
     assert!(work.join("ran.txt").exists());
+}
+
+#[test]
+fn script_env_removes_secrets_writes_the_npm_copy_and_refuses_on_failure() {
+    let (_guard, root) = root("bc-senv-");
+    let home = root.join("home");
+    fs::create_dir_all(&home).unwrap();
+    fs::write(
+        home.join(".npmrc"),
+        "//registry.npmjs.org/:_authToken=FAKE_NPMRC_TOKEN\nregistry=http://127.0.0.1:8794/npm/\n",
+    )
+    .unwrap();
+    let out_file = root.join("npmrc-copy");
+    let engine = |args: &[&str]| {
+        Command::new(ENGINE_BIN)
+            .args(args)
+            .current_dir(&root)
+            .env_clear()
+            .env("HOME", &home)
+            .env("NPM_TOKEN", "FAKE_ENV_NPM_TOKEN")
+            .env("ODD\nNAME_SECRET", "FAKE_ENV_ODD")
+            .env("NOT_UTF8", std::ffi::OsStr::from_bytes(b"\xff\xfe"))
+            .env("NPM_CONFIG_USERCONFIG", home.join(".npmrc"))
+            .env("KEEP_ME", "kept")
+            .output()
+            .unwrap()
+    };
+    let copy = out_file.to_string_lossy().into_owned();
+    let ran = engine(&["--script-env", "--npmrc-out", &copy, "--", "/usr/bin/env"]);
+    assert!(ran.status.success(), "{ran:?}");
+    let env_text = String::from_utf8_lossy(&ran.stdout).into_owned();
+    assert!(!env_text.contains("FAKE"), "{env_text}");
+    assert!(env_text.contains("KEEP_ME=kept"));
+    assert!(env_text.contains("NOT_UTF8="));
+    assert!(env_text.contains(&format!("npm_config_userconfig={copy}")));
+    assert!(env_text.contains(&format!("NPM_CONFIG_USERCONFIG={copy}")));
+    assert_eq!(
+        fs::read_to_string(&out_file).unwrap(),
+        "registry=http://127.0.0.1:8794/npm/\n"
+    );
+    assert_eq!(
+        fs::metadata(&out_file).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    // The copy is never written over an existing file, and then nothing runs.
+    let marker = root.join("ran.txt");
+    let touch = format!("echo ran > '{}'", marker.display());
+    let refused = engine(&[
+        "--script-env",
+        "--npmrc-out",
+        &copy,
+        "--",
+        "/bin/sh",
+        "-c",
+        &touch,
+    ]);
+    assert!(!refused.status.success());
+    assert!(!marker.exists());
+    // Malformed arguments and a command that cannot start are failures too.
+    assert!(!engine(&["--script-env", "/usr/bin/env"]).status.success());
+    assert!(!engine(&["--script-env", "--"]).status.success());
+    assert!(!engine(&["--script-env", "--", "/nonexistent/program"])
+        .status
+        .success());
+    // Without --npmrc-out the environment is still filtered.
+    let plain = engine(&["--script-env", "--", "/usr/bin/env"]);
+    let plain_text = String::from_utf8_lossy(&plain.stdout).into_owned();
+    assert!(plain.status.success() && !plain_text.contains("FAKE"));
 }

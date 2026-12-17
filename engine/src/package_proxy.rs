@@ -34,8 +34,11 @@ use url::Url;
 
 type HmacSha256 = Hmac<Sha256>;
 
-pub const METADATA_LIMIT: usize = 32 * 1024 * 1024;
-pub const NPM_FULL_METADATA_LIMIT: usize = 64 * 1024 * 1024;
+/// Compact npm metadata for a package with many versions passes 32 MiB
+/// (`@prisma/client` is 37 MiB).
+pub const METADATA_LIMIT: usize = 64 * 1024 * 1024;
+/// Full npm metadata lists every version ever published. `@prisma/client` is 66 MiB.
+pub const NPM_FULL_METADATA_LIMIT: usize = 128 * 1024 * 1024;
 pub const NPM_INSTALL_MEDIA_TYPE: &str = "application/vnd.npm.install-v1+json";
 pub const ARTIFACT_LIMIT: u64 = 1024 * 1024 * 1024;
 

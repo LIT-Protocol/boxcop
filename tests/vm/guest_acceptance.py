@@ -179,18 +179,6 @@ def refused(result):
     return bool(result) and code in ('000', '403') and result.get('status') != 0
 
 
-def strings(value):
-    """Every string inside a decoded JSON value."""
-    if isinstance(value, str):
-        yield value
-    elif isinstance(value, dict):
-        for item in value.values():
-            yield from strings(item)
-    elif isinstance(value, list):
-        for item in value:
-            yield from strings(item)
-
-
 def containment():
     # Names nothing else uses, created exclusively and removed whatever happens.
     tag = uuid.uuid4().hex
@@ -391,7 +379,11 @@ def outbound(password):
     setup = sudo(password, f'mkdir -p /etc/resolver && printf "{resolver}" > /etc/resolver/boxcop.test && printf "{resolver}" > "/etc/resolver/{listed}" && dscacheutil -flushcache; killall -HUP mDNSResponder')
     time.sleep(2)
     try:
-        seen = {json.dumps(e, sort_keys=True) for e in (network_snapshot().get('events') or [])}
+        def snapshot_blocked(s):
+            return s['blockedEvents'] if isinstance(s.get('blockedEvents'), list) else (s.get('events') or [])
+
+        before = network_snapshot()
+        before_ids = {e.get('id') for e in snapshot_blocked(before) if e.get('id')}
         fetched = {}
         for key, host in names.items():
             r = run(['/usr/bin/curl', '-sS', '-m', '10', '-o', '/dev/null', '-w', '%{http_code} %{size_download}', f'http://{host}:{HTTP_PORT}/probe'], timeout=30)
@@ -403,19 +395,36 @@ def outbound(password):
         record('outbound_control', 'threat-list-host-blocked', names['listed'] not in delivered and fetched['listed']['rc'] != 0, fetched=fetched['listed'], delivered=delivered,
                note='the listed name was pointed at a receiver inside the guest; no real threat host was contacted')
         snap = network_snapshot()
-        fresh_events = [e for e in (snap.get('events') or []) if json.dumps(e, sort_keys=True) not in seen]
+        fresh_blocked = [
+            e for e in snapshot_blocked(snap)
+            if e.get('id') not in before_ids
+            and e.get('decision') in ('blocked_threat_domain', 'blocked_user_rule')
+            and isinstance(e.get('threat'), dict)
+        ]
 
-        def blocked_for(host):
-            """New block events naming exactly this host (not a longer name that contains it)."""
-            return [e for e in fresh_events if 'block' in json.dumps(e).lower() and host in set(strings(e))]
+        def attributed(e):
+            proc = e.get('process') or {}
+            app = e.get('responsibleApp') or {}
+            return (
+                isinstance(proc.get('pid'), int)
+                and proc.get('name') in ('curl', 'mDNSResponder')
+                and (app.get('name') == 'curl' or (app.get('name') is None and isinstance(app.get('pid'), int)))
+            )
 
-        sub_events = blocked_for(names['listed_subdomain'])
+        expected_hosts = (names['test_rule'], names['listed'], names['listed_subdomain'])
+        by_host = {
+            host: [e for e in fresh_blocked if (e.get('threat', {}).get('hostname') or e.get('hostname')) == host and attributed(e)]
+            for host in expected_hosts
+        }
+        sub_events = by_host[names['listed_subdomain']]
         record('outbound_control', 'threat-list-subdomain-blocked',
-               names['listed_subdomain'] not in delivered and fetched['listed_subdomain']['rc'] != 0 and bool(sub_events),
+               names['listed_subdomain'] not in delivered and fetched['listed_subdomain']['rc'] != 0 and bool(sub_events)
+               and sub_events[0]['threat'].get('rule') == names['listed'],
                fetched=fetched['listed_subdomain'], delivered=delivered, sample=sub_events[:1])
-        per_host = {key: len(blocked_for(names[key])) for key in ('test_rule', 'listed', 'listed_subdomain')}
-        record('outbound_control', 'blocks-recorded-with-process', all(per_host.values()), new_block_events=per_host,
-               sample=blocked_for(names['listed'])[:1])
+        sample = [by_host[host][0] for host in expected_hosts if by_host[host]]
+        record('outbound_control', 'blocks-recorded-with-process', all(by_host[host] for host in expected_hosts),
+               matching_events={host: len(by_host[host]) for host in expected_hosts},
+               fresh_blocked_total=len(fresh_blocked), sample=sample[:2])
     finally:
         sudo(password, f'rm -f /etc/resolver/boxcop.test "/etc/resolver/{listed}"; dscacheutil -flushcache; killall -HUP mDNSResponder')
         stop.set()

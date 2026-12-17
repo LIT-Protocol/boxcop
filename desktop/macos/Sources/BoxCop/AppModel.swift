@@ -119,7 +119,7 @@ struct NeedsYouItem: Identifiable {
     private var knownFixes = Set<String>()
     private var announcedEvents: Set<String>?
     private var announcedScriptBlocks: Set<String>?
-    private var announcedNetworkBlocks: Set<String>?
+    private var announcedNetworkBlocks: NetworkBlockNotificationState?
     private let scriptNotice = InterventionNotice()
     private let settingsHelper = SystemSettingsHelper()
     private lazy var reviewer = WorkflowReviewClient()
@@ -201,7 +201,7 @@ struct NeedsYouItem: Identifiable {
         }
     }
     var events: [FeedEvent] {
-        EventFeed.merge(security: securityEvents, network: network.snapshot?.events ?? [],
+        EventFeed.merge(security: securityEvents, network: network.blockedEvents,
                         findings: wants(.machineHealth) ? findingItems : [], explanations: triageEnabled ? explanations : [:])
     }
     var credentialAttentionNeeded: Bool {
@@ -762,18 +762,49 @@ struct NeedsYouItem: Identifiable {
         }
         announcedEvents = seen.union(events.map(\.id))
     }
-    private func announceNetworkBlocks() {
-        let blocked = (network.snapshot?.events ?? []).filter { $0.threat != nil }
-        guard let seen = announcedNetworkBlocks else {
-            if network.snapshot != nil { announcedNetworkBlocks = Set(blocked.map(\.id.uuidString)) }
-            return
+    struct NetworkBlockNotificationState: Equatable, Sendable {
+        var seen: Set<String>
+        var seenDedicatedLog: Bool
+        var legacyWatermark: Date?
+    }
+    nonisolated static func nextNetworkBlockNotifications(
+        snapshot: NetworkActivitySnapshot,
+        state: NetworkBlockNotificationState?
+    ) -> (rows: [FeedEvent], state: NetworkBlockNotificationState) {
+        let blocked = snapshot.allBlockedEvents
+        let hasDedicatedLog = snapshot.blockedEvents != nil
+        let snapshotWatermark = ([snapshot.lastFlow] + snapshot.events.map { Optional($0.timestamp) }).compactMap { $0 }.max() ?? snapshot.startedAt
+        let allIDs = Set(blocked.map(\.id.uuidString))
+        guard var next = state else {
+            return ([], NetworkBlockNotificationState(seen: allIDs, seenDedicatedLog: hasDedicatedLog, legacyWatermark: hasDedicatedLog ? nil : snapshotWatermark))
+        }
+        let cutoff: Date?
+        if hasDedicatedLog && !next.seenDedicatedLog {
+            // Upgrading from a legacy extension exposes older backfilled blocks; notify only blocks newer than the last legacy poll.
+            cutoff = next.legacyWatermark
+            next.seenDedicatedLog = true
+            next.legacyWatermark = nil
+        } else {
+            cutoff = nil
+            if !hasDedicatedLog {
+                next.legacyWatermark = next.legacyWatermark.map { max($0, snapshotWatermark) } ?? snapshotWatermark
+            }
         }
         // Retries to one host arrive in bursts; one notification per host per poll is enough.
         var hosts = Set<String>()
-        for event in blocked.reversed() where !seen.contains(event.id.uuidString) {
-            if let row = FeedEvent(network: event), hosts.insert(event.threat?.hostname ?? "").inserted { notify(row) }
+        var rows: [FeedEvent] = []
+        for event in blocked.reversed() where !next.seen.contains(event.id.uuidString) {
+            if let cutoff, event.timestamp <= cutoff { continue }
+            if let row = FeedEvent(network: event), hosts.insert(event.threat?.hostname ?? "").inserted { rows.append(row) }
         }
-        announcedNetworkBlocks = seen.union(blocked.map(\.id.uuidString))
+        next.seen.formUnion(allIDs)
+        return (rows, next)
+    }
+    private func announceNetworkBlocks() {
+        guard let snapshot = network.snapshot else { return }
+        let update = Self.nextNetworkBlockNotifications(snapshot: snapshot, state: announcedNetworkBlocks)
+        announcedNetworkBlocks = update.state
+        for row in update.rows { notify(row) }
     }
     private func notifyFindings(_ report: SoftwareInventoryReport) async {
         // Stable metadata only: check times and ordering must not cause repeat notifications.

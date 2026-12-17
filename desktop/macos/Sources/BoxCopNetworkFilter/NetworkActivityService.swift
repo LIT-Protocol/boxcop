@@ -11,13 +11,17 @@ final class NetworkActivityService: @unchecked Sendable {
     private let queue = DispatchQueue(label: "boxcop.network.activity-control")
     private let writer = DispatchQueue(label: "boxcop.network.activity-writer", qos: .utility)
     private let slots = DispatchSemaphore(value: 256)
+    private let blockedSlots = DispatchSemaphore(value: 64)
     private let ownerUID: uid_t
     private let journal: NetworkActivityJournal
+    private let blockedHistory: NetworkBlockedEventHistory
+    private var blockedEventsError: String?
     private var summary = NetworkActivitySummary()
     private var summaryStore: NetworkSummaryStore?
     private var summaryError: String?
     private var checkpointPending = false
     private var recent: [NetworkActivityEvent] = []
+    private var recentBlocked: [NetworkActivityEvent] = []
     private var observed: UInt64 = 0
     private var dropped: UInt64 = 0
     private var failures: UInt64 = 0
@@ -70,7 +74,11 @@ final class NetworkActivityService: @unchecked Sendable {
         }
         lockFD = acquiredLockFD
         initialized = true
-        recent = Array(try journal.events().suffix(100))
+        let retained = try journal.events()
+        recent = Array(retained.suffix(100))
+        blockedHistory = NetworkBlockedEventHistory(directory: Self.root, recovered: retained)
+        recentBlocked = blockedHistory.events
+        blockedEventsError = blockedHistory.error
         do {
             summaryStore = try NetworkSummaryStore(directory: Self.root)
             summary = try summaryStore?.load() ?? NetworkActivitySummary()
@@ -95,22 +103,29 @@ final class NetworkActivityService: @unchecked Sendable {
     }
 
     func observe(_ event: NetworkActivityEvent, processToken: Data?, appToken: Data?) {
+        let isBlocked = event.threat != nil
         lock.withLock {
             observed &+= 1
-            if event.threat != nil { blocked &+= 1 }
+            if isBlocked { blocked &+= 1 }
             lastFlow = event.timestamp
         }
-        guard slots.wait(timeout: .now()) == .success else {
+        let semaphore = isBlocked ? blockedSlots : slots
+        guard semaphore.wait(timeout: .now()) == .success else {
             lock.withLock { dropped &+= 1 }
             return
         }
         writer.async { [self] in
-            defer { slots.signal() }
+            defer { semaphore.signal() }
             var enriched = event
             enriched.process = NetworkProcessInspection.inspect(processToken)
             enriched.responsibleApp = appToken == processToken ? enriched.process : NetworkProcessInspection.inspect(appToken)
             do { try journal.append(enriched) }
             catch { lock.withLock { failures &+= 1 } }
+            var blockedSnapshot: ([NetworkActivityEvent], String?)?
+            if isBlocked {
+                blockedHistory.record(enriched)
+                blockedSnapshot = (blockedHistory.events, blockedHistory.error)
+            }
             summary.record(enriched)
             if !checkpointPending {
                 checkpointPending = true
@@ -125,6 +140,10 @@ final class NetworkActivityService: @unchecked Sendable {
             lock.withLock {
                 recent.append(enriched)
                 if recent.count > 100 { recent.removeFirst(recent.count - 100) }
+                if let blockedSnapshot {
+                    recentBlocked = blockedSnapshot.0
+                    blockedEventsError = blockedSnapshot.1
+                }
             }
         }
     }
@@ -237,7 +256,8 @@ final class NetworkActivityService: @unchecked Sendable {
                 NetworkActivitySnapshot(events: recent.reversed(), observed: observed, dropped: dropped,
                     writeFailures: failures, lastFlow: lastFlow, startedAt: startedAt, retentionBytes: journal.limit * 2,
                     threatProtection: threatProtection.status(), blocked: blocked,
-                    userRules: threatProtection.userRulePatterns(), userRulesError: threatProtection.userRulesError())
+                    userRules: threatProtection.userRulePatterns(), userRulesError: threatProtection.userRulesError(),
+                    blockedEvents: recentBlocked.reversed(), blockedEventsError: blockedEventsError)
             }
             report.summary = currentSummary
             report.summaryError = currentSummaryError

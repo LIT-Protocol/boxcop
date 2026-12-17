@@ -152,8 +152,18 @@ No network telemetry leaves the Mac.
 The extension stores owner-only encrypted record files under
 `/Library/Application Support/BoxCopNetwork.noindex/`: `connections.jsonl` and
 `connections.previous.jsonl`, each at most 4 MiB. Rotation discards the oldest
-file. History survives app closure and extension restart. This is a bounded
-local history, not a tamper-proof audit trail or a guarantee of crash durability.
+file. Blocked flows are also recorded separately in `blocked-connections.jsonl`
+(encrypted with the same `network` key, bounded to the newest 200 blocked flows
+and 4 MiB of retained ciphertext, compacted atomically at twice the limit) so
+ordinary allowed traffic and raw-journal rotation do not evict them from Events
+or across restarts. History survives app closure and extension restart. If
+`blocked-connections.jsonl` cannot be loaded or saved, threat blocking and the
+extension keep running, an unreadable file is left untouched, unsaved blocks
+stay in memory for the session and are retried on the next block, and the app
+reports the error under Protections without counting it against raw
+connection-journal write failures. On startup, any blocked flows still present
+in the retained connection journal and missing from `blocked-connections.jsonl` are merged back in. This is a bounded local history,
+not a tamper-proof audit trail or a guarantee of crash durability.
 
 Under Protections, outbound control lists today's connections by app, with the
 number of hosts and attempts for each. Blocked attempts appear in Events with the
@@ -177,7 +187,9 @@ read history through the authenticated local socket; other local users cannot.
 The provider observes all UIDs, including system processes, rather than filtering
 collection to that owner.
 
-A bounded queue decouples observation from process inspection and disk writes.
+Bounded queues decouple observation from process inspection and disk writes
+(256 in-flight slots for allowed flows and 64 separate slots for blocked flows,
+so bursts of allowed traffic do not drop blocked records).
 The app reports dropped records and write failures for the current provider
 session. Unknown attribution remains visible. Overflow drops log entries,
 never changes the threat verdict. Disabling the filter stops collection and

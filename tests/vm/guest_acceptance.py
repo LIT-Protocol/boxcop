@@ -258,6 +258,39 @@ def contained_checks(fake, planted):
     record('containment', 'contained-run-passes-exit-code', r['rc'] == 7, rc=r['rc'])
 
 
+# Packages whose install script downloads a large binary into a cache folder of its own
+# in the home folder: the packages to install, that folder, and a command that only
+# succeeds when the download is usable.
+DOWNLOADERS = {
+    'puppeteer': (['puppeteer'], '.cache/puppeteer',
+                  ['/bin/sh', '-c', 'ls "$HOME"/.cache/puppeteer/chrome/*/*/*.app/Contents/MacOS/*']),
+    'cypress': (['cypress'], 'Library/Caches/Cypress',
+                ['/bin/sh', '-c', 'ls "$HOME"/Library/Caches/Cypress/*/Cypress.app/Contents/MacOS/Cypress']),
+    'prisma': (['prisma', '@prisma/client'], '.cache/prisma', ['npx', '--no-install', 'prisma', '--version']),
+}
+
+
+def real_downloads(names):
+    """Real installs through the install gate with their scripts contained. Large."""
+    for name in names:
+        packages, folder, verify = DOWNLOADERS[name]
+        cache = HOME / folder
+        parents = [d for d in (cache, cache.parent) if not d.exists()]
+        app = fresh(f'download-{name}')
+        (app / 'package.json').write_text(json.dumps({'name': f'download-{name}', 'version': '1.0.0'}))
+        try:
+            r = run(['npm', 'install', *packages, '--no-audit', '--no-fund', '--foreground-scripts'], cwd=app, timeout=1500)
+            usable = run(verify, cwd=app, timeout=180) if r['rc'] == 0 else {'rc': 'not run', 'out': '', 'err': ''}
+            cached = sum(1 for f in cache.rglob('*') if f.is_file()) if cache.exists() else 0
+            record('containment', f'{name}-installs-with-contained-scripts', r['rc'] == 0 and usable['rc'] == 0,
+                   npm_rc=r['rc'], usable_rc=usable['rc'], files_in_cache=cached, cache=str(cache),
+                   output=(r['out'] + r['err'])[-700:], usable_output=(usable['out'] + usable['err'])[-300:])
+        finally:
+            shutil.rmtree(app, ignore_errors=True)
+            for d in parents:  # only what this check created
+                shutil.rmtree(d, ignore_errors=True)
+
+
 # ---------------------------------------------------------------- layer 3
 class Receiver(http.server.BaseHTTPRequestHandler):
     hosts = []
@@ -416,6 +449,7 @@ def main():
     p.add_argument('--listed-npm', default='')
     p.add_argument('--reported-npm', default='')
     p.add_argument('--layers', default='1,2,3,4,5')
+    p.add_argument('--downloads', default='', help='comma-separated: puppeteer,cypress,prisma (large real installs)')
     p.add_argument('--sudo-stdin', action='store_true', help='read the guest password from stdin for the scoped test resolver')
     a = p.parse_args()
     password = sys.stdin.readline().rstrip('\n') if a.sudo_stdin else ''
@@ -424,8 +458,14 @@ def main():
     version = run(['/usr/bin/defaults', 'read', str(APP / 'Contents/Info'), 'CFBundleShortVersionString'])['out'].strip()
     build = run(['/usr/bin/defaults', 'read', str(APP / 'Contents/Info'), 'CFBundleVersion'])['out'].strip()
     states = check_status('before')
+    downloads = [n for n in a.downloads.split(',') if n]
+    unknown = [n for n in downloads if n not in DOWNLOADERS]
+    if unknown:
+        p.error(f'unknown --downloads: {unknown}')
     steps = [('1', lambda: install_gate(a.listed_npm, a.reported_npm)), ('2', containment), ('3', lambda: outbound(password)),
              ('4', check_retired_hooks), ('5', machine_health)]
+    if downloads:
+        steps.append(('2', lambda: real_downloads(downloads)))
     for key, step in steps:
         if key in layers:
             try:

@@ -22,7 +22,8 @@ enum StatusCommand {
         let bundled = NetworkFilterControl.bundled
         let layers = [
             LayerRules.installGate(engineAvailable: engine, engineRunning: running, wanted: wants(.installGate), configured: protection?.package.configured,
-                                   routed: protection?.package.routed ?? false, listening: protection?.package.listening ?? false),
+                                   routed: protection?.package.routed ?? false, listening: protection?.package.listening ?? false,
+                                   routingMatches: protection?.package.routingMatches ?? true),
             LayerRules.containment(engineAvailable: engine, engineRunning: running, wanted: wants(.containment),
                                    routed: protection?.scripts.routed ?? false, listening: protection?.scripts.listening ?? false),
             LayerRules.outboundControl(bundled: bundled || snapshot != nil, wanted: wants(.outboundControl), extensionState: .unknown, filterEnabled: nil,

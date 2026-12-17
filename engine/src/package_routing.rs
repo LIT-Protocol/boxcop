@@ -1,19 +1,27 @@
 //! Reversible user `.npmrc` routing. Never changes scoped registries or credentials.
 
-use crate::fs_util::{atomic_write, fstat_fd, lstat_path, open_readonly_nofollow};
+use crate::fs_util::{
+    atomic_write, current_uid, flock_exclusive, flock_unlock, fstat_fd, lstat_path, open_lock_file,
+    open_readonly_nofollow, private_directory,
+};
 use crate::json_util::canonical;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::json;
 use std::fs::{self, File};
 use std::io::Read;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::LazyLock;
 
 pub const BEGIN: &str = "# BEGIN BOXCOP PACKAGE PROTECTION";
 pub const END: &str = "# END BOXCOP PACKAGE PROTECTION";
+/// Legacy fixed-port registry URL. `PackageRuntime::default()` now binds an ephemeral
+/// loopback port (`0`) and writes `block_for_port(port)` instead.
 pub const REGISTRY: &str = "http://127.0.0.1:8794/npm/";
+/// Legacy fixed-port managed block kept for migration and backwards-compatible helpers.
 pub const BLOCK: &str = "# BEGIN BOXCOP PACKAGE PROTECTION\nregistry=http://127.0.0.1:8794/npm/\n# END BOXCOP PACKAGE PROTECTION\n";
+const MANUAL_REVIEW: &str = "Existing BoxCop routing needs manual review";
 pub const SCOPE: &str = "User npm/pnpm defaults; project settings, environment overrides, caches and direct URLs can bypass";
 
 static REGISTRY_LINE_RE: LazyLock<Regex> =
@@ -58,20 +66,87 @@ pub fn managed_port(text: &str) -> Option<u16> {
     single_managed_block(text).map(|(_, port)| port)
 }
 
-fn read_receipt(receipt: &Path) -> Result<Value, String> {
-    let file = open_readonly_nofollow(receipt).map_err(|e| e.to_string())?;
-    let st = fstat_fd(&file).map_err(|e| e.to_string())?;
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RoutingReceipt {
+    created: bool,
+    added_newline: bool,
+    #[serde(default)]
+    port: Option<u16>,
+}
+
+/// Serialize `.npmrc` read-modify-write transactions across both registry routing
+/// (`package-protection`) and install-script routing (`script-protection`).
+/// Always acquired after any per-service `control.lock` and never while calling back
+/// into runtime state.
+pub(crate) fn with_npmrc_lock<T>(
+    state: &Path,
+    f: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    let uid = current_uid();
+    let parent_ok = state
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .and_then(|p| {
+            let st = match lstat_path(p) {
+                Ok(st) => st,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    private_directory(p).ok()?;
+                    lstat_path(p).ok()?
+                }
+                Err(_) => return None,
+            };
+            (st.is_dir() && st.uid == uid && !st.is_sticky() && (st.permissions() & 0o022) == 0)
+                .then_some(p)
+        });
+    let lock_dir = if let Some(p) = parent_ok {
+        p
+    } else {
+        private_directory(state).map_err(|e| e.to_string())?;
+        state
+    };
+    let lock_path = lock_dir.join(".npmrc-routing.lock");
+    let lock_file = open_lock_file(&lock_path).map_err(|e| e.to_string())?;
+    let lock_stat = fstat_fd(&lock_file).map_err(|e| e.to_string())?;
+    if !lock_stat.is_reg() || lock_stat.uid != uid {
+        return Err("BoxCop routing lock file is not an owned regular file".into());
+    }
+    if lock_stat.permissions() != 0o600 {
+        lock_file
+            .set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|e| e.to_string())?;
+    }
+    loop {
+        match flock_exclusive(&lock_file, false) {
+            Ok(()) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    let res = f();
+    flock_unlock(&lock_file);
+    res
+}
+
+fn read_receipt(receipt: &Path) -> Result<(RoutingReceipt, Vec<u8>), String> {
+    let file = open_readonly_nofollow(receipt).map_err(|_| MANUAL_REVIEW.to_string())?;
+    let st = fstat_fd(&file).map_err(|_| MANUAL_REVIEW.to_string())?;
     if !st.is_reg() {
-        return Err("BoxCop routing receipt is not a regular file".into());
+        return Err(MANUAL_REVIEW.into());
     }
     let mut bytes = Vec::new();
     file.take(64 * 1024 + 1)
         .read_to_end(&mut bytes)
-        .map_err(|e| e.to_string())?;
+        .map_err(|_| MANUAL_REVIEW.to_string())?;
     if bytes.len() > 64 * 1024 {
-        return Err("BoxCop routing receipt is too large".into());
+        return Err(MANUAL_REVIEW.into());
     }
-    serde_json::from_slice(&bytes).map_err(|e| e.to_string())
+    let parsed: RoutingReceipt =
+        serde_json::from_slice(&bytes).map_err(|_| MANUAL_REVIEW.to_string())?;
+    if parsed.port == Some(0) {
+        return Err(MANUAL_REVIEW.into());
+    }
+    Ok((parsed, bytes))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -138,41 +213,58 @@ pub fn enable_for_port(home: &Path, state: &Path, port: u16) -> Result<(), Strin
     if port == 0 {
         return Err("Invalid registry proxy port".into());
     }
+    with_npmrc_lock(state, || enable_for_port_locked(home, state, port))
+}
+
+fn enable_for_port_locked(home: &Path, state: &Path, port: u16) -> Result<(), String> {
     let path = home.join(".npmrc");
     let receipt = state.join("npm-routing.json");
     let text = read_config(&path)?;
     let target_block = block_for_port(port);
     if text.contains(BEGIN) || text.contains(END) {
         let Some((existing_block, existing_port)) = single_managed_block(&text) else {
-            return Err("Existing BoxCop routing needs manual review".into());
+            return Err(MANUAL_REVIEW.into());
         };
-        if !receipt.exists() {
-            return Err("Existing BoxCop routing needs manual review".into());
+        let (existing_receipt, old_receipt_bytes) = read_receipt(&receipt)?;
+        match existing_receipt.port {
+            Some(recorded) if recorded == existing_port => {}
+            None if existing_port == 8794 => {}
+            _ => return Err(MANUAL_REVIEW.into()),
         }
         if default_registry(&text) != registry_url(existing_port) {
             return Err("Another registry setting overrides BoxCop routing".into());
         }
-        let existing_receipt = read_receipt(&receipt)?;
-        let created = existing_receipt
-            .get("created")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let added_newline = existing_receipt
-            .get("added_newline")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let receipt_port = existing_receipt.get("port").and_then(|v| v.as_u64());
-        if receipt_port != Some(u64::from(port)) {
+        if UNSCOPED_CRED_RE.is_match(&text) {
+            return Err(
+                "Scope npm credentials to their registry before enabling protection".into(),
+            );
+        }
+        if replace_registry_host(&text)
+            .as_deref()
+            .is_some_and(|v| v.eq_ignore_ascii_case("always"))
+        {
+            return Err(
+                "Remove replace-registry-host=always from ~/.npmrc before enabling protection so private registries are not redirected to BoxCop"
+                    .into(),
+            );
+        }
+        let receipt_updated = existing_receipt.port != Some(port);
+        if receipt_updated {
             let receipt_bytes = canonical(&json!({
-                "created": created,
-                "added_newline": added_newline,
+                "created": existing_receipt.created,
+                "added_newline": existing_receipt.added_newline,
                 "port": port,
             }))?;
             atomic_write(&receipt, &receipt_bytes).map_err(|e| e.to_string())?;
         }
         if existing_port != port {
             let updated = text.replacen(existing_block, &target_block, 1);
-            atomic_write(&path, updated.as_bytes()).map_err(|e| e.to_string())?;
+            if let Err(err) = atomic_write(&path, updated.as_bytes()) {
+                if receipt_updated {
+                    let _ = atomic_write(&receipt, &old_receipt_bytes);
+                }
+                return Err(err.to_string());
+            }
         }
         return Ok(());
     }
@@ -203,11 +295,18 @@ pub fn enable_for_port(home: &Path, state: &Path, port: u16) -> Result<(), Strin
         updated.push('\n');
     }
     updated.push_str(&target_block);
-    atomic_write(&path, updated.as_bytes()).map_err(|e| e.to_string())?;
+    if let Err(err) = atomic_write(&path, updated.as_bytes()) {
+        let _ = fs::remove_file(&receipt);
+        return Err(err.to_string());
+    }
     Ok(())
 }
 
 pub fn disable(home: &Path, state: &Path) -> Result<(), String> {
+    with_npmrc_lock(state, || disable_locked(home, state))
+}
+
+fn disable_locked(home: &Path, state: &Path) -> Result<(), String> {
     let path = home.join(".npmrc");
     let receipt = state.join("npm-routing.json");
     let text = read_config(&path)?;
@@ -221,28 +320,17 @@ pub fn disable(home: &Path, state: &Path) -> Result<(), String> {
                 .into(),
         );
     };
-    let value: Value = if receipt.exists() {
-        read_receipt(&receipt)?
-    } else {
-        json!({})
+    let value = match lstat_path(&receipt) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => RoutingReceipt::default(),
+        Err(_) => return Err(MANUAL_REVIEW.into()),
+        Ok(_) => read_receipt(&receipt)?.0,
     };
     let suffix = text.ends_with(existing_block);
     let mut restored = text.replacen(existing_block, "", 1);
-    if suffix
-        && value
-            .get("added_newline")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false)
-        && restored.ends_with('\n')
-    {
+    if suffix && value.added_newline && restored.ends_with('\n') {
         restored.pop();
     }
-    if restored.is_empty()
-        && value
-            .get("created")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false)
-    {
+    if restored.is_empty() && value.created {
         fs::remove_file(&path).map_err(|e| e.to_string())?;
     } else {
         atomic_write(&path, restored.as_bytes()).map_err(|e| e.to_string())?;

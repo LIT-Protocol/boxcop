@@ -79,8 +79,11 @@ final class ProtectionStatusTests: XCTestCase {
         XCTAssertEqual(LayerRules.installGate(engineAvailable: false, engineRunning: false, wanted: true, configured: nil, routed: false, listening: false).state, .unavailable)
         XCTAssertEqual(LayerRules.installGate(engineAvailable: true, engineRunning: true, wanted: true, configured: false, routed: false, listening: false).state, .unavailable)
         XCTAssertEqual(LayerRules.installGate(engineAvailable: true, engineRunning: true, wanted: false, configured: true, routed: false, listening: false).state, .off)
-        // Routed without a listener is not enforcing.
+        // Routed without a listener or with mismatched/stale routing is not enforcing.
         XCTAssertEqual(LayerRules.installGate(engineAvailable: true, engineRunning: false, wanted: true, configured: true, routed: true, listening: false).state, .needsSetup)
+        let mismatch = LayerRules.installGate(engineAvailable: true, engineRunning: true, wanted: true, configured: true, routed: true, listening: true, routingMatches: false)
+        XCTAssertEqual(mismatch.state, .needsSetup)
+        XCTAssertTrue(mismatch.detail.contains("does not match"))
         XCTAssertEqual(LayerRules.containment(engineAvailable: true, engineRunning: true, wanted: true, routed: true, listening: false).state, .needsSetup)
         XCTAssertEqual(LayerRules.containment(engineAvailable: true, engineRunning: true, wanted: false, routed: false, listening: false).state, .off)
 
@@ -137,8 +140,11 @@ final class ProtectionStatusTests: XCTestCase {
     func testEngineProtectionStatusDecoding() {
         let wire = #"{"schema":"boxcop.protection-status.v1","package":{"configured":true,"routed":true,"listening":false},"scripts":{"routed":false,"listening":false}}"#
         let status = EngineProtectionStatus.decode(Data(wire.utf8))
-        XCTAssertEqual(status?.package, .init(configured: true, routed: true, listening: false))
+        XCTAssertEqual(status?.package, .init(configured: true, routed: true, listening: false, routingMatches: true))
         XCTAssertEqual(status?.scripts, .init(routed: false, listening: false))
+        let mismatchedWire = #"{"schema":"boxcop.protection-status.v1","package":{"configured":true,"routed":true,"listening":true,"routing_matches":false},"scripts":{"routed":false,"listening":false}}"#
+        let mismatched = EngineProtectionStatus.decode(Data(mismatchedWire.utf8))
+        XCTAssertEqual(mismatched?.package, .init(configured: true, routed: true, listening: true, routingMatches: false))
         XCTAssertNil(EngineProtectionStatus.decode(Data(wire.replacingOccurrences(of: ".v1", with: ".v2").utf8)))
         XCTAssertNil(EngineProtectionStatus.decode(Data("{}".utf8)))
     }

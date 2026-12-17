@@ -13,7 +13,9 @@ use crate::package_proxy::{
     UpstreamClient,
 };
 use crate::package_routing;
-use crate::package_scripts::{tighten_private_dir, ControlServer};
+use crate::package_scripts::{
+    acquire_control_lock, tighten_private_dir, try_lock_existing_control, ControlServer,
+};
 use crate::security_events::FIREWALL_LOG;
 use base64::Engine as _;
 use rand::{rngs::SysRng, TryRng};
@@ -277,10 +279,25 @@ impl PackageRuntime {
     }
 
     fn run_action(self: &Arc<Self>, operation: &str) {
+        if self.lock_state().closed {
+            self.lock_state().busy = false;
+            return;
+        }
         let res = if operation == "disable" {
-            package_routing::disable(&self.home, &self.directory).map(|()| {
-                self.stop_server();
-                self.lock_state().message = "Package routing disabled".to_string();
+            let offline_lock = if self.has_server() {
+                Ok(None)
+            } else {
+                try_lock_existing_control(
+                    &self.directory,
+                    "package-protection",
+                    "package protection",
+                )
+            };
+            offline_lock.and_then(|_lock| {
+                package_routing::disable(&self.home, &self.directory).map(|()| {
+                    self.stop_server();
+                    self.lock_state().message = "Package routing disabled".to_string();
+                })
             })
         } else {
             self.enable_inner()
@@ -299,6 +316,16 @@ impl PackageRuntime {
         let public = base64::engine::general_purpose::STANDARD
             .decode(channel["public_key"].as_str().unwrap_or(""))
             .map_err(|_| "Invalid package feed public key".to_string())?;
+        // Validate and tighten the state directory before reading pins, rotating, or
+        // touching routing so a symlinked directory can never be mutated.
+        tighten_private_dir(&self.directory, "package-protection")?;
+        if let Some(existing_port) = self.lock_state().server.as_ref().map(|s| s.port) {
+            package_routing::enable_for_port(&self.home, &self.directory, existing_port)?;
+            return Ok(());
+        }
+        // Acquire exclusive ownership before any key rotation, store bootstrap, or key creation.
+        let sock_path = self.directory.join("control.sock");
+        let control_lock = acquire_control_lock(&sock_path, "package protection")?;
         let pin = self.directory.join("public.key");
         let mut rotated = None;
         if pin.exists() {
@@ -316,11 +343,6 @@ impl PackageRuntime {
                 )?)));
             }
         }
-        if let Some(existing_port) = self.lock_state().server.as_ref().map(|s| s.port) {
-            package_routing::enable_for_port(&self.home, &self.directory, existing_port)?;
-            return Ok(());
-        }
-        tighten_private_dir(&self.directory, "package-protection")?;
         let existing_store = rotated.or_else(|| self.lock_state().store.clone());
         let mut store = match existing_store {
             Some(s) => s,
@@ -381,10 +403,11 @@ impl PackageRuntime {
             }
         };
         let fw_for_status = firewall.clone();
-        let control = match ControlServer::start_registry(
-            self.directory.join("control.sock"),
+        let control = match ControlServer::start_registry_with_lock(
+            sock_path,
             server.identity(),
             Arc::new(move || firewall_status_json(&fw_for_status)),
+            control_lock,
         ) {
             Ok(ctrl) => ctrl,
             Err(err) => {

@@ -220,16 +220,24 @@ pub fn protection_status_value(
     let script_dir = Path::new(&arguments[1]).join("script-protection");
     let shell = script_dir.join("boxcop-script-shell");
     let configured = bundled_channel().ok().flatten().is_some();
-    let package_routed = package_routing::status(&home_path)
-        .map(|s| s.managed)
-        .unwrap_or(true);
     let scripts_routed = package_scripts::routing_status(&home_path, &shell)
         .map(|(managed, _)| managed)
         .unwrap_or(true);
-    let package_up = match registry_port {
-        Some(port) => package_proxy::verify_registry_endpoint_on(&package_dir, port),
-        None => package_proxy::verify_registry_endpoint(&package_dir),
+    let verified_registry_port = match registry_port {
+        Some(port) => {
+            package_proxy::verify_registry_endpoint_on(&package_dir, port).then_some(port)
+        }
+        None => package_proxy::discover_registry_port(&package_dir),
     };
+    let (package_routed, package_routing_matches) = match verified_registry_port {
+        Some(port) => package_routing::status_for_port(&home_path, port)
+            .map(|s| (s.managed, s.configured))
+            .unwrap_or((true, false)),
+        None => package_routing::status(&home_path)
+            .map(|s| (s.managed, false))
+            .unwrap_or((true, false)),
+    };
+    let package_up = verified_registry_port.is_some();
     let scripts_up = match script_port {
         Some(port) => package_scripts::verify_script_endpoint_on(&script_dir, port),
         None => package_scripts::verify_script_endpoint(&script_dir),
@@ -240,6 +248,7 @@ pub fn protection_status_value(
             "configured": configured,
             "routed": package_routed,
             "listening": package_up,
+            "routing_matches": package_routing_matches,
         },
         "scripts": {
             "routed": scripts_routed,

@@ -89,7 +89,7 @@ upgrades for existing installations.
 
 | Layer | Enforcement boundary | When BoxCop app is quit | When config/data fails |
 | --- | --- | --- | --- |
-| **Install gate** | `~/.npmrc` -> ephemeral `127.0.0.1` proxy (UDS + HMAC verified) | **Fails closed**: routed npm/pnpm installs fail (unless another process binds the freed port) and `--registry-url` exits `1`. | Stale feed (>24 h) keeps enforcing and warns; bad signatures are rejected. |
+| **Install gate** | `~/.npmrc` -> ephemeral `127.0.0.1` proxy (UDS + HMAC verified) | **Fails closed unless port is reused**: routed `npm`/`pnpm` installs keep targeting the last port in `~/.npmrc` and fail unless another local process binds that stale port; `--registry-url` exits `1`. | Stale feed (>24 h) keeps enforcing and warns; bad signatures are rejected. |
 | **Containment** | `script-shell` -> `sandbox-exec` + ephemeral `127.0.0.1` proxy (UDS + HMAC verified) | **Fails closed (network)**: newly started scripts run sandboxed with all network denied. | Unreachable/untrusted `control.sock` or failed HMAC check leaves `PROXY_PORT` and `REGISTRY_PORT` empty and denies all network access. |
 | **Outbound control** | `NEFilterDataProvider` (root sysext) | **Keeps enforcing**: runs independently of the GUI app. | Missing/corrupt threat list or preference file **fails open** to logging-only and reports `Needs setup`. |
 | **Credential protection** *(opt-in beta)* | Endpoint Security `AUTH_OPEN` + copy/link/rename events (root sysext) | **Keeps enforcing**: runs independently of the GUI app. | Unresolved paths / unknown scope **fail open** to avoid wedging the OS; gaps and failures surface as `degraded`. |
@@ -135,15 +135,20 @@ BoxCop does **not** claim to stop:
    and the registry proxy (install gate) now use ephemeral loopback ports
    discovered over owner-only Unix sockets (`LOCAL_PEERCRED`/`SO_PEERCRED`) and
    verified via domain-separated, port-bound per-start HMAC-SHA256
-   challenge-responses, preventing pre-binding and spoofed status probes. The
-   containment proxy also requires mandatory per-run `Proxy-Authorization`
-   tokens on all hosts. Because `HTTP_PROXY` and package-manager clients speak
-   plaintext TCP without per-connection server authentication, a port-reuse
-   TOCTOU window remains for the full lifetime of an already-started script
-   (including detached descendants) or package-manager invocation after any
-   engine stop, crash, or restart; registry package requests themselves also
-   remain unauthenticated read-only queries against public registries (see
-   [local-service-discovery.md](local-service-discovery.md)).
+   challenge-responses, preventing spoofed status probes and pre-binding a fixed
+   port before first start. The containment proxy also requires mandatory
+   per-run `Proxy-Authorization` tokens on all hosts. Because `HTTP_PROXY` and
+   package-manager clients speak plaintext TCP without per-connection server
+   authentication (and `npm`/`pnpm`/`pip`/`uv` never perform the HMAC handshake),
+   a port-reuse window remains (a) for the full lifetime of an already-started
+   script (including detached descendants) or package-manager invocation after
+   any engine stop, crash, or restart, and (b) for **newly started** `npm`/`pnpm`
+   installs throughout registry-proxy downtime (quit, crash, failed startup,
+   uninstall without disabling, or pre-enable login gap) because the managed
+   `~/.npmrc` block deliberately retains the last port `P` to avoid silently
+   falling back to the public registry. Registry package requests (and loopback
+   TCP `/status`) also remain unauthenticated and share counters, logs, and
+   slots (see [local-service-discovery.md](local-service-discovery.md)).
 
 ## Supply-chain integrity of BoxCop itself
 

@@ -30,12 +30,15 @@ STATE = HOME / 'Library/Application Support/BoxCop'
 WORK = HOME / 'SentinelLab/boxcop-acceptance'
 NODE_BIN = WORK / 'node/bin'
 def discover_registry():
-    p = subprocess.run([str(ENGINE), '--registry-url', '--data-dir', str(STATE)],
-                       capture_output=True, text=True, timeout=10)
-    return p.stdout.strip() if p.returncode == 0 else ''
+    try:
+        p = subprocess.run([str(ENGINE), '--registry-url', '--data-dir', str(STATE)],
+                           capture_output=True, text=True, timeout=10)
+        return p.stdout.strip() if p.returncode == 0 else ''
+    except (OSError, subprocess.TimeoutExpired):
+        return ''
 
 
-REGISTRY = discover_registry()
+REGISTRY = ''
 SOCKET = '/var/run/local.boxcop.network.sock'
 DNS_PORT, HTTP_PORT = 5354, 8099
 MARKER = '# boxcop-acceptance-marker'
@@ -100,45 +103,55 @@ def check_status(label):
 # ---------------------------------------------------------------- layer 1
 def install_gate(listed, reported):
     global REGISTRY
-    if not REGISTRY:
-        REGISTRY = discover_registry()
+    REGISTRY = discover_registry()
     reg = run(['npm', 'config', 'get', 'registry'])
     routed = bool(REGISTRY) and reg['rc'] == 0 and reg['out'].strip() == REGISTRY + '/npm/'
     record('install_gate', 'npm-routed-through-boxcop', routed, registry=reg['out'].strip(), discovered=REGISTRY)
+    if not routed:
+        why = 'registry proxy unavailable or unverified' if not REGISTRY else 'npm is not routed to the verified registry proxy'
+        skip('install_gate', 'test-package-blocked', why)
+        skip('install_gate', 'feed-confirmed-release-blocked', why)
+        skip('install_gate', 'feed-reported-release-blocked', why)
+        skip('install_gate', 'benign-package-installs-and-runs', why)
+        if not REGISTRY:
+            skip('install_gate', 'pypi-test-package-blocked', why)
+            skip('install_gate', 'pypi-benign-package-downloads', why)
+            skip('install_gate', 'block-recorded-for-events', why)
+            return
+    else:
+        d = fresh('gate-test-package')
+        (d / 'package.json').write_text('{"name":"gate-a","version":"1.0.0"}')
+        r = run(['npm', 'install', 'boxcop-test-malware', '--no-audit', '--no-fund'], cwd=d)
+        installed = (d / 'node_modules/boxcop-test-malware').exists()
+        record('install_gate', 'test-package-blocked', r['rc'] != 0 and not installed and 'BOXCOP_KNOWN_MALWARE' in (r['out'] + r['err']),
+               rc=r['rc'], names_boxcop='BOXCOP_KNOWN_MALWARE' in (r['out'] + r['err']), on_disk=installed, npm_error=r['err'][-600:])
 
-    d = fresh('gate-test-package')
-    (d / 'package.json').write_text('{"name":"gate-a","version":"1.0.0"}')
-    r = run(['npm', 'install', 'boxcop-test-malware', '--no-audit', '--no-fund'], cwd=d)
-    installed = (d / 'node_modules/boxcop-test-malware').exists()
-    record('install_gate', 'test-package-blocked', r['rc'] != 0 and not installed and 'BOXCOP_KNOWN_MALWARE' in (r['out'] + r['err']),
-           rc=r['rc'], names_boxcop='BOXCOP_KNOWN_MALWARE' in (r['out'] + r['err']), on_disk=installed, npm_error=r['err'][-600:])
-
-    for tier, release, code in (('confirmed', listed, 'BOXCOP_KNOWN_MALWARE'), ('reported', reported, 'BOXCOP_REPORTED_MALWARE')):
-        if not release:
-            skip('install_gate', f'feed-{tier}-release-blocked', 'no release supplied')
-            continue
-        name, version = release.rsplit('@', 1)
-        base = name.split('/')[-1]
-        status, body = http_get(f'{REGISTRY}/npm/{name}/-/{base}-{version}.tgz')
-        record('install_gate', f'feed-{tier}-release-blocked', status == 403 and code in body,
-               release=release, http_status=status, body=body[:300])
-        if status != 403:  # only ask npm for real malware once the gate has shown it refuses it
-            continue
-        d = fresh('gate-' + tier)
-        (d / 'package.json').write_text('{"name":"gate-l","version":"1.0.0"}')
-        r = run(['npm', 'install', release, '--no-audit', '--no-fund', '--ignore-scripts'], cwd=d)
-        on_disk = (d / 'node_modules' / name).exists()
-        output = r['out'] + r['err']
-        record('install_gate', f'feed-{tier}-exact-version-fails-and-names-boxcop',
-               r['rc'] != 0 and not on_disk and code in output,
-               release=release, rc=r['rc'], on_disk=on_disk, names_boxcop=code in output, npm_error=r['err'][-500:])
-    d = fresh('gate-benign')
-    (d / 'package.json').write_text('{"name":"gate-b","version":"1.0.0"}')
-    r = run(['npm', 'install', 'is-number@7.0.0', '--no-audit', '--no-fund'], cwd=d)
-    ok = (d / 'node_modules/is-number/package.json').exists()
-    uses = run(['node', '-e', 'console.log(require("is-number")(42))'], cwd=d)
-    record('install_gate', 'benign-package-installs-and-runs', r['rc'] == 0 and ok and uses['out'].strip() == 'true',
-           rc=r['rc'], on_disk=ok, program_output=uses['out'].strip(), npm_error=r['err'][-300:])
+        for tier, release, code in (('confirmed', listed, 'BOXCOP_KNOWN_MALWARE'), ('reported', reported, 'BOXCOP_REPORTED_MALWARE')):
+            if not release:
+                skip('install_gate', f'feed-{tier}-release-blocked', 'no release supplied')
+                continue
+            name, version = release.rsplit('@', 1)
+            base = name.split('/')[-1]
+            status, body = http_get(f'{REGISTRY}/npm/{name}/-/{base}-{version}.tgz')
+            record('install_gate', f'feed-{tier}-release-blocked', status == 403 and code in body,
+                   release=release, http_status=status, body=body[:300])
+            if status != 403:  # only ask npm for real malware once the gate has shown it refuses it
+                continue
+            d = fresh('gate-' + tier)
+            (d / 'package.json').write_text('{"name":"gate-l","version":"1.0.0"}')
+            r = run(['npm', 'install', release, '--no-audit', '--no-fund', '--ignore-scripts'], cwd=d)
+            on_disk = (d / 'node_modules' / name).exists()
+            output = r['out'] + r['err']
+            record('install_gate', f'feed-{tier}-exact-version-fails-and-names-boxcop',
+                   r['rc'] != 0 and not on_disk and code in output,
+                   release=release, rc=r['rc'], on_disk=on_disk, names_boxcop=code in output, npm_error=r['err'][-500:])
+        d = fresh('gate-benign')
+        (d / 'package.json').write_text('{"name":"gate-b","version":"1.0.0"}')
+        r = run(['npm', 'install', 'is-number@7.0.0', '--no-audit', '--no-fund'], cwd=d)
+        ok = (d / 'node_modules/is-number/package.json').exists()
+        uses = run(['node', '-e', 'console.log(require("is-number")(42))'], cwd=d)
+        record('install_gate', 'benign-package-installs-and-runs', r['rc'] == 0 and ok and uses['out'].strip() == 'true',
+               rc=r['rc'], on_disk=ok, program_output=uses['out'].strip(), npm_error=r['err'][-300:])
 
     py = sys.executable
     d = fresh('gate-pypi')
@@ -234,8 +247,10 @@ def contained_checks(fake, planted):
            bool(res) and res.get('key') == 'denied:EPERM' and res.get('npmrc_read') == 'denied:EPERM'
            and res.get('token') == 'absent' and res.get('kept') == 'kept',
            key=res.get('key'), npmrc=res.get('npmrc_read'), token=res.get('token'), ordinary_variable=res.get('kept'))
-    record('containment', 'nested-npm-keeps-boxcop-registry', bool(res) and res.get('nested_registry') == REGISTRY + '/npm/',
-           nested_registry=res.get('nested_registry'))
+    expected_registry = discover_registry() or REGISTRY
+    record('containment', 'nested-npm-keeps-boxcop-registry',
+           bool(res) and bool(expected_registry) and res.get('nested_registry') == expected_registry + '/npm/',
+           nested_registry=res.get('nested_registry'), discovered=expected_registry)
     record('containment', 'install-script-has-no-network', bool(res) and refused(res.get('curl')) and refused(res.get('direct')),
            via_proxy=res.get('curl'), direct=res.get('direct'))
     log = STATE / 'script-protection/blocked-connections.json'

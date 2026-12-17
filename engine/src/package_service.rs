@@ -8,6 +8,7 @@ use crate::package_channel::bundled_channel;
 use crate::package_intelligence::PolicyStore;
 use crate::package_proxy::fetch_verified_status_with_port;
 use crate::package_routing;
+use crate::package_scripts::try_lock_existing_control;
 use serde_json::{json, Value};
 use std::fs;
 use std::path::Path;
@@ -95,7 +96,10 @@ pub fn management_main(argv: &[String]) -> i32 {
         if op == "enable" {
             return Err("Turn on package protection in the BoxCop app".into());
         } else if op == "disable" {
-            package_routing::disable(&home_dir(), &state_directory())?;
+            let state_dir = state_directory();
+            let _lock =
+                try_lock_existing_control(&state_dir, "package-protection", "package protection")?;
+            package_routing::disable(&home_dir(), &state_dir)?;
         }
         management_status(None)
     })();

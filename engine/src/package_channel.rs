@@ -6,6 +6,7 @@ use crate::local_package_policy::state_directory;
 use crate::package_intelligence::{verify, Policy, PolicyStore, MAX_BYTES};
 use crate::package_proxy::fetch_verified_status_with_port;
 use crate::package_routing;
+use crate::package_scripts::try_lock_existing_control;
 use crate::package_transport::{download, DownloadResponse};
 use base64::Engine as _;
 use serde_json::{json, Value};
@@ -345,7 +346,11 @@ pub fn management_main(args: &[String]) -> i32 {
     let op = args[0].as_str();
     let res: Result<(), String> = match op {
         "enable" => Err("Turn on package protection in the BoxCop app".into()),
-        "disable" => package_routing::disable(&home, &state_directory()),
+        "disable" => {
+            let state_dir = state_directory();
+            try_lock_existing_control(&state_dir, "package-protection", "package protection")
+                .and_then(|_lock| package_routing::disable(&home, &state_dir))
+        }
         _ => Ok(()),
     };
     match res {

@@ -22,6 +22,17 @@ def command(args):
     return subprocess.run(args, capture_output=True, text=True, timeout=30)
 
 
+def discover_npm_registry():
+    engine = Path('/Applications/BoxCop.app/Contents/Resources/engine/boxcop-engine')
+    state = Path.home() / 'Library/Application Support/BoxCop'
+    try:
+        res = subprocess.run([str(engine), '--registry-url', '--data-dir', str(state), '--format', 'npm'],
+                             capture_output=True, text=True, timeout=10)
+        return res.stdout.strip() if res.returncode == 0 else ''
+    except (OSError, subprocess.TimeoutExpired):
+        return ''
+
+
 def status(request='credential-protection-status'):
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
         connection.settimeout(15)
@@ -179,14 +190,14 @@ console.log(JSON.stringify({output,times,blocked,churnBlocked}));
             probe = subprocess.run([args.cursor, str(script), json.dumps(operations)], env=env, capture_output=True, text=True, timeout=60)
             assert probe.returncode == 0, probe.stderr[-1000:]
             observed = json.loads(probe.stdout)
+            expected_npm_registry = discover_npm_registry()
             for op, actual in zip(operations, observed['output']):
                 if op['mode'] == 'npm':
                     if op['key'] == 'registry':
-                        val = actual['value'] or ''
-                        m = __import__('re').fullmatch(r'http://127\.0\.0\.1:([1-9][0-9]{0,4})/npm/', val)
-                        right = bool(m) and int(m.group(1)) <= 65535
+                        right = bool(expected_npm_registry) and actual['value'] == expected_npm_registry
                     else: right = actual['value'] == str(Path.home() / 'Library/Application Support/BoxCop/script-protection/boxcop-script-shell')
-                    record(op['name'], actual['error'] is None and right, value=actual['value'], error=actual['error'])
+                    record(op['name'], actual['error'] is None and right, value=actual['value'],
+                           expected=expected_npm_registry if op['key'] == 'registry' else None, error=actual['error'])
                     continue
                 expected = op['deny'] and args.expected == 'deny'
                 record(op['name'], actual['error'] is None and actual['denied'] == expected, denied=actual['denied'], error=actual['error'])

@@ -135,15 +135,25 @@ These are not fixed. Most are design limits that need more than a patch.
   port-bound HMAC-SHA256 challenge-responses (`boxcop-script-proxy-v1` and
   `boxcop-registry-proxy-v1`). The containment proxy requires a valid per-run
   token (stored as a keyed HMAC tag and constant-time checked) for every host
-  including `DEFAULT_HOSTS`. Status probes for the registry proxy verify
-  `/_boxcop/identity` and read status JSON directly from `control.sock`, and
+  including `DEFAULT_HOSTS`. Status probes for the registry proxy read
+  `{port, proof, status}` atomically in one `GET /status` request over
+  `control.sock` and verify that proof against TCP `/_boxcop/identity`, and
   `boxcop-engine --registry-url` discovers/verifies the active URL for `pip`,
   `uv`, and the containment wrapper's `REGISTRY_PORT` parameter. Residual
   limits: (1) a port-reuse window remains for the lifetime of an already-started
   script or package-manager invocation after any engine stop, crash, or restart;
-  (2) `npm`/`pnpm`/`pip`/`uv` package requests themselves remain unauthenticated
-  read-only plaintext loopback TCP (no credentials are forwarded or embedded in
-  `~/.npmrc`). See [local-service-discovery.md](local-service-discovery.md).
+  (2) for the registry proxy specifically, `PackageRuntime::close()` deliberately
+  keeps the managed `~/.npmrc` block naming the last port (to avoid silently
+  falling back to the public registry), so **newly started** `npm`/`pnpm`
+  invocations during downtime (quit, crash, failed startup, uninstall without
+  disabling) also target that stale port until BoxCop restarts and rewrites
+  `~/.npmrc` or routing is disabled — failing closed unless another local
+  process binds the stale port; (3) `npm`/`pnpm`/`pip`/`uv` never run the HMAC
+  handshake — their package requests (and loopback TCP `/status`) remain
+  unauthenticated plaintext loopback TCP (read-only public queries, no
+  credentials forwarded or embedded in `~/.npmrc`, though ordinary requests
+  affect counters, logs, and slots). See
+  [local-service-discovery.md](local-service-discovery.md).
 - **The Endpoint Security handler is serial and unmuted.** Every file open on
   the machine passes through it (non-agent and write-only opens now take a
   zero-lock fast path, but kernel-level path/process muting is still needed to

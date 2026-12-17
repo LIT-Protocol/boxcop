@@ -96,8 +96,18 @@ public enum AgentHookHealth: Equatable, Sendable {
 /// What the engine's one-shot `--protection-status` prints.
 public struct EngineProtectionStatus: Decodable, Equatable, Sendable {
     public struct Package: Decodable, Equatable, Sendable {
-        public let configured: Bool, routed: Bool, listening: Bool
-        public init(configured: Bool, routed: Bool, listening: Bool) { self.configured = configured; self.routed = routed; self.listening = listening }
+        public let configured: Bool, routed: Bool, listening: Bool, routingMatches: Bool
+        enum CodingKeys: String, CodingKey { case configured, routed, listening, routingMatches = "routing_matches" }
+        public init(configured: Bool, routed: Bool, listening: Bool, routingMatches: Bool = true) {
+            self.configured = configured; self.routed = routed; self.listening = listening; self.routingMatches = routingMatches
+        }
+        public init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            configured = try container.decode(Bool.self, forKey: .configured)
+            routed = try container.decode(Bool.self, forKey: .routed)
+            listening = try container.decode(Bool.self, forKey: .listening)
+            routingMatches = try container.decodeIfPresent(Bool.self, forKey: .routingMatches) ?? true
+        }
     }
     public struct Scripts: Decodable, Equatable, Sendable {
         public let routed: Bool, listening: Bool
@@ -118,15 +128,18 @@ public enum LayerRules {
     public static let engineMissing = "This build does not include the BoxCop engine."
 
     public static func installGate(engineAvailable: Bool, engineRunning: Bool, wanted: Bool, configured: Bool?, routed: Bool, listening: Bool,
-                                   stale: Bool = false, feedDate: String? = nil, busy: Bool = false, summary: String? = nil) -> LayerStatus {
+                                   routingMatches: Bool = true, stale: Bool = false, feedDate: String? = nil, busy: Bool = false, summary: String? = nil) -> LayerStatus {
         guard engineAvailable else { return .init(.installGate, .unavailable, engineMissing) }
         if configured == false { return .init(.installGate, .unavailable, "This build has no malware feed channel configured.") }
         if busy { return .init(.installGate, .working, summary ?? "Updating package protection.") }
-        if routed && listening {
+        if routed && listening && routingMatches {
             let dated = feedDate.map { "Feed dated \(String($0.prefix(10)))." } ?? "npm and pnpm installs go through the local check."
             return .init(.installGate, .on, stale ? "On, but the malware feed is out of date. BoxCop will retry the update." : dated)
         }
         if engineRunning, wanted || routed, let summary { return .init(.installGate, .needsSetup, summary) }
+        if routed && listening && !routingMatches {
+            return .init(.installGate, .needsSetup, "npm and pnpm routing does not match the running BoxCop check. Review ~/.npmrc or choose Fix to repair it.")
+        }
         if routed { return .init(.installGate, .needsSetup, engineRunning ? "npm and pnpm are routed to BoxCop but the local check is not answering. Choose Fix to restart it." : "npm and pnpm are routed to BoxCop but its engine is not running. Open BoxCop to start it.") }
         if wanted { return .init(.installGate, .needsSetup, engineRunning ? "Package routing is inactive. Choose Fix to enable it." : "Waiting for the BoxCop engine to start.") }
         return .init(.installGate, .off, "Turn on the install gate in BoxCop.")

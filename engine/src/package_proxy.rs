@@ -4,7 +4,7 @@ use crate::engine::WallClock;
 use crate::event_log::EventLog;
 use crate::fs_util::{
     atomic_write, current_uid, flock_exclusive, open_lock_file, open_readonly_nofollow,
-    parse_timestamp, private_directory,
+    parse_timestamp, private_directory, random_hex,
 };
 use crate::http_util::{
     accept_backoff, bind_loopback, read_http_request, write_http_response, HttpRequest, Semaphore,
@@ -15,8 +15,8 @@ use crate::local_package_policy::state_directory as package_state_directory;
 use crate::package_exceptions::Exceptions;
 use crate::package_intelligence::{package_name, parse_version, PolicyStore, MAX_BYTES};
 use crate::package_scripts::{
-    discover_verified_endpoint, fetch_control_status, handle_identity_challenge,
-    verify_endpoint_on, DeadlineReader, ProxyIdentity,
+    discover_verified_endpoint, fetch_control_status_with_challenge, handle_identity_challenge,
+    verify_endpoint_on, verify_proxy_identity, DeadlineReader, ProxyIdentity,
 };
 use crate::package_transport::{download_conditional, ConditionalDownload, DownloadResponse};
 use base64::Engine as _;
@@ -1456,20 +1456,21 @@ pub fn verify_registry_endpoint_on(directory: &Path, expected_port: u16) -> bool
     verify_endpoint_on(directory, expected_port)
 }
 
-/// Verify the live registry proxy TCP endpoint via `control.sock` + HMAC challenge-response,
-/// then fetch the firewall status JSON directly over the owner-only `control.sock`
-/// (avoiding any TCP port-reuse TOCTOU between verification and reading status).
+/// Atomically fetch the registry proxy's port, challenge-bound HMAC proof, and
+/// firewall status JSON in a single request over `control.sock`, then verify that
+/// exact proof against `127.0.0.1:<port>/_boxcop/identity` over TCP so port and
+/// status cannot come from different engine generations.
 pub fn fetch_verified_status_with_port(directory: &Path) -> Option<(u16, Value)> {
-    let port = discover_verified_endpoint(directory)?;
-    let status = fetch_control_status(directory)?;
-    Some((port, status))
+    let nonce = random_hex(16);
+    let (port, proof, status) = fetch_control_status_with_challenge(directory, &nonce)?;
+    verify_proxy_identity(port, &nonce, &proof).then_some((port, status))
 }
 
 /// One-shot CLI helper: `boxcop-engine --registry-url [--data-dir <abs>] [--format base|npm|pnpm|pypi]`.
 /// Verifies the active registry proxy via `control.sock` and `/_boxcop/identity` before printing.
 pub fn registry_url_main(arguments: &[String]) -> i32 {
     let mut data_dir: Option<PathBuf> = None;
-    let mut format = "base";
+    let mut format: Option<&str> = None;
     let mut idx = 0;
     while idx < arguments.len() {
         match arguments[idx].as_str() {
@@ -1491,11 +1492,11 @@ pub fn registry_url_main(arguments: &[String]) -> i32 {
                     eprintln!("usage: --registry-url [--data-dir <abs-path>] [--format base|npm|pnpm|pypi]");
                     return 2;
                 };
-                if !matches!(val.as_str(), "base" | "npm" | "pnpm" | "pypi") {
+                if format.is_some() || !matches!(val.as_str(), "base" | "npm" | "pnpm" | "pypi") {
                     eprintln!("usage: --registry-url [--data-dir <abs-path>] [--format base|npm|pnpm|pypi]");
                     return 2;
                 }
-                format = val.as_str();
+                format = Some(val.as_str());
                 idx += 2;
             }
             _ => {
@@ -1514,7 +1515,7 @@ pub fn registry_url_main(arguments: &[String]) -> i32 {
         eprintln!("BoxCop registry proxy is unavailable or could not be verified.");
         return 1;
     };
-    let suffix = match format {
+    let suffix = match format.unwrap_or("base") {
         "npm" => "/npm/",
         "pnpm" => "/pnpm/",
         "pypi" => "/pypi/simple/",
@@ -1944,11 +1945,17 @@ fn handle_request(
                 .header("User-Agent")
                 .is_some_and(|ua| ua.contains("pnpm/"));
             let value = firewall.npm(target, &base, pnpm_client, compact)?;
+            if stop.load(Ordering::Acquire) {
+                return Ok(());
+            }
             respond_json(stream, is_head, 200, &value, "application/json", None);
             return Ok(());
         }
         if target.starts_with("/pypi/simple/") {
             let value = firewall.pypi(target, &base)?;
+            if stop.load(Ordering::Acquire) {
+                return Ok(());
+            }
             respond_json(
                 stream,
                 is_head,
@@ -1983,6 +1990,9 @@ fn handle_request(
     })();
 
     if let Err(err) = outcome {
+        if stop.load(Ordering::Acquire) {
+            return;
+        }
         match err {
             FirewallError::Blocked(verdict) => {
                 firewall.record_blocked(&verdict);
@@ -2111,6 +2121,9 @@ fn stream_artifact_response(
     let mut art = firewall
         .upstream
         .stream_artifact(if is_head { "HEAD" } else { "GET" }, url)?;
+    if stop.load(Ordering::Acquire) {
+        return Ok(());
+    }
     if let Some(size) = art.content_length {
         if size > ARTIFACT_LIMIT {
             return Err(FirewallError::Upstream(UpstreamError::SizeLimit(

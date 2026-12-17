@@ -547,7 +547,7 @@ fn retired_hook_cli_self_test_and_protection_status_modes() {
     ));
     let fw = Arc::new(Firewall::new(
         store,
-        vec![0u8; 32],
+        hex::decode(boxcop_engine::fs_util::random_hex(32)).unwrap(),
         Some(Arc::new(StubUpstream)),
         None,
         None,
@@ -589,6 +589,7 @@ fn retired_hook_cli_self_test_and_protection_status_modes() {
     assert_eq!(status["schema"], "boxcop.protection-status.v1");
     assert_eq!(status["package"]["routed"], true);
     assert_eq!(status["package"]["listening"], true);
+    assert_eq!(status["package"]["routing_matches"], true);
     assert_eq!(status["scripts"]["routed"], true);
     assert_eq!(status["scripts"]["listening"], true);
     // Probe recorded nothing blocked
@@ -606,6 +607,7 @@ fn retired_hook_cli_self_test_and_protection_status_modes() {
     )
     .unwrap();
     assert_eq!(status_auto["package"]["listening"], true);
+    assert_eq!(status_auto["package"]["routing_matches"], true);
     assert_eq!(status_auto["scripts"]["listening"], true);
 
     // Random non-BoxCop listener is NOT reported as listening
@@ -622,7 +624,53 @@ fn retired_hook_cli_self_test_and_protection_status_modes() {
     )
     .unwrap();
     assert_eq!(status2["package"]["listening"], false);
+    assert_eq!(status2["package"]["routing_matches"], false);
     assert_eq!(status2["scripts"]["listening"], false);
+
+    // Stale port, overriding registry=, malformed managed block, and symlinked .npmrc
+    // must keep routed=true (for remediation) while setting routing_matches=false.
+    let wrong_port = registry.port.wrapping_add(1).max(1);
+    let npmrc_path = home.join(".npmrc");
+    let data_arg = data.to_string_lossy().into_owned();
+    let original_npmrc = fs::read_to_string(&npmrc_path).unwrap();
+    for bad_npmrc in [
+        package_routing::block_for_port(wrong_port),
+        format!(
+            "{}registry=https://other.example/\n",
+            package_routing::block_for_port(registry.port)
+        ),
+        format!(
+            "{}\nregistry=http://127.0.0.1:{}/npm/\n",
+            package_routing::BEGIN,
+            registry.port
+        ),
+    ] {
+        fs::write(&npmrc_path, &bad_npmrc).unwrap();
+        let bad_st = protection_status_value(
+            &["--data-dir".to_string(), data_arg.clone()],
+            Some(&home),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(bad_st["package"]["routed"], true, "{bad_npmrc}");
+        assert_eq!(bad_st["package"]["listening"], true, "{bad_npmrc}");
+        assert_eq!(bad_st["package"]["routing_matches"], false, "{bad_npmrc}");
+    }
+    let symlink_target = short_root.join("npmrc-target");
+    fs::write(&symlink_target, &original_npmrc).unwrap();
+    fs::remove_file(&npmrc_path).unwrap();
+    symlink(&symlink_target, &npmrc_path).unwrap();
+    let sym_st = protection_status_value(
+        &["--data-dir".to_string(), data_arg],
+        Some(&home),
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(sym_st["package"]["routed"], true);
+    assert_eq!(sym_st["package"]["listening"], true);
+    assert_eq!(sym_st["package"]["routing_matches"], false);
 
     scripts.close();
     registry_control.shutdown();

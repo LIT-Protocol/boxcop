@@ -286,10 +286,14 @@ route a single install by hand:
 
 ```sh
 ENGINE="/Applications/BoxCop.app/Contents/Resources/engine/boxcop-engine"
-npm install --registry="$("$ENGINE" --registry-url --format npm)" --no-audit PACKAGE
-pnpm add --registry="$("$ENGINE" --registry-url --format pnpm)" PACKAGE
-python -m pip install --index-url "$("$ENGINE" --registry-url --format pypi)" PACKAGE
-uv pip install --default-index "$("$ENGINE" --registry-url --format pypi)" PACKAGE
+reg="$("$ENGINE" --registry-url --format npm)" &&
+  npm install --registry="$reg" --no-audit PACKAGE
+reg="$("$ENGINE" --registry-url --format pnpm)" &&
+  pnpm add --registry="$reg" PACKAGE
+index="$("$ENGINE" --registry-url --format pypi)" &&
+  python -m pip install --index-url "$index" PACKAGE
+index="$("$ENGINE" --registry-url --format pypi)" &&
+  uv pip install --default-index "$index" PACKAGE
 ```
 
 npm, pnpm, pip and uv pip are covered by automated tests that run the real
@@ -350,9 +354,9 @@ verified), and note the current `blocked_requests` count:
 
 ```sh
 ENGINE="/Applications/BoxCop.app/Contents/Resources/engine/boxcop-engine"
-REGISTRY_BASE="$("$ENGINE" --registry-url)"
-PYPI_INDEX="$("$ENGINE" --registry-url --format pypi)"
-curl -fsS "$REGISTRY_BASE/status"
+REGISTRY_BASE="$("$ENGINE" --registry-url)" &&
+  PYPI_INDEX="$("$ENGINE" --registry-url --format pypi)" &&
+  curl -fsS "$REGISTRY_BASE/status"
 ```
 
 Create a disposable scratch directory so nothing touches your workspace or

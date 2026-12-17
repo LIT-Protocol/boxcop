@@ -32,6 +32,13 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
+/// Wrappers written by this test process must run the engine Cargo built, not this binary.
+fn use_built_engine() {
+    boxcop_engine::package_scripts::set_engine_executable(std::path::Path::new(env!(
+        "CARGO_BIN_EXE_boxcop-engine"
+    )));
+}
+
 fn random_key() -> [u8; 32] {
     hex::decode(random_hex(32))
         .expect("random_hex emits valid hex")
@@ -325,6 +332,7 @@ fn guard_destination_scoping_exceptions_private_rejection_and_proxy() {
 
     // Unavailable sandbox never touches .npmrc
     let no_sb = TempDir::new().unwrap();
+    use_built_engine();
     let rt = ScriptRuntime::new(
         Some(no_sb.path().to_path_buf()),
         Some(no_sb.path().join("state")),
@@ -921,6 +929,8 @@ fs.writeFileSync(path.join(__dirname, 'build', 'report.json'), JSON.stringify(ou
     let sibling_tgz = sibling_src.join("sibling-pkg-1.0.0.tgz");
     let scoped_tgz = scoped_src.join("boxcop-test-scoped-dep-1.0.0.tgz");
 
+    use_built_engine();
+
     let rt = ScriptRuntime::new(
         Some(home.clone()),
         Some(state.clone()),
@@ -1209,6 +1219,8 @@ fn containment_proxy_discovery_identity_auth_decoy_and_restart() {
 
     // Unavailable before start.
     assert!(!verify_script_endpoint(&state));
+
+    use_built_engine();
 
     let rt = ScriptRuntime::new(
         Some(home.clone()),
@@ -1525,6 +1537,8 @@ fn containment_proxy_discovery_identity_auth_decoy_and_restart() {
         t.join().unwrap();
     }
 
+    use_built_engine();
+
     let rt2 = ScriptRuntime::new(
         Some(home.clone()),
         Some(state.clone()),
@@ -1567,6 +1581,7 @@ fn wrapper_verifies_proxy_identity_rejects_decoy_and_recovers_after_restart() {
         fs::create_dir_all(d).unwrap();
     }
     let receiver = TestReceiver::start(b"VERIFIED_PROXY_OK");
+    use_built_engine();
     let rt = ScriptRuntime::new(
         Some(home.clone()),
         Some(state.clone()),
@@ -1708,6 +1723,8 @@ fn wrapper_verifies_proxy_identity_rejects_decoy_and_recovers_after_restart() {
     assert!(big_out.contains("CURL_FAIL"), "{big_out}");
     big_ctrl.shutdown();
     big_t.join().unwrap();
+
+    use_built_engine();
 
     let rt2 = ScriptRuntime::new(
         Some(home.clone()),
@@ -1856,6 +1873,7 @@ fn control_server_locking_shutdown_framing_and_runguard_auth() {
     fs::create_dir_all(&upg_home).unwrap();
     fs::create_dir_all(&upg_state).unwrap();
     fs::set_permissions(&upg_state, fs::Permissions::from_mode(0o755)).unwrap();
+    use_built_engine();
     let rt_upg = ScriptRuntime::new(
         Some(upg_home.clone()),
         Some(upg_state.clone()),
@@ -1875,6 +1893,7 @@ fn control_server_locking_shutdown_framing_and_runguard_auth() {
         0o700
     );
     // Second ScriptRuntime on the same directory fails without disturbing rt_upg.
+    use_built_engine();
     let rt_dup = ScriptRuntime::new(
         Some(upg_home),
         Some(upg_state.clone()),
@@ -1892,6 +1911,7 @@ fn control_server_locking_shutdown_framing_and_runguard_auth() {
 
     let sym_state = root.join("sym-state");
     std::os::unix::fs::symlink(&upg_state, &sym_state).unwrap();
+    use_built_engine();
     let rt_sym = ScriptRuntime::new(
         Some(root.join("sym-home")),
         Some(sym_state),

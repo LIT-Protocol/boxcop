@@ -28,7 +28,7 @@ broader ecosystem coverage, then optional team workflows.
    `LaunchAgents`); improve temporary exceptions so retried short-lived commands
    (`git`, `ssh`) do not immediately re-block; validate live interactive
    workflows across all recognized agents.
-4. **Strengthen outbound control.** Subdomain/wildcard matching, per-app rules
+4. **Strengthen outbound control.** Per-app rules
    keyed to code-signing identity, out-of-band threat-list updates between app
    releases, and restricting connection-history reads to the signed app.
 5. **Broaden machine health.** General OSV vulnerability matching alongside

@@ -3,7 +3,7 @@
 
 Resolves the newest upstream commit of the list, downloads the list and LICENSE at
 that exact revision, validates them with the same host rules the Swift runtime
-uses, and rewrites desktop/macos/Resources/ThreatDomains. Run locally to commit a
+uses, records which entries are public suffixes (those match only themselves), and rewrites desktop/macos/Resources/ThreatDomains. Run locally to commit a
 new snapshot, or in the release job so every release ships the current list.
 Standard library only.
 """
@@ -23,6 +23,7 @@ SOURCE = 'HaGeZi Threat Intelligence Feeds Mini'
 REPO = 'hagezi/dns-blocklists'
 LIST_PATH = 'wildcard/tif.mini-onlydomains.txt'
 LICENSE_PATH = 'LICENSE'
+PSL_URL = 'https://publicsuffix.org/list/public_suffix_list.dat'
 DESTINATION = Path(__file__).resolve().parents[1] / 'Resources/ThreatDomains'
 # Must match NetworkThreatPolicy / NetworkThreatProtection limits.
 MAX_BYTES = 8 * 1024 * 1024
@@ -32,13 +33,18 @@ MIN_DOMAINS = 1_000
 MIN_RATIO_OF_PREVIOUS = 0.5
 NEVER_LISTED = ['apple.com', 'google.com', 'github.com', 'cloudflare.com',
                 'anthropic.com', 'openai.com', 'example.com',
-                # Matching is exact-host, so name the hosts themselves. A list that blocks
-                # BoxCop's own update, feed or model downloads could not be repaired by an update.
+                # A list that blocks BoxCop's own update, feed, registry or model hosts could
+                # not be repaired by an update. Entries cover their subdomains at runtime, so
+                # parse() rejects these hosts and every parent domain of them (for example
+                # githubusercontent.com or npmjs.org), not only exact entries.
                 'www.apple.com', 'www.google.com', 'www.github.com', 'api.github.com',
                 'raw.githubusercontent.com', 'objects.githubusercontent.com',
                 'release-assets.githubusercontent.com', 'codeload.github.com', 'huggingface.co',
                 'registry.npmjs.org', 'pypi.org', 'files.pythonhosted.org', 'crates.io',
-                'api.anthropic.com', 'api.openai.com']
+                'nodejs.org', 'api.anthropic.com', 'api.openai.com']
+# Must describe NetworkThreatPolicy.match.
+MATCHING = ('listed domain and its subdomains, at DNS label boundaries; '
+            'an entry in exactOnly (a public suffix) matches only itself')
 LABEL = re.compile(r'[a-z0-9-]{1,63}')
 SHA = re.compile(r'[0-9a-f]{40}')
 
@@ -87,6 +93,49 @@ def normalize(value):
     return host
 
 
+def covering_domains(host):
+    """host and its parent domains down to two labels: what a listed entry must not be."""
+    labels = host.split('.')
+    return ['.'.join(labels[i:]) for i in range(len(labels) - 1)]
+
+
+def blocked_protected_hosts(domains):
+    """Listed entries that would block a host BoxCop needs, exactly or as a parent domain."""
+    return sorted({parent for host in NEVER_LISTED for parent in covering_domains(host)} & domains)
+
+
+def public_suffixes(data):
+    """The ICANN section of the Public Suffix List: plain rules, `*.` parents, `!` exceptions.
+
+    Names registered under one of these belong to unrelated owners, so a listed entry
+    that is itself a public suffix must not cover its subdomains. The private section
+    (hosting platforms that asked to be treated as suffixes) is left to the list author.
+    """
+    text = data.decode('utf-8')
+    start, end = text.find('// ===BEGIN ICANN DOMAINS==='), text.find('// ===END ICANN DOMAINS===')
+    if start < 0 or end < start:
+        raise RefreshError('Public Suffix List has no ICANN section')
+    plain, wildcard, exceptions = set(), set(), set()
+    for raw in text[start:end].splitlines():
+        rule = raw.strip().split()[0] if raw.strip() else ''
+        if not rule or rule.startswith('//'):
+            continue
+        target = exceptions if rule.startswith('!') else wildcard if rule.startswith('*.') else plain
+        try:
+            target.add(rule.removeprefix('!').removeprefix('*.').encode('idna').decode().lower())
+        except UnicodeError:
+            continue
+    if len(plain) < 1000:
+        raise RefreshError('Public Suffix List is implausibly short')
+    return plain, wildcard, exceptions
+
+
+def exact_only(domains, suffixes):
+    """Listed entries that are public suffixes, and so match only themselves at runtime."""
+    plain, wildcard, exceptions = suffixes
+    return sorted(d for d in domains if d in plain or (d.partition('.')[2] in wildcard and d not in exceptions))
+
+
 def parse(data):
     if len(data) > MAX_BYTES:
         raise RefreshError('Threat list exceeds the runtime size limit')
@@ -106,7 +155,7 @@ def parse(data):
         domains.add(host)
     if not MIN_DOMAINS <= len(domains) <= MAX_DOMAINS:
         raise RefreshError(f'Unexpected threat list size: {len(domains)}')
-    listed = sorted(set(NEVER_LISTED) & domains)
+    listed = blocked_protected_hosts(domains)
     if listed:
         raise RefreshError(f'Threat list blocks common service roots: {", ".join(listed)}')
     try:
@@ -134,6 +183,7 @@ def refresh(destination=DESTINATION, revision=None, max_age_days=None):
     if b'GNU GENERAL PUBLIC LICENSE' not in license_data or b'Version 3' not in license_data:
         raise RefreshError('Upstream license is no longer GPL-3.0; review before shipping')
     domains, published = parse(data)
+    exact = exact_only(domains, public_suffixes(fetch(PSL_URL)))
     if max_age_days is not None and (datetime.now(timezone.utc) - published).days > max_age_days:
         raise RefreshError(f'Newest upstream list was published {published.isoformat()}; refusing a stale release list')
 
@@ -149,8 +199,9 @@ def refresh(destination=DESTINATION, revision=None, max_age_days=None):
         'sourceURL': raw + LIST_PATH,
         'sha256': hashlib.sha256(data).hexdigest(),
         'license': 'GPL-3.0',
-        'matching': 'exact hostname only',
+        'matching': MATCHING,
         'count': len(domains),
+        'exactOnly': exact,
     }
     if previous.get('sha256') == manifest['sha256']:
         manifest['retrievedAt'] = previous.get('retrievedAt', manifest['retrievedAt'])

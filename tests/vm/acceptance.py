@@ -99,11 +99,15 @@ def run(args):
         flags += f' --listed-npm {args.listed_npm}'
     if args.reported_npm:
         flags += f' --reported-npm {args.reported_npm}'
+    if args.downloads:
+        if not set(args.downloads) <= set('abcdefghijklmnopqrstuvwxyz,'):
+            sys.exit('--downloads takes comma-separated package names')
+        flags += f' --downloads {args.downloads}'
     stdin = None
     if args.sudo:
         flags += ' --sudo-stdin'
         stdin = json.loads((LAB / 'credentials.json').read_text())['password'] + '\n'
-    p = ssh(args, f'~/{GUEST_PY} ~/{GUEST_WORK}/guest_acceptance.py {flags}', stdin=stdin, timeout=1800, check=False)
+    p = ssh(args, f'~/{GUEST_PY} ~/{GUEST_WORK}/guest_acceptance.py {flags}', stdin=stdin, timeout=5400 if args.downloads else 1800, check=False)
     try:
         report = json.loads(p.stdout)
     except ValueError:
@@ -128,6 +132,7 @@ def main():
     r.add_argument('--layers', default='1,2,3,4,5')
     r.add_argument('--listed-npm', default='', help='a published name@version the feed marks confirmed malware')
     r.add_argument('--reported-npm', default='', help='a published name@version the feed marks reported, not confirmed')
+    r.add_argument('--downloads', default='', help='also install these for real with contained scripts (large): puppeteer,cypress,prisma')
     r.add_argument('--sudo', action='store_true', help='allow the scoped test resolver needed for the outbound checks')
     a = p.parse_args()
     resolve_host(a)

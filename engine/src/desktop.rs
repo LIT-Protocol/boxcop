@@ -597,6 +597,11 @@ pub fn main_with_args(arguments: &[String]) -> i32 {
 }
 
 pub fn main_entry() -> i32 {
+    // Install scripts carry arbitrary bytes in their arguments and environment.
+    let mut raw = std::env::args_os().skip(1);
+    if raw.next().is_some_and(|first| first == "--script-env") {
+        return containment::script_env_main(&raw.collect::<Vec<_>>());
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     main_with_args(&args)
 }

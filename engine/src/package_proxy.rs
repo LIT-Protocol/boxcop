@@ -34,8 +34,51 @@ use url::Url;
 
 type HmacSha256 = Hmac<Sha256>;
 
-pub const METADATA_LIMIT: usize = 32 * 1024 * 1024;
-pub const NPM_FULL_METADATA_LIMIT: usize = 64 * 1024 * 1024;
+/// Compact npm metadata for a package with many versions passes 32 MiB
+/// (`@prisma/client` is 37 MiB).
+pub const METADATA_LIMIT: usize = 64 * 1024 * 1024;
+/// Full npm metadata lists every version ever published. `@prisma/client` is 66 MiB.
+pub const NPM_FULL_METADATA_LIMIT: usize = 128 * 1024 * 1024;
+/// Up to 16 requests are processed at once. Each may hold a response up to this size;
+/// only one at a time may hold a larger one (see `LargeMetadataScope`), so the larger
+/// limits above add one large response to the worst case, not sixteen.
+pub const LARGE_METADATA_THRESHOLD: usize = 32 * 1024 * 1024;
+
+static LARGE_METADATA: Mutex<()> = Mutex::new(());
+thread_local! {
+    /// `None` outside a request. Inside one, the lock once a large response was met.
+    static LARGE_SCOPE: std::cell::RefCell<Option<Option<std::sync::MutexGuard<'static, ()>>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Lives for one proxied request on its thread. A response larger than
+/// `LARGE_METADATA_THRESHOLD` met during it takes a process-wide lock that is held until
+/// the request is finished, so the parsed and re-serialized copies are covered too.
+pub struct LargeMetadataScope(());
+
+impl LargeMetadataScope {
+    pub fn enter() -> Self {
+        LARGE_SCOPE.with(|scope| *scope.borrow_mut() = Some(None));
+        Self(())
+    }
+}
+
+impl Drop for LargeMetadataScope {
+    fn drop(&mut self) {
+        LARGE_SCOPE.with(|scope| *scope.borrow_mut() = None);
+    }
+}
+
+fn hold_large_metadata() {
+    LARGE_SCOPE.with(|scope| {
+        if let Some(held) = scope.borrow_mut().as_mut() {
+            if held.is_none() {
+                *held = Some(LARGE_METADATA.lock().unwrap_or_else(|e| e.into_inner()));
+            }
+        }
+    });
+}
+
 pub const NPM_INSTALL_MEDIA_TYPE: &str = "application/vnd.npm.install-v1+json";
 pub const ARTIFACT_LIMIT: u64 = 1024 * 1024 * 1024;
 
@@ -402,11 +445,23 @@ impl UpstreamClient for HttpUpstream {
         if resp.status() != 200 {
             return Err(UpstreamError::Status(resp.status()));
         }
+        // A response past the threshold is read, and its request finished, one at a time.
+        let mut reader = resp.into_reader();
         let mut data = Vec::new();
-        resp.into_reader()
-            .take((limit as u64).saturating_add(1))
+        let threshold = limit.min(LARGE_METADATA_THRESHOLD);
+        (&mut reader)
+            .take(threshold as u64)
             .read_to_end(&mut data)
             .map_err(|e| UpstreamError::Transport(e.to_string()))?;
+        if data.len() == threshold {
+            if limit > threshold {
+                hold_large_metadata();
+            }
+            (&mut reader)
+                .take((limit - threshold) as u64 + 1)
+                .read_to_end(&mut data)
+                .map_err(|e| UpstreamError::Transport(e.to_string()))?;
+        }
         if data.len() > limit {
             return Err(UpstreamError::SizeLimit(format!(
                 "Registry metadata exceeds limit of {} MiB",
@@ -1643,6 +1698,7 @@ fn handle_request(
         );
         return;
     };
+    let _large_metadata = LargeMetadataScope::enter();
     let base = format!("http://{expected_host}");
     let mut current_item: Option<Value> = None;
 

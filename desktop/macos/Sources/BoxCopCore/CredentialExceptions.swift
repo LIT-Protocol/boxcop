@@ -12,11 +12,15 @@ public struct CredentialExceptions {
         }
     }
     private var blocked: [UUID: Access] = [:]
+    private var order: [UUID] = []
     private var approved: [Access: TimeInterval] = [:]
     public init() {}
     public mutating func record(_ id: UUID, access: Access) {
         // Retain only the recent events offered by the UI; all maps are bounded.
-        if blocked.count >= 50 { blocked.removeAll() }
+        // The oldest goes first, so the newest blocks stay approvable.
+        order.removeAll { $0 == id || blocked[$0] == nil }
+        while order.count >= 50 { blocked[order.removeFirst()] = nil }
+        order.append(id)
         blocked[id] = access
     }
     public mutating func approve(_ id: UUID, now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {

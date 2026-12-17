@@ -31,15 +31,13 @@ enum CredentialFileIndex {
         let policy = CredentialProtectionPolicy(homeDirectories: homes)
         var snapshot = Snapshot()
         for home in homes {
-            var names = [".aws/credentials", ".config/gcloud/application_default_credentials.json", ".npmrc", ".pypirc", ".netrc"]
-            names += ["id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", "id_ecdsa_sk", "id_ed25519_sk"].map { ".ssh/" + $0 }
-            // Enumeration is bounded; oversized caches remain covered by path rules.
-            if let enumerator = FileManager.default.enumerator(at: URL(fileURLWithPath: home + "/.aws/sso/cache"), includingPropertiesForKeys: nil, options: [.skipsSubdirectoryDescendants]) {
-                var count = 0
-                while let url = enumerator.nextObject() as? URL, count < 1024 {
-                    count += 1
-                    if url.pathExtension == "json" { names.append(".aws/sso/cache/" + url.lastPathComponent) }
-                }
+            var names = Array(CredentialProtectionPolicy.files.keys)
+            names += CredentialProtectionPolicy.conventionalSSHKeys.map { ".ssh/" + $0 }
+            // Every entry is put through the same policy as ES events below, so the index
+            // never protects a file the path rules would allow at its canonical path.
+            for (folder, depth) in [(".ssh", 1), (".aws/sso/cache", 1), (".gnupg/private-keys-v1.d", 1),
+                                    (".config/gcloud/legacy_credentials", 2)] {
+                names += entries(home: home, folder: folder, depth: depth)
             }
             for name in names {
                 let path = home + "/" + name
@@ -59,5 +57,19 @@ enum CredentialFileIndex {
             }
         }
         return snapshot
+    }
+
+    /// Up to 1024 entries per folder; oversized folders remain covered by path rules.
+    /// A folder that is itself a link (`~/.ssh` kept in a dotfiles checkout) enumerates
+    /// as empty unless resolved first. Names stay relative to the logical folder.
+    private static func entries(home: String, folder: String, depth: Int) -> [String] {
+        var names: [String] = []
+        let root = URL(fileURLWithPath: home + "/" + folder).resolvingSymlinksInPath()
+        guard let enumerator = FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil) else { return [] }
+        while let url = enumerator.nextObject() as? URL, names.count < 1024 {
+            if enumerator.level >= depth { enumerator.skipDescendants() }
+            names.append(folder + "/" + url.pathComponents.suffix(enumerator.level).joined(separator: "/"))
+        }
+        return names
     }
 }

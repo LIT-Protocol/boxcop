@@ -7,7 +7,11 @@ final class CredentialProtectionPolicyTests: XCTestCase {
     func testCredentialReadsDeniedForBothScopesAndAllConfiguredHomes() {
         for home in ["/Users/alice", "/Volumes/Homes/bob"] {
             for file in [".aws/credentials", ".aws/sso/cache/session.json", ".ssh/id_ed25519",
-                         ".config/gcloud/application_default_credentials.json", ".npmrc", ".pypirc", ".netrc"] {
+                         ".config/gcloud/application_default_credentials.json", ".pypirc", ".netrc",
+                         ".ssh/work_github", ".ssh/config_work", ".ssh/known_hosts_key", ".config/gh/hosts.yml", ".kube/config", ".docker/config.json",
+                         ".git-credentials", ".azure/msal_token_cache.json", ".config/gcloud/credentials.db",
+                         ".config/gcloud/legacy_credentials/a@example.com/adc.json",
+                         ".gnupg/private-keys-v1.d/ABCDEF.key", ".gnupg/secring.gpg"] {
                 for scope in [CredentialProtectionPolicy.Scope.agent, .installer] {
                     guard case .deny = policy.evaluate(path: home + "/" + file, reads: true, scope: scope) else {
                         return XCTFail("Expected credential denial: \(file)")
@@ -23,7 +27,13 @@ final class CredentialProtectionPolicyTests: XCTestCase {
     func testDoesNotBlockUnrelatedFilesOrPublicKeys() {
         for path in ["/Users/alice2/.aws/credentials", "/Users/alice/.aws/credentials.backup",
                      "/Users/alice/.ssh/id_ed25519.pub", "/Users/alice/.ssh/known_hosts",
-                     "/Users/alice/project/.npmrc", "/Users/alice/.aws/config"] {
+                     "/Users/alice/project/.npmrc", "/Users/alice/.aws/config",
+                     // npm treats an unreadable user configuration as empty and would
+                     // drop BoxCop's registry routing, so it stays readable.
+                     "/Users/alice/.npmrc",
+                     "/Users/alice/.ssh/config", "/Users/alice/.ssh/config.d/work", "/Users/alice/.ssh/authorized_keys",
+                     "/Users/alice/.ssh/known_hosts.old", "/Users/alice/.ssh/work_github.pub",
+                     "/Users/alice/.gnupg/pubring.kbx", "/Users/alice/.docker/daemon.json", "/Users/alice/.kube/cache/x"] {
             XCTAssertEqual(policy.evaluate(path: path, reads: true, scope: .agent), .allow)
         }
     }

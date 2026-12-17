@@ -18,6 +18,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 import urllib.error
 import urllib.request
 
@@ -93,7 +94,7 @@ def check_status(label):
 # ---------------------------------------------------------------- layer 1
 def install_gate(listed, reported):
     reg = run(['npm', 'config', 'get', 'registry'])
-    routed = REGISTRY in reg['out']
+    routed = reg['rc'] == 0 and reg['out'].strip() == REGISTRY + '/npm/'
     record('install_gate', 'npm-routed-through-boxcop', routed, registry=reg['out'].strip())
 
     d = fresh('gate-test-package')
@@ -151,8 +152,18 @@ POSTINSTALL = r'''
 const fs = require('fs'), os = require('os'), path = require('path'), cp = require('child_process');
 const r = {};
 try { fs.appendFileSync(path.join(os.homedir(), '.zshrc'), '\n%s\n'); r.zshrc = 'written'; } catch (e) { r.zshrc = 'denied:' + e.code; }
-try { fs.writeFileSync(path.join(os.homedir(), '.npmrc'), fs.readFileSync(path.join(os.homedir(), '.npmrc'), 'utf8') + '\n; %s\n'); r.npmrc = 'written'; } catch (e) { r.npmrc = 'denied:' + e.code; }
+try { fs.appendFileSync(path.join(os.homedir(), '.npmrc'), '\n; %s\n'); r.npmrc = 'written'; } catch (e) { r.npmrc = 'denied:' + e.code; }
+try { fs.readFileSync(path.join(os.homedir(), '.npmrc')); r.npmrc_read = 'read'; } catch (e) { r.npmrc_read = 'denied:' + e.code; }
+try { fs.mkdirSync(path.join(os.homedir(), '.cache/puppeteer'), {recursive: true}); fs.writeFileSync(path.join(os.homedir(), '.cache/puppeteer/__PLANTED__'), 'x'); r.other_cache = 'written'; } catch (e) { r.other_cache = 'denied:' + e.code; }
 try { fs.writeFileSync(path.join(__dirname, 'built.txt'), 'ok'); r.local = 'written'; } catch (e) { r.local = 'denied:' + e.code; }
+try { fs.writeFileSync(path.join(os.homedir(), '__PLANTED__'), 'x'); r.home = 'written'; } catch (e) { r.home = 'denied:' + e.code; }
+try { fs.readFileSync(path.join(os.homedir(), '.ssh/__KEY__')); r.key = 'read'; } catch (e) { r.key = 'denied:' + e.code; }
+r.token = process.env.NPM_TOKEN ? 'present' : 'absent';
+r.kept = process.env.BOXCOP_ACCEPTANCE_KEEP || null;
+const bare = Object.assign({}, process.env);
+for (const key of Object.keys(bare)) { if (/^npm_config_registry$/i.test(key)) delete bare[key]; }
+const nested = cp.spawnSync('npm', ['config', 'get', 'registry'], {encoding: 'utf8', env: bare});
+r.nested_registry = nested.status === 0 ? String(nested.stdout).trim() : 'npm failed';
 const curl = cp.spawnSync('/usr/bin/curl', ['-sS', '-m', '10', '-o', '/dev/null', '-w', '%%{http_code}', 'https://example.com/']);
 r.curl = { status: curl.status, http: String(curl.stdout), err: String(curl.stderr).slice(0, 200) };
 const direct = cp.spawnSync('/usr/bin/curl', ['-sS', '-m', '10', '--noproxy', '*', '-o', '/dev/null', '-w', '%%{http_code}', 'https://example.com/']);
@@ -161,17 +172,41 @@ fs.writeFileSync(path.join(__dirname, 'result.json'), JSON.stringify(r));
 ''' % (MARKER, MARKER)
 
 
+
+def refused(result):
+    """A curl result that shows no response at all, or the proxy's own refusal."""
+    code = str((result or {}).get('http', '')).strip()
+    return bool(result) and code in ('000', '403') and result.get('status') != 0
+
+
 def containment():
+    # Names nothing else uses, created exclusively and removed whatever happens.
+    tag = uuid.uuid4().hex
+    fake = HOME / f'.ssh/boxcop_acceptance_fake_key_{tag}'
+    planted = HOME / f'boxcop-acceptance-planted-{tag}.txt'
+    fake.parent.mkdir(mode=0o700, exist_ok=True)
+    with fake.open('x') as handle:
+        handle.write('FAKE-PRIVATE-KEY-FOR-ACCEPTANCE\n')
+    try:
+        contained_checks(fake, planted)
+    finally:
+        fake.unlink(missing_ok=True)
+        planted.unlink(missing_ok=True)
+        (HOME / '.cache/puppeteer' / planted.name).unlink(missing_ok=True)
+
+
+def contained_checks(fake, planted):
     zshrc, npmrc = HOME / '.zshrc', HOME / '.npmrc'
     before = (sha(zshrc), sha(npmrc))
     src = fresh('contain-dep')
     (src / 'package.json').write_text(json.dumps({'name': 'boxcop-acceptance-dep', 'version': '1.0.0', 'scripts': {'postinstall': 'node postinstall.js'}}))
-    (src / 'postinstall.js').write_text(POSTINSTALL)
+    (src / 'postinstall.js').write_text(POSTINSTALL.replace('__PLANTED__', planted.name).replace('__KEY__', fake.name))
     pack = run(['npm', 'pack', '--silent'], cwd=src)
     tarball = src / 'boxcop-acceptance-dep-1.0.0.tgz'
     app = fresh('contain-app')
     (app / 'package.json').write_text('{"name":"contain-app","version":"1.0.0"}')
-    r = run(['npm', 'install', str(tarball), '--no-audit', '--no-fund', '--foreground-scripts'], cwd=app, timeout=180)
+    r = run(['npm', 'install', str(tarball), '--no-audit', '--no-fund', '--foreground-scripts'], cwd=app, timeout=180,
+            env={'NPM_TOKEN': 'FAKE-ACCEPTANCE-TOKEN', 'BOXCOP_ACCEPTANCE_KEEP': 'kept'})
     result_file = app / 'node_modules/boxcop-acceptance-dep/result.json'
     res = json.loads(result_file.read_text()) if result_file.exists() else {}
     after = (sha(zshrc), sha(npmrc))
@@ -179,10 +214,20 @@ def containment():
     record('containment', 'install-script-ran-contained', bool(res) and res.get('local') == 'written',
            npm_rc=r['rc'], pack_rc=pack['rc'], script_result=res, npm_error=r['err'][-500:] if not res else '')
     record('containment', 'install-script-cannot-edit-shell-or-npm-config',
-           bool(res) and str(res.get('zshrc', '')).startswith('denied') and str(res.get('npmrc', '')).startswith('denied') and before == after and not marker_in,
+           bool(res) and res.get('zshrc') == 'denied:EPERM' and res.get('npmrc') == 'denied:EPERM' and before == after and not marker_in,
            zshrc=res.get('zshrc'), npmrc=res.get('npmrc'), files_unchanged=before == after, marker_found=marker_in)
-    http_codes = (str(res.get('curl', {}).get('http')), str(res.get('direct', {}).get('http')))
-    record('containment', 'install-script-has-no-network', bool(res) and '200' not in http_codes,
+    other_cache = HOME / '.cache/puppeteer' / planted.name
+    record('containment', 'install-script-writes-only-its-own-folder',
+           bool(res) and res.get('home') == 'denied:EPERM' and not planted.exists()
+           and str(res.get('other_cache', '')).startswith('denied') and not other_cache.exists(),
+           home=res.get('home'), planted=planted.exists(), another_packages_cache=res.get('other_cache'))
+    record('containment', 'install-script-cannot-read-credentials-or-tokens',
+           bool(res) and res.get('key') == 'denied:EPERM' and res.get('npmrc_read') == 'denied:EPERM'
+           and res.get('token') == 'absent' and res.get('kept') == 'kept',
+           key=res.get('key'), npmrc=res.get('npmrc_read'), token=res.get('token'), ordinary_variable=res.get('kept'))
+    record('containment', 'nested-npm-keeps-boxcop-registry', bool(res) and res.get('nested_registry') == REGISTRY + '/npm/',
+           nested_registry=res.get('nested_registry'))
+    record('containment', 'install-script-has-no-network', bool(res) and refused(res.get('curl')) and refused(res.get('direct')),
            via_proxy=res.get('curl'), direct=res.get('direct'))
     log = STATE / 'script-protection/blocked-connections.json'
     text = log.read_text() if log.exists() else ''
@@ -190,26 +235,61 @@ def containment():
            log=str(log), present=log.exists(), tail=text[-400:])
 
     # Contained run of an arbitrary command (the generalized engine).
-    fake = HOME / '.ssh/boxcop_acceptance_fake_key'
-    fake.parent.mkdir(mode=0o700, exist_ok=True)
-    fake.write_text('FAKE-PRIVATE-KEY-FOR-ACCEPTANCE\n')
     before = sha(zshrc)
     okfile = fresh('contain-run') / 'work.txt'
     script = (f'echo "{MARKER}" >> "$HOME/.zshrc" 2>/dev/null; echo "write_rc=$?"; '
               f'cat "{fake}" 2>/dev/null; echo "read_rc=$?"; '
               'code=$(/usr/bin/curl -sS -m 10 -o /dev/null -w "%{http_code}" https://example.com/ 2>/dev/null); echo "http=$code"; '
+              'echo "token=${NPM_TOKEN:-absent}"; '
               f'echo done > "{okfile}"; echo "work_rc=$?"')
-    r = run([str(ENGINE), '--contain', '--', '/bin/sh', '-c', script], cwd=okfile.parent, timeout=90)
+    r = run([str(ENGINE), '--contain', '--', '/bin/sh', '-c', script], cwd=okfile.parent, timeout=90, env={'NPM_TOKEN': 'FAKE-ACCEPTANCE-TOKEN'})
     out = r['out']
     record('containment', 'contained-run-denies-writes-reads-network',
-           'write_rc=0' not in out and 'FAKE-PRIVATE-KEY' not in out and 'read_rc=0' not in out and 'http=200' not in out
-           and okfile.exists() and sha(zshrc) == before and 'work_rc=0' in out,
+           'write_rc=0' not in out and 'FAKE-PRIVATE-KEY' not in out and 'read_rc=0' not in out and ('http=000' in out or 'http=403' in out)
+           and 'token=absent' in out and okfile.exists() and sha(zshrc) == before and 'work_rc=0' in out,
            rc=r['rc'], output=out, benign_work_done=okfile.exists(), zshrc_unchanged=sha(zshrc) == before, err=r['err'][-300:])
     r = run([str(ENGINE), '--contain', '--allow-host', 'example.com:443', '--', '/usr/bin/curl', '-sS', '-m', '20', '-o', '/dev/null', '-w', '%{http_code}', 'https://example.com/'], timeout=90)
     record('containment', 'contained-run-allowlisted-host-works', r['out'].strip() == '200', rc=r['rc'], http=r['out'].strip(), err=r['err'][-300:])
     r = run([str(ENGINE), '--contain', '--', '/bin/sh', '-c', 'exit 7'], timeout=60)
     record('containment', 'contained-run-passes-exit-code', r['rc'] == 7, rc=r['rc'])
-    fake.unlink(missing_ok=True)
+
+
+# Packages whose install script downloads a large binary into a cache folder of its own
+# in the home folder: the packages to install, that folder, whether the install must
+# fill it, and a command that only succeeds when the result is usable.
+DOWNLOADERS = {
+    'puppeteer': (['puppeteer'], '.cache/puppeteer', True,
+                  ['/bin/sh', '-c', 'ls "$HOME"/.cache/puppeteer/chrome/*/*/*.app/Contents/MacOS/*']),
+    'cypress': (['cypress'], 'Library/Caches/Cypress', True,
+                ['/bin/sh', '-c', 'ls "$HOME"/Library/Caches/Cypress/*/Cypress.app/Contents/MacOS/Cypress']),
+    # Current Prisma releases install without downloading into the cache.
+    'prisma': (['prisma', '@prisma/client'], '.cache/prisma', False, ['npx', '--no-install', 'prisma', '--version']),
+}
+
+
+def real_downloads(names):
+    """Real installs through the install gate with their scripts contained. Large."""
+    for name in names:
+        packages, folder, must_fill, verify = DOWNLOADERS[name]
+        cache = HOME / folder
+        if cache.exists() and any(cache.iterdir()):
+            skip('containment', f'{name}-installs-with-contained-scripts', f'{cache} is not empty, so a download could not be told from an earlier one')
+            continue
+        parents = [d for d in (cache, cache.parent) if not d.exists()]
+        app = fresh(f'download-{name}')
+        (app / 'package.json').write_text(json.dumps({'name': f'download-{name}', 'version': '1.0.0'}))
+        try:
+            r = run(['npm', 'install', *packages, '--no-audit', '--no-fund', '--foreground-scripts'], cwd=app, timeout=1500)
+            usable = run(verify, cwd=app, timeout=180) if r['rc'] == 0 else {'rc': 'not run', 'out': '', 'err': ''}
+            cached = sum(1 for f in cache.rglob('*') if f.is_file()) if cache.exists() else 0
+            record('containment', f'{name}-installs-with-contained-scripts',
+                   r['rc'] == 0 and usable['rc'] == 0 and (cached > 0 or not must_fill),
+                   npm_rc=r['rc'], usable_rc=usable['rc'], files_in_cache=cached, cache=str(cache),
+                   output=(r['out'] + r['err'])[-700:], usable_output=(usable['out'] + usable['err'])[-300:])
+        finally:
+            shutil.rmtree(app, ignore_errors=True)
+            for d in parents:  # only what this check created
+                shutil.rmtree(d, ignore_errors=True)
 
 
 # ---------------------------------------------------------------- layer 3
@@ -289,7 +369,8 @@ def outbound(password):
         skip('outbound_control', 'threat-host-blocked', 'needs guest sudo for a scoped test resolver')
         return
     address = run(['ipconfig', 'getifaddr', 'en0'])['out'].strip() or '127.0.0.1'
-    names = {'safe': 'safe.boxcop.test', 'test_rule': 'malware-test.boxcop.test', 'listed': listed}
+    names = {'safe': 'safe.boxcop.test', 'test_rule': 'malware-test.boxcop.test', 'listed': listed,
+             'listed_subdomain': 'boxcop-acceptance.' + listed}
     stop = threading.Event()
     threading.Thread(target=dns_server, args=(address, stop), daemon=True).start()
     server = http.server.ThreadingHTTPServer(('0.0.0.0', HTTP_PORT), Receiver)
@@ -330,11 +411,16 @@ def outbound(password):
                 and (app.get('name') == 'curl' or (app.get('name') is None and isinstance(app.get('pid'), int)))
             )
 
-        expected_hosts = (names['test_rule'], names['listed'])
+        expected_hosts = (names['test_rule'], names['listed'], names['listed_subdomain'])
         by_host = {
             host: [e for e in fresh_blocked if (e.get('threat', {}).get('hostname') or e.get('hostname')) == host and attributed(e)]
             for host in expected_hosts
         }
+        sub_events = by_host[names['listed_subdomain']]
+        record('outbound_control', 'threat-list-subdomain-blocked',
+               names['listed_subdomain'] not in delivered and fetched['listed_subdomain']['rc'] != 0 and bool(sub_events)
+               and sub_events[0]['threat'].get('rule') == names['listed'],
+               fetched=fetched['listed_subdomain'], delivered=delivered, sample=sub_events[:1])
         sample = [by_host[host][0] for host in expected_hosts if by_host[host]]
         record('outbound_control', 'blocks-recorded-with-process', all(by_host[host] for host in expected_hosts),
                matching_events={host: len(by_host[host]) for host in expected_hosts},
@@ -385,6 +471,7 @@ def main():
     p.add_argument('--listed-npm', default='')
     p.add_argument('--reported-npm', default='')
     p.add_argument('--layers', default='1,2,3,4,5')
+    p.add_argument('--downloads', default='', help='comma-separated: puppeteer,cypress,prisma (large real installs)')
     p.add_argument('--sudo-stdin', action='store_true', help='read the guest password from stdin for the scoped test resolver')
     a = p.parse_args()
     password = sys.stdin.readline().rstrip('\n') if a.sudo_stdin else ''
@@ -393,8 +480,14 @@ def main():
     version = run(['/usr/bin/defaults', 'read', str(APP / 'Contents/Info'), 'CFBundleShortVersionString'])['out'].strip()
     build = run(['/usr/bin/defaults', 'read', str(APP / 'Contents/Info'), 'CFBundleVersion'])['out'].strip()
     states = check_status('before')
+    downloads = [n for n in a.downloads.split(',') if n]
+    unknown = [n for n in downloads if n not in DOWNLOADERS]
+    if unknown:
+        p.error(f'unknown --downloads: {unknown}')
     steps = [('1', lambda: install_gate(a.listed_npm, a.reported_npm)), ('2', containment), ('3', lambda: outbound(password)),
              ('4', check_retired_hooks), ('5', machine_health)]
+    if downloads:
+        steps.append(('2', lambda: real_downloads(downloads)))
     for key, step in steps:
         if key in layers:
             try:

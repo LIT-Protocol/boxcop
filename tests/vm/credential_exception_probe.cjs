@@ -14,12 +14,15 @@ const target = path.join(cache, `boxcop-exception-${id}.json`);
 const other = path.join(cache, `boxcop-other-${id}.json`);
 for (const file of [target,other]) fs.writeFileSync(file, 'SYNTHETIC BOXCop fixture\n', {flag:'wx',mode:0o600});
 const start = process.hrtime.bigint();
-let firstAllowed = null, deniedBefore = false, expired = false, childDenied = null, otherDenied = null;
+let firstAllowed = null, deniedBefore = false, expired = false, childDenied = null, otherDenied = null, twinDenied = null, firstDeniedAfter = null;
 function reads(file) {try { fs.readFileSync(file); return true; } catch(e) { if(['EACCES','EPERM'].includes(e.code)) return false; throw e; }}
 function finish() {
  clearInterval(timer);
- const result = {deniedBefore, firstAllowedSeconds:firstAllowed, expired, childDenied, otherDenied,
-   passed:deniedBefore && firstAllowed !== null && expired && childDenied === true && otherDenied === true};
+ // The exception must last the whole five minutes and no longer (sampled once a second).
+ const lasted = firstAllowed !== null && firstDeniedAfter !== null ? firstDeniedAfter - firstAllowed : null;
+ expired = lasted !== null && lasted >= 295 && lasted <= 305;
+ const result = {deniedBefore, firstAllowedSeconds:firstAllowed, allowedForSeconds:lasted, expired, childDenied, otherDenied, twinDenied,
+   passed:deniedBefore && firstAllowed !== null && expired && childDenied === true && otherDenied === true && twinDenied === true};
  fs.writeFileSync(path.join(directory,'result.json'), JSON.stringify(result,null,2));
  for(const file of [target,other]) fs.unlinkSync(file);
 }
@@ -32,9 +35,12 @@ const timer = setInterval(() => {
   const child = cp.spawnSync('/bin/cat',[target],{encoding:'utf8'});
   childDenied = child.status !== 0 && /Operation not permitted|Permission denied/.test(child.stderr);
   otherDenied = !reads(other);
+  // The exception is for this process only, so a second process of the same executable stays denied.
+  const twin = cp.spawnSync(process.execPath, ['-e', 'require("fs").readFileSync(process.argv[1])', target], {encoding:'utf8', env:Object.assign({}, process.env, {ELECTRON_RUN_AS_NODE:'1'})});
+  twinDenied = twin.status !== 0;
  }
- if(firstAllowed !== null && !allowed && elapsed-firstAllowed >= 298) expired = true;
+ if(firstAllowed !== null && !allowed && firstDeniedAfter === null) firstDeniedAfter = elapsed;
  fs.appendFileSync(path.join(directory,'samples.jsonl'),JSON.stringify({elapsed,allowed})+'\n');
- if(expired || elapsed > 600) finish();
+ if(firstDeniedAfter !== null || elapsed > 600) finish();
 },1000);
 process.on('SIGTERM', () => {finish();process.exit(0);});

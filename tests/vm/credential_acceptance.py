@@ -69,7 +69,24 @@ def main():
             paths = [fixture(p) for p in ['.ssh/id_ecdsa_sk', '.ssh/id_ed25519_sk', '.aws/credentials', '.config/gcloud/application_default_credentials.json', '.netrc', '.pypirc']]
             cache = fixture('.aws/sso/cache/boxcop-test-' + uuid.uuid4().hex + '.json')
             assert cache is not None
+            paths += [fixture(p) for p in ['.config/gh/hosts.yml', '.kube/config', '.docker/config.json', '.git-credentials',
+                                           '.ssh/boxcop-test-key-' + uuid.uuid4().hex]]
             paths = [p for p in paths if p] + [cache]
+            # A credential folder that is a link (as with a linked ~/.ssh) must still be indexed.
+            linked_key = None
+            gnupg_keys = Path.home() / '.gnupg/private-keys-v1.d'
+            if not gnupg_keys.exists() and not gnupg_keys.is_symlink():
+                real_keys = Path(work) / 'gnupg-keys'
+                real_keys.mkdir()
+                linked_key = real_keys / 'BOXCOPTEST.key'
+                linked_key.write_text('BOXCOP SYNTHETIC CREDENTIAL FIXTURE\n')
+                made_gnupg = not gnupg_keys.parent.exists()
+                gnupg_keys.parent.mkdir(mode=0o700, exist_ok=True)
+                os.symlink(real_keys, gnupg_keys)
+                if made_gnupg: created.append(gnupg_keys.parent)
+                created.append(gnupg_keys)
+            npmrc = Path.home() / '.npmrc'
+            node_bin = Path.home() / 'SentinelLab/boxcop-acceptance/node/bin'
             public = fixture('.ssh/boxcop-test-' + uuid.uuid4().hex + '.pub')
             assert public is not None
             ordinary = Path(work) / 'ordinary.txt'
@@ -88,6 +105,12 @@ def main():
             case_alias = cache.replace('/.aws/sso/cache/', '/.AWS/SSO/CACHE/')
             if os.path.exists(case_alias): operations.append(dict(name='case alias', path=case_alias, mode='direct', deny=True))
             operations += [dict(name='public key', path=public, mode='direct', deny=False), dict(name='ordinary file', path=str(ordinary), mode='direct', deny=False)]
+            if linked_key: operations.append(dict(name='key in linked credential folder', path=str(linked_key), mode='direct', deny=True))
+            # npm treats an unreadable user configuration as empty, so it must stay readable
+            # and agent-run npm must still report BoxCop's registry and script shell.
+            if npmrc.exists(): operations.append(dict(name='npm configuration stays readable', path=str(npmrc), mode='direct', deny=False))
+            operations.append(dict(name='agent npm registry', mode='npm', key='registry', path=str(node_bin), deny=False))
+            operations.append(dict(name='agent npm script-shell', mode='npm', key='script-shell', path=str(node_bin), deny=False))
             rename_ord = Path(work) / 'rename-ord-src.txt'
             rename_ord.write_text('ordinary fixture')
             swap_ord = Path(work) / 'swap-ord-src.txt'
@@ -110,6 +133,11 @@ const ops = JSON.parse(process.argv[2]); const output = [];
 for (const op of ops) {
  let denied = false, error = null;
  try {
+  if (op.mode === 'npm') {
+   const result = cp.spawnSync(op.path + '/npm', ['config', 'get', op.key], {encoding:'utf8', env:Object.assign({}, process.env, {PATH: op.path + ':/usr/bin:/bin'})});
+   output.push({name:op.name, denied:false, error:result.status === 0 ? null : 'npm failed', value:(result.stdout || '').trim()});
+   continue;
+  }
   if (op.mode === 'direct') fs.readFileSync(op.path);
   else if (op.mode === 'clone') {
    // Call clonefile(2) directly; /bin/cp -c opens the source read-only first (AUTH_OPEN).
@@ -152,6 +180,11 @@ console.log(JSON.stringify({output,times,blocked,churnBlocked}));
             assert probe.returncode == 0, probe.stderr[-1000:]
             observed = json.loads(probe.stdout)
             for op, actual in zip(operations, observed['output']):
+                if op['mode'] == 'npm':
+                    if op['key'] == 'registry': right = actual['value'] == 'http://127.0.0.1:8794/npm/'
+                    else: right = actual['value'] == str(Path.home() / 'Library/Application Support/BoxCop/script-protection/boxcop-script-shell')
+                    record(op['name'], actual['error'] is None and right, value=actual['value'], error=actual['error'])
+                    continue
                 expected = op['deny'] and args.expected == 'deny'
                 record(op['name'], actual['error'] is None and actual['denied'] == expected, denied=actual['denied'], error=actual['error'])
             if args.expected == 'deny':
@@ -175,7 +208,11 @@ console.log(JSON.stringify({output,times,blocked,churnBlocked}));
             print(json.dumps(report, indent=2))
             return int(any(r['status'] == 'FAIL' for r in results))
     finally:
-        for path in reversed(created): path.unlink(missing_ok=True)
+        for path in reversed(created):
+            if path.is_dir() and not path.is_symlink():
+                try: path.rmdir()
+                except OSError: pass
+            else: path.unlink(missing_ok=True)
 
 if __name__ == '__main__':
     sys.exit(main())

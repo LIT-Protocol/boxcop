@@ -46,4 +46,15 @@ final class CredentialProcessTrackerTests: XCTestCase {
         XCTAssertFalse(exceptions.allows(.init(process: Data([1]), device: 1, inode: 3), now: now))
         XCTAssertFalse(exceptions.allows(.init(process: Data([1]), device: 2, inode: 2), now: now))
     }
+
+    func testOnlyTheOldestBlockIsForgottenWhenTheStoreIsFull() {
+        var exceptions = CredentialExceptions()
+        let ids = (0..<51).map { _ in UUID() }
+        for (index, id) in ids.enumerated() {
+            exceptions.record(id, access: .init(process: Data([1]), device: 1, inode: UInt64(100 + index)))
+        }
+        XCTAssertFalse(exceptions.approve(ids[0], now: 1000), "The oldest block was evicted")
+        XCTAssertTrue(exceptions.approve(ids[49], now: 1000), "A recent block stays approvable after the 51st")
+        XCTAssertTrue(exceptions.approve(ids[50], now: 1000))
+    }
 }

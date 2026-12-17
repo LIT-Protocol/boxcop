@@ -96,7 +96,9 @@ denies all network access except BoxCop's loopback listeners, and denies all
 filesystem writes except an allowlist (the active package directory, npm cache,
 an isolated per-run `TMPDIR`, and standard `/dev/*` devices) with a trailing deny
 on shell startup files, `~/.npmrc`, `~/.gitconfig`, `~/.ssh`, agent configs,
-LaunchAgents, and BoxCop's state folders. An ephemeral loopback proxy
+LaunchAgents, and BoxCop's state folders. Scripts cannot read credential folders
+(`~/.ssh`, `~/.aws`, cloud CLI configs, Keychains) or `~/.npmrc`, and run without
+secret-named environment variables. An ephemeral loopback proxy
 (bound on `127.0.0.1` with `:0`, discovered over an owner-only Unix socket and verified via a
 port-bound HMAC-SHA256 challenge-response; see
 [local-service-discovery.md](local-service-discovery.md)) requires a valid
@@ -148,7 +150,7 @@ bounded.
 | Extension packaging | `desktop/macos/scripts/protected_bundle.py` |
 | Docs | [outgoing-connections.md](outgoing-connections.md) |
 
-**Limits.** Destination reputation only: exact hostnames on one list. No per-app
+**Limits.** Destination reputation only: hostnames on one list (a listed domain covers its subdomains). No per-app
 rules, no payload or secret inspection, no TLS inspection. Direct-IP connections,
 unlisted subdomains, VPN tunnels and encrypted DNS can evade it. The list changes
 only when the app is updated. Requires the Developer ID signed build and the
@@ -220,10 +222,10 @@ environment variables, Keychain or `ssh-agent` APIs, or inherited file
 descriptors. Uses
 an unmuted serial ES callback across system file opens, temporary 5-minute
 exceptions do not carry across retried short-lived commands (`git`, `ssh`),
-blocking `~/.npmrc` can conflict with agent-run npm commands, and signed VM
-acceptance has only been run once against a synthetic Cursor probe (not live
-interactive sessions across all four agents, and not re-run since recent
-extension refactors). See [credential-protection.md](credential-protection.md),
+`~/.npmrc` is left readable so agent-run npm keeps BoxCop's routing, and signed VM
+acceptance has only been run against a synthetic Cursor probe (most recently in
+December 2026, without the copyfile and exchangedata events; not live interactive
+sessions across all four agents). See [credential-protection.md](credential-protection.md),
 [security-audit.md](security-audit.md), and [threat-model.md](threat-model.md).
 
 **Reference tools.**

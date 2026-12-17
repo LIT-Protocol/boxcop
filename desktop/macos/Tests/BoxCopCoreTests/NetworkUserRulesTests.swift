@@ -78,7 +78,7 @@ final class NetworkUserRulesTests: XCTestCase {
         XCTAssertNil(policy.match(urlHost: "192.0.2.1", remoteHostname: "::1"))
     }
 
-    func testBundledThreatListRemainsExactOnlyAndSeparate() throws {
+    func testBundledThreatListCoversSubdomainsAndStaysSeparate() throws {
         let threatList = try NetworkThreatPolicy(
             text: "listed.example.test\n",
             source: "Synthetic threat list",
@@ -87,9 +87,10 @@ final class NetworkUserRulesTests: XCTestCase {
         )
         let userRules = try NetworkUserRulePolicy(text: "*.custom.example.test\n")
 
-        // Threat list stays exact-host only and rejects wildcard entries
+        // Threat list entries cover the domain and its subdomains (HaGeZi wildcard format) and reject `*.` syntax
         XCTAssertNotNil(threatList.match(urlHost: "listed.example.test", remoteHostname: nil, enabled: true))
-        XCTAssertNil(threatList.match(urlHost: "sub.listed.example.test", remoteHostname: nil, enabled: true))
+        XCTAssertEqual(threatList.match(urlHost: "sub.listed.example.test", remoteHostname: nil, enabled: true)?.rule, "listed.example.test")
+        XCTAssertNil(threatList.match(urlHost: "notlisted.example.test", remoteHostname: nil, enabled: true))
         XCTAssertThrowsError(try NetworkThreatPolicy(
             text: "*.listed.example.test\n",
             source: "Synthetic threat list",

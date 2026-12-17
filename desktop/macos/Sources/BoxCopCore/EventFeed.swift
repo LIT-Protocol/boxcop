@@ -150,6 +150,8 @@ extension FeedEvent {
         if threat.source == NetworkUserRulePolicy.matchSource {
             let pattern = threat.rule ?? threat.hostname
             reason = "\(threat.hostname) matched your outbound rule \(pattern). The connection was dropped before any data was sent."
+        } else if let listed = threat.rule, listed != threat.hostname {
+            reason = "\(threat.hostname) is under \(listed), which is on the list of known malware and phishing domains (\(threat.source)). The connection was dropped before any data was sent."
         } else {
             reason = "\(threat.hostname) is on the list of known malware and phishing hosts (\(threat.source)). The connection was dropped before any data was sent."
         }

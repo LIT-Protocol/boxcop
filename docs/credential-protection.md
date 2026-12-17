@@ -4,11 +4,11 @@ BoxCop's combined network/Endpoint Security extension can deny read opens and
 file copy, clone, link, rename, and exchange operations targeting selected
 credentials by recognized signed agents and tracked descendants. The original
 `AUTH_OPEN` implementation passed signed, notarized VM enforcement tests on
-macOS 14.6.1 with SIP enabled; the added file-transfer events (`AUTH_CLONE`,
-`AUTH_RENAME`, `AUTH_LINK`, `AUTH_COPYFILE`, `AUTH_EXCHANGEDATA`) are currently
-verified by synthetic-fixture unit tests (`swift test`) and still require a
-signed VM acceptance run (see below). Existing installed builds do not gain it
-automatically. See the recorded scope below.
+macOS 14.6.1 with SIP enabled. Of the added file-transfer events, clone, link
+and rename were also denied in the signed VM run recorded below (2026-12-16);
+`AUTH_COPYFILE` and `AUTH_EXCHANGEDATA` could not be produced in that VM and are
+verified by synthetic-fixture unit tests (`swift test`) only. Existing installed
+builds do not gain it automatically. See the recorded scope below.
 
 ## Setup
 
@@ -56,11 +56,34 @@ Event sequence gaps and tracker capacity exhaustion make status degraded.
 
 Protected defaults across discovered account homes:
 
-- Conventional SSH private key names (`id_rsa`, `id_dsa`, `id_ecdsa`, `id_ed25519`,
-  `id_ecdsa_sk`, `id_ed25519_sk`); public keys and known_hosts are unaffected.
+- Every file directly inside `~/.ssh` except `config`, `known_hosts`,
+  `known_hosts.old`, `authorized_keys`, `authorized_keys2`, `environment`, `rc`
+  and `*.pub`, so keys with unconventional names (`~/.ssh/work_github`,
+  `~/.ssh/config_work`) are covered. Any other file kept there is protected the
+  same way. Files in subfolders of `~/.ssh` are not. The conventional key names
+  (`id_rsa`, `id_ed25519` and so on) are always indexed by file identity; other
+  names are indexed from a listing of at most 1,024 entries per folder.
 - `.aws/credentials`, `.aws/sso/cache/*.json`.
-- `.config/gcloud/application_default_credentials.json`.
-- Home-level `.npmrc`, `.pypirc`, `.netrc`.
+- Google Cloud: `.config/gcloud/application_default_credentials.json`,
+  `credentials.db`, `access_tokens.db` and everything under `legacy_credentials/`.
+- Azure CLI token caches under `.azure/`.
+- `.config/gh/hosts.yml`, `.kube/config`, `.docker/config.json`, `.git-credentials`.
+- `.gnupg/secring.gpg` and everything under `.gnupg/private-keys-v1.d/`.
+- Home-level `.pypirc`, `.netrc`.
+
+A credential folder that is itself a link (a `~/.ssh` kept in a dotfiles checkout)
+is indexed through the folder it names.
+
+`~/.npmrc` is deliberately not on the list. npm treats an unreadable user
+configuration as empty and falls back to the public registry, which would silently
+turn off BoxCop's registry routing and install-script containment for agent-run
+npm. Registry tokens in it are kept from install scripts by containment instead
+(see [install-script-protection.md](install-script-protection.md)). With
+protection on, an agent cannot read the credential files of `gh`, `docker`,
+`kubectl`, `az` or `gcloud`, so those tools fail for it unless you allow the
+block. A tool that keeps its token in the Keychain or takes it from the
+environment (`gh` does both by default on macOS) is not affected: neither is
+covered here.
 
 ### Subscribed authorization events and operand semantics
 
@@ -131,8 +154,7 @@ path (such as `~/.ssh/id_rsa`) is still matched and denied by the path rule.
 Because `es_event_rename_t` does not expose `renameatx_np` flags, denying
 `AUTH_RENAME` onto an existing protected file blocks `RENAME_SWAP` exfiltration
 but can also return `EPERM` when a tracked CLI or editor atomically replaces a
-protected file via temp-file + `rename` (for example `npm config set`,
-`npm login`, `aws sso login`, or `gcloud auth application-default login`), whereas
+protected file via temp-file + `rename` (for example `aws sso login`, or `gcloud auth application-default login`), whereas
 renaming into a non-existent protected path (`ES_DESTINATION_TYPE_NEW_PATH`) is
 not denied. New accounts require restarting protection.
 
@@ -148,9 +170,8 @@ Operational limits tracked in [security-audit.md](security-audit.md):
 - Denials appear only as the last 5 in-memory lines on the Protections card;
   Credential protection is not listed in Onboarding, Overview, Events,
   notifications, or `BoxCop --status`.
-- Denying reads of `~/.npmrc` can interfere with agent-spawned `npm` commands
-  (including reading BoxCop's own `~/.npmrc` routing blocks) when `npm` runs as
-  a tracked descendant.
+- `~/.npmrc` is readable by agents (see above), so a registry token stored there
+  is not protected by this layer.
 
 Write-only opens and destination overwrites on `AUTH_CLONE` / `AUTH_LINK` /
 `AUTH_COPYFILE` are not denied by this read-protection policy (note that
@@ -185,11 +206,34 @@ denial and waits for real expiry. Native UI controls drive pause/resume and FDA.
 These tests cover the new credential boundary and network regression, not all six
 existing product layers. The VM's install gate reported `needs_setup` (its local
 listener was not answering); no passing install-gate claim is made. Replacement
-races, every agent UI, `~/.npmrc` interaction with agent-run npm, uninstallation
-and sustained event/deadline stress remain additional acceptance work. Subsequent
-extension refactors (such as the December 2026 fast-path and socket-handling
-changes) passed unit tests in CI (`swift test`) but have not yet been re-run
-through the signed VM acceptance harness.
+races, every agent UI, uninstallation
+and sustained event/deadline stress remain additional acceptance work.
+
+## Recorded VM acceptance (2026-12-16)
+
+[Machine-readable evidence](evidence/credential-protection-2026-12-16.json) records
+the signed and notarized build of commit `6021b19` (build 1797459746) in the same
+VM (macOS 14.6.1, SIP enabled). With protection active,
+`credential_acceptance.py --expected deny` passed 42 checks and skipped 1 (an
+existing guest file it left alone), with zero response failures and zero
+unresolved paths; the run itself caused 274 blocked actions. The same run on
+build 1797470327 (commit `092328b`, which narrowed the SSH exclusions) gave the
+same counts; the exception timing below was not repeated on it. Seen by hand and not
+in the report: the build replaced the installed extension without a new macOS
+approval.
+
+| What was checked, as a descendant of the signed Cursor executable | Result |
+| --- | --- |
+| `clonefile`, `link` and `rename` of a synthetic AWS SSO token, a rename onto an existing protected file and a `renameatx_np` swap into one were refused; the same calls on ordinary files succeeded. The service recorded `open`, `clone`, `link` and `rename` events. | Pass |
+| Reads of synthetic `gh` `hosts.yml`, `.kube/config`, `.docker/config.json`, `.git-credentials` and an SSH key with an unconventional name were denied. | Pass |
+| A key inside `~/.gnupg/private-keys-v1.d`, made a link to another folder, was denied. | Pass |
+| The agent could read `~/.npmrc`, and its `npm config get registry` and `npm config get script-shell` returned BoxCop's values. | Pass |
+| 200 repeated reads and 50 short-lived descendants were all denied; hard links, symlinks and a case alias were denied; public keys and ordinary files were readable. | Pass |
+| After **Allow for 5 minutes** on a block, the same process could read that file for 299.5 seconds and was denied again after that. `/bin/cat`, a second process of the same executable and a different file stayed denied throughout. | Pass, by hand |
+
+Not shown by this run: the `copyfile` and `exchangedata` events, pause and resume,
+Full Disk Access revocation, upgrade races, sustained deadline stress, and any
+agent other than the synthetic Cursor probe.
 
 ## Broader signed VM acceptance checklist
 

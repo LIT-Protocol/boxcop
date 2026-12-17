@@ -26,8 +26,8 @@ coding agents install packages and run commands locally:
    known threat-intelligence hostname.
 4. **Opportunistic credential harvesting by agents and child processes**: a
    prompt-injected agent or a subprocess it spawns tries to read SSH private
-   keys, `~/.aws/credentials`, AWS SSO caches, gcloud ADC, `~/.npmrc`,
-   `~/.pypirc`, or `~/.netrc`.
+   keys, `~/.aws/credentials`, AWS SSO caches, Google Cloud, Azure, GitHub CLI,
+   Kubernetes, Docker, Git and GnuPG credentials, `~/.pypirc`, or `~/.netrc`.
 5. **Known-vulnerable local runtimes and tools**: outdated Homebrew packages,
    apps, or runtimes sitting on the developer's machine.
 
@@ -125,7 +125,7 @@ BoxCop does **not** claim to stop:
    environment variables (`AWS_SECRET_ACCESS_KEY`, `GITHUB_TOKEN`), `ssh-agent`
    sockets, or macOS Keychain APIs. See [credential-protection.md](credential-protection.md).
 6. **Payload/secret inspection and IP-only / subdomain C2.** Outbound control
-   matches exact hostnames from HaGeZi TIF Mini only. Direct-IP connections,
+   matches hostnames from HaGeZi TIF Mini (a listed domain and its subdomains) only. Direct-IP connections,
    unlisted subdomains, encrypted DNS/VPN tunnels, and exfiltration over allowed
    hosts (such as `github.com` or `api.anthropic.com`) are not blocked.
 7. **Prompt injection inside agent context.** BoxCop enforces deterministic OS

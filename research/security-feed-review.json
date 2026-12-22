@@ -171,13 +171,13 @@
       "id": "pwn:https://pwn.watch/i/embrace-ai-assistant-embedded-browsers-oct-2026",
       "fingerprint": "af11d2830ab1bd8334ab6d2cdbc8217c2d437694ca8f1e52b5f300b49f3606ca",
       "status": "partial",
-      "rationale": "Reviewed 2026-11-03: Exact app-bundle discovery adds an unresolved embedded-browser review for Cursor, VS Code, Claude Desktop and Codex. Browser navigation, local-file reads and Copilot extension patch status remain unmediated and unverified.",
+      "rationale": "Reviewed 2026-12-21. The researchers report a Cursor patch on October 1 without identifying the first fixed release. Matching later stable builds receive an informational review. Other Cursor builds, VS Code, Claude Desktop and Codex still require review. Browser navigation, local-file reads and Copilot extension patch status remain unverified.",
       "evidence": [
         "engine/src/remaining_advisories.rs",
-        "engine/src/deployment_metadata.rs",
+        "engine/src/feed_advisories.rs",
         "engine/src/software_inventory.rs",
         "engine/tests/inventory_and_advisories.rs",
-        "research/security-feed-remaining-coverage.md"
+        "https://forever.security/blog/embrace-hacking-5-ai-assistants-embedded-browsers-technical/"
       ]
     },
     {

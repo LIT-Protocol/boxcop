@@ -453,6 +453,142 @@ fn feed_november_and_remaining_advisories_discovery_and_declarations() {
 }
 
 #[test]
+fn reported_fix_requires_matching_stable_build_evidence_and_stays_in_inventory() {
+    let (_tmp, root) = real_temp();
+    let app = root.join("Renamed.app/Contents");
+    let product = app.join("Resources/app/product.json");
+    let id = "com.todesktop.230313mzl4w4u92";
+    write_plist(
+        &app.join("Info.plist"),
+        &[
+            ("CFBundleIdentifier", id),
+            ("CFBundleShortVersionString", "3.35.11"),
+        ],
+    );
+    let scan = || Scan::new().run(Some(std::slice::from_ref(&root)));
+    let check_review = || {
+        let inventory = scan();
+        assert_eq!(inventory["records"][0]["assessment"], "review_required");
+        let row = &inventory["records"][0]["advisories"][0];
+        assert_eq!(row["state"], "unresolved");
+        assert_eq!(row["reported_fix_date"], "2026-10-01");
+        let report = findings_report(&inventory);
+        assert_eq!(report["finding_count"], 1);
+        assert_eq!(report["fix_plan"][0]["adapter"], "review");
+        assert!(report["fix_plan"][0]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("2026-10-01"));
+    };
+    // An arbitrarily high displayed version or a newly copied plist is insufficient.
+    check_review();
+    fs::create_dir_all(product.parent().unwrap()).unwrap();
+    let valid = json!({"darwinBundleIdentifier":id, "version":"3.35.11", "quality":"stable", "date":"2026-10-02T00:00:00.000Z"});
+    for (key, value) in [
+        ("date", "2026-09-30T15:45:00Z"),
+        ("date", "2026-10-01T23:59:59Z"),
+        ("date", "2026-10-02T01:00:00+02:00"),
+        ("date", "2026-12-32T12:00:00Z"),
+        ("date", "2026-12-18T12:00:00"),
+        ("date", "2999-01-01T00:00:00Z"),
+        ("quality", "insider"),
+        ("version", "3.35.10"),
+        ("darwinBundleIdentifier", "com.microsoft.VSCode"),
+    ] {
+        let mut metadata = valid.clone();
+        metadata[key] = json!(value);
+        fs::write(&product, metadata.to_string()).unwrap();
+        check_review();
+    }
+    for bad in [b"{".to_vec(), vec![b' '; 262_145]] {
+        fs::write(&product, bad).unwrap();
+        check_review();
+    }
+    fs::write(&product, valid.to_string()).unwrap();
+    let mut inventory = scan();
+    assert_eq!(inventory["incomplete"], false);
+    let record = &inventory["records"][0];
+    assert_eq!(record["assessment"], "informational");
+    assert_eq!(record["channel"], "stable");
+    let row = &record["advisories"][0];
+    assert_eq!(row["state"], "fix_reported");
+    assert_eq!(row["build_date"], "2026-10-02");
+    assert_eq!(row["reported_fix_date"], "2026-10-01");
+    assert!(!boxcop_engine::software_remediation::fixed(
+        "cursor-browser",
+        "3.35.11"
+    ));
+    let report = findings_report(&inventory);
+    assert_eq!(report["finding_count"], 0);
+    assert_eq!(report["fix_plan"], json!([]));
+    assert!(!agent_prompt(&report).contains("cursor-browser"));
+
+    // A different alert for the same installation is still actionable.
+    inventory["records"][0]["advisories"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id":"separate", "state":"affected_version"}));
+    let report = findings_report(&inventory);
+    assert_eq!(report["finding_count"], 1);
+    assert_eq!(report["records"][0]["advisories"][0]["id"], "separate");
+    assert_eq!(report["fix_plan"][0]["name"], "cursor-browser");
+}
+
+#[test]
+fn browser_reviews_do_not_follow_links_or_share_patch_dates_across_apps() {
+    let (_tmp, root) = real_temp();
+    let contents = root.join("Apps/Editor.app/Contents");
+    let resources = contents.join("Resources");
+    let product = resources.join("app/product.json");
+    let id = "com.todesktop.230313mzl4w4u92";
+    let scan = || Scan::new().run(Some(&[root.join("Apps")]));
+    let write_app = |bundle: &str, version: &str| {
+        write_plist(
+            &contents.join("Info.plist"),
+            &[
+                ("CFBundleIdentifier", bundle),
+                ("CFBundleShortVersionString", version),
+            ],
+        );
+        fs::create_dir_all(product.parent().unwrap()).unwrap();
+        fs::write(
+            &product,
+            json!({
+                "date":"2026-10-03T00:00:00Z", "version":version, "quality":"stable",
+                "darwinBundleIdentifier":bundle
+            })
+            .to_string(),
+        )
+        .unwrap();
+    };
+    for other in [
+        "com.microsoft.VSCode",
+        "com.openai.codex",
+        "com.anthropic.claudefordesktop",
+    ] {
+        write_app(other, "3.35.11");
+        let report = scan();
+        let row = &report["records"][0]["advisories"][0];
+        assert_eq!(row["state"], "unresolved");
+        assert_eq!(row["review_scope"], "installation");
+        assert!(row.get("reported_fix_date").is_none());
+    }
+    for version in ["", "unknown", "3.35.11-beta"] {
+        write_app(id, version);
+        assert_eq!(scan()["records"][0]["assessment"], "review_required");
+    }
+    write_app(id, "3.35.11");
+    for component in [product.as_path(), product.parent().unwrap(), &resources] {
+        let target = root.join("elsewhere");
+        fs::rename(component, &target).unwrap();
+        symlink(&target, component).unwrap();
+        assert_eq!(scan()["records"][0]["assessment"], "review_required");
+        fs::remove_file(component).unwrap();
+        fs::rename(&target, component).unwrap();
+    }
+}
+
+#[test]
 fn inventory_security_bounds_plist_control_chars_cache_and_findings_report() {
     let (_tmp, root) = real_temp();
 

@@ -74,10 +74,11 @@ are redacted. stderr is kept separate from machine-readable stdout. No service r
 Homebrew versions are removed through cleanup included in the approved upgrade plan
 or through a standalone cleanup plan for copies already left behind.
 
-App updaters (including LM Studio), nvm runtime migration/removal, and unresolved
-embedded-browser advisories remain in **Needs review or migration**, with a reason
-and access to advisory details. This release does not claim to repair persistence
-or clear advisories without a known fixed-version rule.
+App updaters (including LM Studio), nvm runtime migration/removal and unresolved
+embedded-browser advisories require manual review. Health shows the reason and
+links to the advisory. [Reported fixes](software-exposure.md#reported-fixes)
+remain visible separately. A reported patch date alone cannot verify a repair or
+rule out persistence.
 
 Validation uses mocked managers and fixture inventories; tests do not upgrade the
 developer's installed software. Run:

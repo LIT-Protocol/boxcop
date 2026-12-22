@@ -111,19 +111,18 @@ pub fn digest(value: &Value) -> String {
     hex::encode(hasher.finalize())
 }
 
+/// A reported fix can be informational without being a verified fix. Keep
+/// CLEAR narrower: it is also used to verify the result of an actual update.
+pub fn advisory_needs_review(advisory: &Value) -> bool {
+    let state = advisory["state"].as_str().unwrap_or_default();
+    !CLEAR.contains(&state) && state != "fix_reported"
+}
+
 pub fn needs_review(record: &Value) -> bool {
     record
         .get("advisories")
         .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter().any(|a| {
-                !a.get("state")
-                    .and_then(|s| s.as_str())
-                    .map(|s| CLEAR.contains(&s))
-                    .unwrap_or(false)
-            })
-        })
-        .unwrap_or(false)
+        .is_some_and(|arr| arr.iter().any(advisory_needs_review))
 }
 
 pub fn installation(record: &Value) -> String {
@@ -248,11 +247,16 @@ pub fn items_for_home(report: &Value, home: &Path) -> Vec<Value> {
 
         if name == "node" && location.contains("/.nvm/") {
             detail = "Migration needed: choose a patched release, migrate project pins and global packages, then remove unused old versions. Installing another Node does not remove this copy.".to_string();
-        } else if matches!(
-            name.as_str(),
-            "claude-browser" | "cursor-browser" | "codex-browser" | "vscode-browser"
-        ) {
-            detail = "Vendor verification needed: this advisory has no verified desktop-version cutoff. Updating alone cannot clear it.".to_string();
+        } else if let Some(date) = records
+            .iter()
+            .filter_map(|r| r["advisories"].as_array())
+            .flatten()
+            .filter(|a| a["state"] == "unresolved")
+            .find_map(|a| a["reported_fix_date"].as_str())
+        {
+            detail = format!("A fix was reported on {date}. BoxCop couldn't identify a later stable build here. Check the vendor's guidance and update the app.");
+        } else if name.ends_with("-browser") {
+            detail = "Check the vendor's guidance. The app version alone cannot confirm this browser fix.".to_string();
         } else if name == "lm-studio" {
             detail = "Use the vendor updater and relaunch. Also review unexpected plugins and previous model downloads; an update does not remove existing persistence.".to_string();
         }

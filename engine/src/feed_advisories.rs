@@ -374,6 +374,17 @@ pub fn findings(name: &str, version: &str) -> Vec<Value> {
     }
     if remaining_advisories::is_known_name(name) {
         let (product, state) = remaining_advisories::states(name, version);
+        if matches!(product, "cursor-browser" | "embedded-browser") {
+            let mut row = advisory_row(product, state, remaining_advisories::EMBRACE_REVIEWED_AT);
+            if product == "cursor-browser" {
+                row["reported_fix_date"] = json!(remaining_advisories::CURSOR_FIX_REPORTED);
+            } else {
+                // This review is about app presence alone. A version update
+                // gives us no new evidence until the advisory is revised.
+                row["review_scope"] = json!("installation");
+            }
+            return vec![row];
+        }
         return vec![advisory_row(product, state, REVIEWED_AT)];
     }
     let product = match name {

@@ -71,6 +71,15 @@ both matching and discovery where necessary, and test affected, fixed, unknown
 and benign cases. Large engineering gaps and unavailable sources remain explicit.
 No news URL is automatically made a blocked domain; no feed prompt or exploit is
 executed. Tests distinguish inventory advice from prevention at an actual boundary.
+
+For an advisory without a fixed version, only set `reported_fix_date` when a
+primary source identifies a patch date for that product and the scanner can
+check matching stable build metadata. Keep the evidence
+[informational](software-exposure.md#reported-fixes). Never expire a finding
+based on elapsed time or update frequency. Reserve `review_scope: installation`
+for unresolved reviews based only on app presence. Update their `reviewed_at`
+when the guidance changes so users who dismissed the old review see it again.
+
 The wrapper validates ledger completeness and fingerprints, requires repository
 evidence for coverage claims, reruns `cargo test --workspace` and its Python tests, runs Swift
 tests for native changes, and checks the diff before committing. It cannot prove

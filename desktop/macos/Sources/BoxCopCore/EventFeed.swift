@@ -2,6 +2,7 @@ import Foundation
 
 /// One installed program with an advisory that still needs a decision.
 public struct FindingItem: Equatable, Sendable {
+    public enum Assessment: Int, Sendable { case affected, updateAvailable, needsCheck }
     public let id: String
     public let name: String
     public let version: String
@@ -10,9 +11,12 @@ public struct FindingItem: Equatable, Sendable {
     public let guidance: String
     public let fixedVersions: String
     public let checkedAt: Date
-    public init(id: String, name: String, version: String, path: String, advisories: [String], guidance: String, fixedVersions: String, checkedAt: Date) {
+    public let assessment: Assessment
+    public init(id: String, name: String, version: String, path: String, advisories: [String], guidance: String, fixedVersions: String, checkedAt: Date,
+                assessment: Assessment = .needsCheck) {
         self.id = id; self.name = name; self.version = version; self.path = path; self.advisories = advisories
         self.guidance = guidance; self.fixedVersions = fixedVersions; self.checkedAt = checkedAt
+        self.assessment = assessment
     }
 }
 
@@ -164,10 +168,17 @@ extension FeedEvent {
 
     /// Layer 5. One row per installed program that still needs a decision.
     public init(finding item: FindingItem) {
+        let description: String
+        switch item.assessment {
+        case .affected: description = "has a known security issue"
+        case .updateAvailable: description = "has a security update available"
+        case .needsCheck: description = "needs a security review"
+        }
+        let showFix = item.assessment != .needsCheck && !item.fixedVersions.isEmpty
         self.init(id: "finding:" + item.id, time: item.checkedAt, layer: .machineHealth, status: .finding,
-                  title: "\(item.name) \(item.version) has a known security issue",
-                  reason: item.guidance.isEmpty ? "A security advisory applies to this installed version." : item.guidance,
-                  subject: "\(item.name) \(item.version) at \(item.path)" + (item.fixedVersions.isEmpty ? "" : " (fixed in \(item.fixedVersions))"),
+                  title: "\(item.name) \(item.version) \(description)",
+                  reason: item.guidance.isEmpty ? "Review the advisory in Health." : item.guidance,
+                  subject: "\(item.name) \(item.version) at \(item.path)" + (showFix ? " (fixed in \(item.fixedVersions))" : ""),
                   source: "Machine health", policyIDs: item.advisories)
     }
 }

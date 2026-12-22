@@ -193,11 +193,12 @@ struct NeedsYouItem: Identifiable {
     var findingItems: [FindingItem] {
         let checked = inventoryCheckedAt ?? Date()
         return activeFindings.map { item in
-            let advisory = item.advisories.first
+            let advisory = item.advisories.min { $0.assessment.rawValue < $1.assessment.rawValue }
             // A finding keeps the time it was first seen, so each check does not move it to the top.
             let checked = findingFirstSeen[item.id + "|" + item.version] ?? checked
             return FindingItem(id: item.id, name: item.name, version: item.version, path: item.path, advisories: item.advisories.map(\.id),
-                               guidance: advisory?.remediation ?? "", fixedVersions: advisory?.fixedVersions ?? "", checkedAt: checked)
+                               guidance: advisory?.remediation ?? "", fixedVersions: advisory?.fixedVersions ?? "", checkedAt: checked,
+                               assessment: advisory?.assessment ?? .needsCheck)
         }
     }
     var events: [FeedEvent] {
@@ -591,19 +592,22 @@ struct NeedsYouItem: Identifiable {
     var activeFindings: [SoftwareObservation] {
         (inventory?.findings ?? []).compactMap { observation in
             var active = observation
-            active.advisories = observation.advisories.filter { $0.needsReview && !ignoredFindings.contains(observation.identity(for: $0)) }
+            active.advisories = observation.advisories.filter { $0.needsReview && !observation.isIgnored($0, by: ignoredFindings) }
             return active.advisories.isEmpty ? nil : active
         }
     }
     var activeFixItems: [SoftwareFixItem] {
         let activeIDs = Set(activeFindings.map(\.id))
-        let ignoredIDs = Set((inventory?.findings ?? []).map(\.id)).subtracting(activeIDs)
-        // Keep actions without matching findings; only an explicit dismissal hides an action.
-        return (inventory?.remediationItems ?? []).filter { $0.observationIds.isEmpty || !$0.observationIds.allSatisfy(ignoredIDs.contains) }
+        let knownIDs = (inventory?.records ?? []).filter { $0.advisories.contains { $0.needsReview || $0.fixReported } }.map(\.id)
+        let inactiveIDs = Set(knownIDs).subtracting(activeIDs)
+        // Keep unmatched actions. Only ignored and informational findings can hide a linked action.
+        return (inventory?.remediationItems ?? []).filter { $0.observationIds.isEmpty || !$0.observationIds.allSatisfy(inactiveIDs.contains) }
     }
-    func ignoreFinding(_ observation: SoftwareObservation) {
-        guard !inventoryBusy, !fixBusy else { return }
-        ignoredFindings.formUnion(observation.advisories.filter(\.needsReview).map { observation.identity(for: $0) })
+    func ignoreFinding(_ finding: SoftwareFindingIdentity) {
+        guard !inventoryBusy, !fixBusy, activeFindings.contains(where: { observation in
+            observation.advisories.contains { observation.identity(for: $0) == finding }
+        }) else { return }
+        ignoredFindings.insert(finding)
         saveIgnoredFindings()
     }
     func restoreFinding(_ identity: SoftwareFindingIdentity) {
@@ -808,7 +812,7 @@ struct NeedsYouItem: Identifiable {
     }
     private func notifyFindings(_ report: SoftwareInventoryReport) async {
         // Stable metadata only: check times and ordering must not cause repeat notifications.
-        let current = Set(activeFindings.flatMap { item in item.advisories.map { [item.id, item.version, $0.id, $0.state].joined(separator: "|") } })
+        let current = Set(activeFindings.flatMap { item in item.advisories.map { item.notificationKey(for: $0) } })
         let previous = Set(defaults.stringArray(forKey: "boxcop.inventory.notified") ?? [])
         defaults.set(Array(report.incomplete ? previous.union(current) : current), forKey: "boxcop.inventory.notified")
         guard notificationsEnabled, !current.subtracting(previous).isEmpty else { return }
@@ -818,7 +822,7 @@ struct NeedsYouItem: Identifiable {
         let content = UNMutableNotificationContent()
         let count = activeFindings.count
         content.title = "\(count) software finding\(count == 1 ? "" : "s") to review"
-        content.body = "Installed software on this Mac has a known security issue. This does not mean an attack was detected."
+        content.body = "Open Health to review security advisories for installed software. A finding alone does not indicate an attack."
         content.userInfo = ["page": Page.health.rawValue]
         try? await center.add(UNNotificationRequest(identifier: "boxcop-software-review", content: content, trigger: nil))
     }

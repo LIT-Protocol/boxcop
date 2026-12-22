@@ -12,7 +12,19 @@ struct ExposureAdvisory: Decodable, Identifiable {
     let remediation: String
     let affectedRange: String
     let fixedVersions: String
-    var needsReview: Bool { !["fixed_for_advisory", "not_applicable_architecture"].contains(state) }
+    let reviewScope: String?
+    let reviewedAt: String?
+    let buildDate: String?
+    let reportedFixDate: String?
+    var fixReported: Bool { state == "fix_reported" }
+    var needsReview: Bool { !fixReported && !["fixed_for_advisory", "not_applicable_architecture"].contains(state) }
+    var assessment: FindingItem.Assessment {
+        switch state {
+        case "affected_version": return .affected
+        case "update_available": return .updateAvailable
+        default: return .needsCheck
+        }
+    }
 }
 struct SoftwareObservation: Decodable, Identifiable {
     let id: String
@@ -23,9 +35,20 @@ struct SoftwareObservation: Decodable, Identifiable {
     var advisories: [ExposureAdvisory]
 }
 extension SoftwareObservation {
-    func identity(for advisory: ExposureAdvisory) -> SoftwareFindingIdentity {
+    func identity(for advisory: ExposureAdvisory, versionOnly: Bool = false) -> SoftwareFindingIdentity {
         SoftwareFindingIdentity(name: name, version: version, path: path, kind: kind,
-            advisoryID: advisory.id, state: advisory.state, fixedVersions: advisory.fixedVersions)
+            advisoryID: advisory.id, state: advisory.state, fixedVersions: advisory.fixedVersions,
+            reviewRevision: !versionOnly && advisory.reviewScope == "installation" ? advisory.reviewedAt : nil)
+    }
+    func isIgnored(_ advisory: ExposureAdvisory, by ignored: Set<SoftwareFindingIdentity>) -> Bool {
+        let finding = identity(for: advisory)
+        // Older versions saved exact-version choices. Honor those only for the original version.
+        return ignored.contains(finding) || (finding.reviewRevision != nil && ignored.contains(identity(for: advisory, versionOnly: true)))
+    }
+    func notificationKey(for advisory: ExposureAdvisory) -> String {
+        let finding = identity(for: advisory)
+        let scope = finding.reviewRevision.map { "review-" + $0 + "|" + name + "|" + finding.fixedVersions } ?? version
+        return [id, scope, advisory.id, advisory.state].joined(separator: "|")
     }
 }
 struct SoftwareScanIssue: Decodable {
@@ -60,9 +83,17 @@ struct SoftwareInventoryReport: Decodable {
     var remediationItems: [SoftwareFixItem]? = nil
     let records: [SoftwareObservation]
     var findings: [SoftwareObservation] { records.filter { $0.advisories.contains(where: \.needsReview) } }
+    var reportedFixes: [SoftwareObservation] {
+        records.compactMap { record in
+            var info = record
+            info.advisories = record.advisories.filter(\.fixReported)
+            return info.advisories.isEmpty ? nil : info
+        }
+    }
 }
 
 enum SoftwareInventory {
+    static let findingExplanation = "Findings include known issues and advisories that need verification. A finding alone does not indicate an attack."
     /// A dedicated engine run. Output and runtime are bounded; inspected binaries are never started.
     static func scan(roots: [String] = [], cache: Bool = false) -> Data? {
         EngineTools.run(["--software-inventory"] + (cache ? ["--cache"] : []) + roots.flatMap { ["--root", $0] }, timeout: 15)

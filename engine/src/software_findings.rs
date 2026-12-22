@@ -1,7 +1,7 @@
 //! Read-only, offline findings and agent handoffs from a fresh inventory scan.
 
 use crate::json_util::pretty_ascii;
-use crate::software_remediation::{items, CLEAR};
+use crate::software_remediation::{advisory_needs_review, items};
 use serde_json::{Map, Value};
 
 pub fn findings_report(report: &Value) -> Value {
@@ -13,12 +13,7 @@ pub fn findings_report(report: &Value) -> Value {
                 .and_then(|v| v.as_array())
                 .map(|arr| {
                     arr.iter()
-                        .filter(|a| {
-                            !a.get("state")
-                                .and_then(|s| s.as_str())
-                                .map(|s| CLEAR.contains(&s))
-                                .unwrap_or(false)
-                        })
+                        .filter(|a| advisory_needs_review(a))
                         .cloned()
                         .collect()
                 })

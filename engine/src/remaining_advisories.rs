@@ -7,6 +7,11 @@ use std::sync::LazyLock;
 pub const CF: &str = "https://blog.cloudflare.com/emudhra-certificate-compromise/";
 pub const EMBRACE: &str =
     "https://forever.security/blog/embrace-hacking-5-ai-assistants-embedded-browsers-technical";
+pub const EMBRACE_REVIEWED_AT: &str = "2026-12-21";
+
+// The researchers report a patch date for Cursor only. They do not identify
+// the first fixed release. Never apply this date to other EMBRACE products.
+pub const CURSOR_FIX_REPORTED: &str = "2026-10-01";
 
 pub const HOMEBREW_PACKAGES: &[&str] = &["cloudflared"];
 pub const APP_PACKAGES: &[&str] = &[
@@ -102,6 +107,14 @@ pub fn advisory_spec(product: &str) -> Option<AdvisorySpec> {
             prerequisites: "Cloudflare macOS client update baseline only; installation does not establish active Gateway routing or system-wide certificate distrust.",
             remediation: "Update and restart the Cloudflare client, verify intended routing and review each custom trust store separately. Do not disable TLS verification.",
         },
+        "cursor-browser" => AdvisorySpec {
+            id: "embedded-browser-security-review",
+            source: EMBRACE,
+            affected_range: "Cursor builds with an unverified browser fix",
+            fixed_versions: "Verify vendor build; no desktop-version cutoff encoded",
+            prerequisites: "A web page in Cursor's built-in browser could insert a fake selection into an agent prompt.",
+            remediation: "Keep Cursor up to date and restart it after updating. Avoid untrusted pages in its built-in browser when the fix cannot be verified.",
+        },
         "embedded-browser" => AdvisorySpec {
             id: "embedded-browser-security-review",
             source: EMBRACE,
@@ -130,6 +143,8 @@ fn parse_dot_u32(version: &str) -> Option<Vec<u32>> {
 pub fn states(name: &str, version: &str) -> (&'static str, &'static str) {
     let product: &'static str = if name.starts_with("github.com/labstack/echo/") {
         "echo"
+    } else if name == "cursor-browser" {
+        "cursor-browser"
     } else if name.ends_with("-browser") {
         "embedded-browser"
     } else {

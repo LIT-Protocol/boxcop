@@ -27,6 +27,8 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
 use std::thread;
 use std::time::Duration;
 
+const FEED_REFRESH_INTERVAL: Duration = Duration::from_secs(5 * 60);
+
 pub type RefreshHook = Arc<dyn Fn(&RwLock<PolicyStore>, &str) + Send + Sync>;
 
 struct RuntimeState {
@@ -479,7 +481,7 @@ impl PackageRuntime {
             }
             let (st, _) = self
                 .closed_cv
-                .wait_timeout(st, Duration::from_secs(900))
+                .wait_timeout(st, FEED_REFRESH_INTERVAL)
                 .unwrap_or_else(|e| e.into_inner());
             if st.closed {
                 return;

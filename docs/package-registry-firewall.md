@@ -126,15 +126,34 @@ request never reaches the public registry.
 ## Where the list comes from
 
 BoxCop builds include the official feed URL and Ed25519 verification key. The
-**Publish package malware feed** workflow refreshes the npm and PyPI snapshot
-hourly on the `package-feed-v2` branch. Clients read `policy.json` from that branch.
+**Publish package malware feed** workflow runs every 10 minutes to refresh the
+npm and PyPI snapshot on the `package-feed-v2` branch. Clients read `policy.json`
+from that branch.
 
 The publisher holds the initial baseline and unusually large changes for review.
 Inspect the pending digest and `candidates/<digest>/review.json` on the feed
 branch, then run the workflow manually on main with that exact `approve_digest`.
 The last approved snapshot stays available while a candidate awaits review.
-The repository secret `BOXCOP_FEED_SIGNING_KEY_BASE64` holds the raw 32-byte
-signing key encoded in base64.
+The `feed-signing` environment secret `BOXCOP_FEED_SIGNING_KEY_BASE64` holds
+the raw 32-byte signing key encoded in base64.
+
+The **Check published package malware feed** workflow runs separately every
+10 minutes, offset by 5 minutes from the publisher. It tries first-time setup
+in a temporary directory using the official URL and verification key. If setup
+fails or the signed `generated_at` time is more than an hour old, the check
+fails and opens one GitHub issue assigned to the maintainer. Further failures
+leave that issue open. A successful check closes it. A publisher run can
+succeed while a change awaits review, so check the signed timestamp even
+when all publisher runs are green.
+
+The alert can only run when GitHub Actions is available. Scheduling delays,
+upstream reporting, review and caching all affect when clients see a change.
+The one-hour alert leaves the client's 24-hour stale threshold unchanged.
+
+To run the same check locally, pass a trusted build's `channel.json` to
+`cargo run --release --locked --bin boxcop-package-feed -- check /path/to/channel.json`.
+The command needs only the public key and feed URL in that file. It leaves
+the installed policy and package routing untouched.
 
 To build for a custom publisher, set these before running either build script.
 
@@ -263,8 +282,11 @@ Optional flags:
   deleted upstream. Run periodically (for example weekly); ordinary updates use
   the cursor and process withdrawals. A mirror can still lag the original source.
 
-Schedule ingestion according to upstream quotas and incident-response needs. The
-client defaults to polling the published snapshot every 15 minutes. After
+Schedule ingestion according to upstream quotas and incident-response needs.
+For self-hosted feeds, `boxcop-package-publisher serve` waits 10 minutes between
+cycles by default. Set `BOXCOP_FEED_INTERVAL_SECONDS` to override that delay.
+
+The client polls the published snapshot every 5 minutes. After
 verifying and installing an update, it saves the server's `ETag` beside the
 cached policy and sends `If-None-Match` on subsequent requests for the same URL,
 falling back to an unconditional download whenever the local cache or `ETag` is

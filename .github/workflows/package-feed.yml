@@ -2,7 +2,7 @@ name: Publish package malware feed
 
 on:
   schedule:
-    - cron: '17 * * * *'
+    - cron: '7,17,27,37,47,57 * * * *'
   workflow_dispatch:
     inputs:
       approve_digest:
@@ -70,8 +70,17 @@ jobs:
       - name: Publish snapshot and cursors atomically
         working-directory: ${{ env.FEED_DIRECTORY }}
         run: |
+          if [[ -f pending.json ]]; then
+            echo "::warning::Package feed held for review. Check pending.json and the candidate review before approving."
+          fi
           git add -A
           tree=$(git write-tree)
+          # A pending review can span many runs. Don't replace the branch tip
+          # with identical contents and a misleading new publication time.
+          if [[ -n "$PREVIOUS" ]] && [[ "$tree" == "$(git rev-parse "$PREVIOUS^{tree}")" ]]; then
+            echo "No feed changes to publish."
+            exit 0
+          fi
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           commit=$(git commit-tree "$tree" -m 'Update package malware feed')

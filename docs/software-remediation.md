@@ -91,9 +91,12 @@ swift test --package-path desktop/macos
 
 ## Agent handoff
 
-Each manual-review group offers **Copy agent instructions**. The locally generated
-prompt includes every installation in that group, its paths and observed versions,
-linked advisory states/ranges/sources, scan time, completeness and coverage. Nothing
+Each manual-review group offers **Copy steps for my agent**. The locally generated
+prompt pairs each active finding with its own path and version, advisory state,
+ranges, source and any available build and reported fix dates. It also includes
+scan time, completeness and coverage. Dismissed copies stay out of the prompt
+even when an update covers several versions. Check the plan before applying a
+formula-wide update or cleanup, which can still affect those copies. Nothing
 is sent to an agent automatically; the user chooses where to paste it. Copying
 replaces the clipboard but does not authorize or execute a repair.
 

@@ -8,6 +8,7 @@ pub const CF: &str = "https://blog.cloudflare.com/emudhra-certificate-compromise
 pub const EMBRACE: &str =
     "https://forever.security/blog/embrace-hacking-5-ai-assistants-embedded-browsers-technical";
 pub const EMBRACE_REVIEWED_AT: &str = "2026-12-21";
+pub const EMBRACE_ID: &str = "embedded-browser-security-review";
 
 // The researchers report a patch date for Cursor only. They do not identify
 // the first fixed release. Never apply this date to other EMBRACE products.
@@ -108,7 +109,7 @@ pub fn advisory_spec(product: &str) -> Option<AdvisorySpec> {
             remediation: "Update and restart the Cloudflare client, verify intended routing and review each custom trust store separately. Do not disable TLS verification.",
         },
         "cursor-browser" => AdvisorySpec {
-            id: "embedded-browser-security-review",
+            id: EMBRACE_ID,
             source: EMBRACE,
             affected_range: "Cursor builds with an unverified browser fix",
             fixed_versions: "Verify vendor build; no desktop-version cutoff encoded",
@@ -116,7 +117,7 @@ pub fn advisory_spec(product: &str) -> Option<AdvisorySpec> {
             remediation: "Keep Cursor up to date and restart it after updating. Avoid untrusted pages in its built-in browser when the fix cannot be verified.",
         },
         "embedded-browser" => AdvisorySpec {
-            id: "embedded-browser-security-review",
+            id: EMBRACE_ID,
             source: EMBRACE,
             affected_range: "Installed implicated app; exact embedded-browser patch status unverified",
             fixed_versions: "Verify vendor build; no desktop-version cutoff encoded",

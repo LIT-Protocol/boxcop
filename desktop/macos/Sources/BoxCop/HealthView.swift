@@ -31,11 +31,14 @@ struct HealthView: View {
         var automatic: Bool { items.allSatisfy(\.automatic) }
     }
     private var groups: [FixGroup] {
+        let browserReviews = Set(model.activeFindings.filter { item in
+            item.advisories.contains { SoftwareAgentInstructions.isBrowserReview(id: $0.id, state: $0.state) }
+        }.map(\.id))
         let grouped = Dictionary(grouping: model.activeFixItems) { item -> String in
             if item.automatic { return item.adapter }
             if item.state == "migration_needed" { return "migration-" + item.name }
             if item.name == "node" && item.location.contains("/.nvm/") { return "node-migration" }
-            if item.name.hasSuffix("-browser") { return "browser-review" }
+            if item.observationIds.contains(where: browserReviews.contains) { return "browser-review" }
             return "review-" + item.name
         }
         let order = ["homebrew": 0, "homebrew_cleanup": 1, "pillow": 2, "node-migration": 3, "browser-review": 4]
@@ -71,7 +74,7 @@ struct HealthView: View {
                 Button(copied == "all" ? "Copied" : "Copy all steps for my agent") {
                     copyInstructions(model.activeFixItems, copyID: "all")
                 }
-                .buttonStyle(.quiet).fixedSize().disabled(busy || model.activeFixItems.isEmpty)
+                .buttonStyle(.quiet).fixedSize().disabled(busy || count == 0 || model.activeFixItems.isEmpty)
                 .help("Copies active findings and repair guidance, including local paths. Review before sharing with an agent.")
                 if model.inventoryBusy { ProgressView().controlSize(.small) }
                 Button(model.inventoryBusy ? "Checking" : "Check now") { Task { await model.refreshInventory() } }
@@ -165,6 +168,7 @@ struct HealthView: View {
                 VStack(alignment: .trailing, spacing: 6) {
                     if group.automatic { Pill(text: "BoxCop can fix", color: Palette.green) }
                     else { Button(copied == group.id ? "Copied" : "Copy steps for my agent") { copyInstructions(group) }.buttonStyle(.quiet)
+                        .disabled(busy || findings.isEmpty)
                         .help("Copies the installed versions, paths, advisories and repair options. Nothing is sent anywhere.") }
                     if let single { ignoreButton(single) }
                     Button(open ? "Hide details" : (single == nil && !advisories.isEmpty ? "Details & ignore" : "Details")) {
@@ -205,7 +209,7 @@ struct HealthView: View {
                     Text(item.location).font(.system(size: 11.5, design: .monospaced)).foregroundStyle(Palette.quiet).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
                     ForEach(findings.filter { item.observationIds.contains($0.id) }) { observation in
                         if item.observationIds.count > 1 {
-                            Text("\(observation.version) · \(observation.path)").font(.system(size: 11.5, design: .monospaced)).foregroundStyle(Palette.quiet)
+                            Text("\(observation.name) \(observation.version) · \(observation.path)").font(.system(size: 11.5, design: .monospaced)).foregroundStyle(Palette.quiet)
                         }
                         ForEach(observation.advisories) { advisory in
                             VStack(alignment: .leading, spacing: 2) {
@@ -342,18 +346,7 @@ struct HealthView: View {
     }
 
     private func copyInstructions(_ items: [SoftwareFixItem], copyID: String) {
-        guard let report = model.inventory else { return }
-        let installations = items.map { item -> SoftwareAgentInstructions.Installation in
-            let advisories = model.activeFindings.filter { item.observationIds.contains($0.id) }.flatMap(\.advisories).filter(\.needsReview)
-            var seen = Set<String>()
-            return SoftwareAgentInstructions.Installation(name: item.name, versions: item.versions, path: item.location,
-                advisories: advisories.filter { seen.insert($0.id + "|" + $0.state).inserted }.map {
-                    SoftwareAgentInstructions.Advisory(id: $0.id, state: $0.state, affectedRange: $0.affectedRange,
-                        fixedVersions: $0.fixedVersions, source: $0.source, prerequisites: $0.prerequisites, remediation: $0.remediation)
-                })
-        }
-        guard let text = SoftwareAgentInstructions.make(installations: installations, scannedAt: report.generatedAt,
-                                                       incomplete: report.incomplete, coverage: report.coverage) else { return }
+        guard let text = model.agentInstructions(for: items) else { return }
         Format.copy(text); copied = copyID
     }
 }

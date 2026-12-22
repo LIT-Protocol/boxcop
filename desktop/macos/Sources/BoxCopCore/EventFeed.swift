@@ -13,7 +13,7 @@ public struct FindingItem: Equatable, Sendable {
     public let checkedAt: Date
     public let assessment: Assessment
     public init(id: String, name: String, version: String, path: String, advisories: [String], guidance: String, fixedVersions: String, checkedAt: Date,
-                assessment: Assessment = .needsCheck) {
+                assessment: Assessment) {
         self.id = id; self.name = name; self.version = version; self.path = path; self.advisories = advisories
         self.guidance = guidance; self.fixedVersions = fixedVersions; self.checkedAt = checkedAt
         self.assessment = assessment

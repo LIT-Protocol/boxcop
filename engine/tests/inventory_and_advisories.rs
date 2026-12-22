@@ -532,6 +532,9 @@ fn reported_fix_requires_matching_stable_build_evidence_and_stays_in_inventory()
     assert_eq!(report["finding_count"], 1);
     assert_eq!(report["records"][0]["advisories"][0]["id"], "separate");
     assert_eq!(report["fix_plan"][0]["name"], "cursor-browser");
+    let detail = report["fix_plan"][0]["detail"].as_str().unwrap();
+    assert!(!detail.contains("browser fix"));
+    assert!(!detail.contains("2026-10-01"));
 }
 
 #[test]

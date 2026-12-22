@@ -9,6 +9,7 @@ use crate::fs_util::{
     openat, renameat, shlex_join, unlinkat, Mode, OFlags,
 };
 use crate::json_util::canonical;
+use crate::remaining_advisories::EMBRACE_ID;
 use crate::remediation_console::ConsoleLog;
 use crate::software_inventory::Scan;
 use regex::Regex;
@@ -245,34 +246,32 @@ pub fn items_for_home(report: &Value, home: &Path) -> Vec<Value> {
             }
         }
 
+        let active_advisories = || {
+            records
+                .iter()
+                .filter_map(|r| r["advisories"].as_array())
+                .flatten()
+                .filter(|a| advisory_needs_review(a))
+        };
         if name == "node" && location.contains("/.nvm/") {
             detail = "Migration needed: choose a patched release, migrate project pins and global packages, then remove unused old versions. Installing another Node does not remove this copy.".to_string();
-        } else if let Some(date) = records
-            .iter()
-            .filter_map(|r| r["advisories"].as_array())
-            .flatten()
-            .filter(|a| a["state"] == "unresolved")
-            .find_map(|a| a["reported_fix_date"].as_str())
+        } else if let Some(review) =
+            active_advisories().find(|a| a["id"] == EMBRACE_ID && a["state"] == "unresolved")
         {
-            detail = format!("A fix was reported on {date}. BoxCop couldn't identify a later stable build here. Check the vendor's guidance and update the app.");
-        } else if name.ends_with("-browser") {
-            detail = "Check the vendor's guidance. The app version alone cannot confirm this browser fix.".to_string();
+            detail = match review["reported_fix_date"].as_str() {
+                Some(date) => format!("A fix was reported on {date}. BoxCop couldn't identify a later stable build here. Check the vendor's guidance and update the app."),
+                None => "Check the vendor's guidance. The app version alone cannot confirm this browser fix.".to_string(),
+            };
         } else if name == "lm-studio" {
             detail = "Use the vendor updater and relaunch. Also review unexpected plugins and previous model downloads; an update does not remove existing persistence.".to_string();
         }
 
-        let has_non_actionable_state = records.iter().any(|r| {
-            r.get("advisories")
-                .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter().any(|a| {
-                        let s = a.get("state").and_then(|v| v.as_str()).unwrap_or("");
-                        !CLEAR.contains(&s) && !matches!(s, "affected_version" | "update_available")
-                    })
-                })
-                .unwrap_or(false)
-        });
-        if has_non_actionable_state {
+        if active_advisories().any(|a| {
+            !matches!(
+                a["state"].as_str(),
+                Some("affected_version" | "update_available")
+            )
+        }) {
             adapter = "review".to_string();
         }
 

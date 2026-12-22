@@ -2,6 +2,10 @@ import Foundation
 
 /// A local, user-initiated handoff. Generating this text never executes a repair.
 public enum SoftwareAgentInstructions {
+    public static func isBrowserReview(id: String, state: String) -> Bool {
+        id == "embedded-browser-security-review" && state == "unresolved"
+    }
+
     public struct Installation: Encodable {
         public let name: String
         public let versions: String
@@ -19,9 +23,13 @@ public enum SoftwareAgentInstructions {
         public let source: String
         public let prerequisites: String
         public let remediation: String
-        public init(id: String, state: String, affectedRange: String, fixedVersions: String, source: String, prerequisites: String, remediation: String) {
+        public let reportedFixDate: String?
+        public let buildDate: String?
+        public init(id: String, state: String, affectedRange: String, fixedVersions: String, source: String, prerequisites: String, remediation: String,
+                    reportedFixDate: String? = nil, buildDate: String? = nil) {
             self.id = id; self.state = state; self.affectedRange = affectedRange; self.fixedVersions = fixedVersions
             self.source = source; self.prerequisites = prerequisites; self.remediation = remediation
+            self.reportedFixDate = reportedFixDate; self.buildDate = buildDate
         }
     }
     private struct Evidence: Encodable {
@@ -53,7 +61,9 @@ public enum SoftwareAgentInstructions {
             6. Prevent accidental reuse: address obsolete project pins and automatic version-manager installation hooks. Removing a runtime does not prevent a later nvm install or project setup from downloading it again. Mark archived projects as requiring migration before use; do not promise that this handoff installs an enforcement policy. Already-running processes must be restarted or stopped with my agreement.
             """)
         }
-        if installations.contains(where: { $0.name.hasSuffix("-browser") }) {
+        if installations.contains(where: { item in
+            item.advisories.contains { isBrowserReview(id: $0.id, state: $0.state) }
+        }) {
             sections.append("""
             For embedded-browser findings: verify the current vendor advisory and exact desktop/embedded-browser build. Offer a supported update or vendor-recommended mitigation. Do not invent a fixed desktop-version cutoff or clear the finding just because the app is current. If patch status cannot be established, leave it unresolved and explain the available mitigations and their limits.
             """)

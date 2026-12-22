@@ -77,8 +77,9 @@ primary source identifies a patch date for that product and the scanner can
 check matching stable build metadata. Keep the evidence
 [informational](software-exposure.md#reported-fixes). Never expire a finding
 based on elapsed time or update frequency. Reserve `review_scope: installation`
-for unresolved reviews based only on app presence. Update their `reviewed_at`
-when the guidance changes so users who dismissed the old review see it again.
+for unresolved reviews based only on app presence. Keep `reviewed_at` current.
+Health also compares the source, affected and fixed versions, prerequisites
+and remediation so a change on the same day can reopen a dismissed review.
 
 The wrapper validates ledger completeness and fingerprints, requires repository
 evidence for coverage claims, reruns `cargo test --workspace` and its Python tests, runs Swift

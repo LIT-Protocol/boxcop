@@ -75,6 +75,29 @@ impl RemediationOps for MockOps {
 }
 
 #[test]
+fn only_active_advisories_determine_whether_a_repair_needs_manual_review() {
+    let home = Path::new("/Users/fixture");
+    let mut receipt = make_record(
+        "node",
+        "26.0.0",
+        "/opt/homebrew/Cellar/node/26.0.0/INSTALL_RECEIPT.json",
+        "package_metadata",
+    );
+    for (state, adapter) in [
+        ("fix_reported", "homebrew"),
+        ("unresolved", "review"),
+        ("unknown", "review"),
+    ] {
+        receipt["advisories"] = json!([
+            {"id": "affected", "state": "affected_version"},
+            {"id": "other", "state": state}
+        ]);
+        let actions = items_for_home(&make_report(vec![receipt.clone()], false), home);
+        assert_eq!(actions[0]["adapter"], adapter);
+    }
+}
+
+#[test]
 fn remediation_grouping_homebrew_preview_fingerprint_apply_and_cleanup() {
     let home = PathBuf::from("/Users/fixture");
     let receipt = make_record(

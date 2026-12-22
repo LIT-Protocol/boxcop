@@ -1,4 +1,5 @@
 #if os(macOS)
+import CryptoKit
 import Foundation
 import BoxCopCore
 import Darwin
@@ -18,6 +19,14 @@ struct ExposureAdvisory: Decodable, Identifiable {
     let reportedFixDate: String?
     var fixReported: Bool { state == "fix_reported" }
     var needsReview: Bool { !fixReported && !["fixed_for_advisory", "not_applicable_architecture"].contains(state) }
+    var reviewRevision: String? {
+        guard reviewScope == "installation", state == "unresolved", let reviewedAt, !reviewedAt.isEmpty else { return nil }
+        // Guidance can change twice on one date. Keep version and scan timestamps
+        // out of the revision so only advisory changes reopen the review.
+        let fields = [reviewedAt, source, verification, affectedRange, fixedVersions, prerequisites, remediation]
+        let data = Data(fields.joined(separator: "\u{0}").utf8)
+        return Data(SHA256.hash(data: data)).base64EncodedString()
+    }
     var assessment: FindingItem.Assessment {
         switch state {
         case "affected_version": return .affected
@@ -38,16 +47,19 @@ extension SoftwareObservation {
     func identity(for advisory: ExposureAdvisory, versionOnly: Bool = false) -> SoftwareFindingIdentity {
         SoftwareFindingIdentity(name: name, version: version, path: path, kind: kind,
             advisoryID: advisory.id, state: advisory.state, fixedVersions: advisory.fixedVersions,
-            reviewRevision: !versionOnly && advisory.reviewScope == "installation" ? advisory.reviewedAt : nil)
+            reviewRevision: versionOnly ? nil : advisory.reviewRevision)
     }
     func isIgnored(_ advisory: ExposureAdvisory, by ignored: Set<SoftwareFindingIdentity>) -> Bool {
         let finding = identity(for: advisory)
         // Older versions saved exact-version choices. Honor those only for the original version.
         return ignored.contains(finding) || (finding.reviewRevision != nil && ignored.contains(identity(for: advisory, versionOnly: true)))
     }
-    func notificationKey(for advisory: ExposureAdvisory) -> String {
-        let finding = identity(for: advisory)
-        let scope = finding.reviewRevision.map { "review-" + $0 + "|" + name + "|" + finding.fixedVersions } ?? version
+    // Earlier versions kept one timestamp per installed version. Migrate it on the next scan.
+    var legacyTimeKey: String { id + "|" + version }
+
+    func historyKey(for advisory: ExposureAdvisory, versionOnly: Bool = false) -> String {
+        let finding = identity(for: advisory, versionOnly: versionOnly)
+        let scope = finding.reviewRevision.map { "review-" + $0 + "|" + name } ?? version
         return [id, scope, advisory.id, advisory.state].joined(separator: "|")
     }
 }

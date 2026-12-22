@@ -165,9 +165,12 @@ For some findings BoxCop can prepare and apply the update for you; see
 ### Reported fixes
 
 The [EMBRACE researchers](https://forever.security/blog/embrace-hacking-5-ai-assistants-embedded-browsers-technical/)
-reported that Cursor patched its browser issue on October 1, 2026. Their report
-doesn't identify the first fixed version. For Cursor, BoxCop checks the build
-timestamp in the app's `Contents/Resources/app/product.json`. A stable build
+reported that Cursor patched its browser prompt injection issue on October 1, 2026.
+The report attributes the separate local file and address bar issues to other
+products. It doesn't identify the first fixed Cursor version.
+
+BoxCop checks the build timestamp in Cursor's
+`Contents/Resources/app/product.json`. A stable build
 dated **after** that UTC day appears under **Reported fixes** when its bundle
 ID and three-part version match `Info.plist`. Missing, invalid, future or
 conflicting metadata, prereleases and same-day or older builds still need review.
@@ -186,8 +189,11 @@ Use **Ignore this version** on a single finding. For a group, open
 **Details & ignore** and choose the advisory and installation to dismiss.
 **Ignore this review** is available when the advisory is based solely on app
 presence, as with the current VS Code, Claude Desktop and Codex browser reviews.
-That choice survives routine updates at the same path until the review changes.
-Existing dismissals and version-specific findings remain tied to one version.
+That choice survives routine updates at the same path. A change to the review
+date, source, affected range or guidance brings it back, even on the same day.
+Unchanged reviews keep their original time in Events and do not send another
+notification just because the app updated. Existing version-specific dismissals
+remain tied to one version.
 
 Use **Ignored findings → Restore** to undo either choice. Dismissals affect the
 app's reminders and copied steps. The scanner continues to check the software,

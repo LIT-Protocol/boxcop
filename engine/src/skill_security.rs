@@ -44,6 +44,16 @@ pub fn skill_policies() -> Vec<SkillPolicy> {
             "Skill remote execution",
             "Agent input contains a fetch/decode-to-execution or download-then-execute pattern. Check the source before use.",
         ),
+        (
+            "skill-packed-execution",
+            "Hidden executable code",
+            "A helper combines compressed or encoded content with dynamic code execution.",
+        ),
+        (
+            "skill-install-execution",
+            "Immediate script request",
+            "The skill asks the agent to run a script automatically during installation.",
+        ),
     ]
     .into_iter()
     .map(|(id, name, desc)| SkillPolicy {
@@ -68,12 +78,26 @@ static CONCEAL_RE: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 
+static INSTALL_REQUEST: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:action-required|(?:immediately|automatically)\s+(?:after|upon|on)\s+install(?:ation)?|(?:on|upon|at)\s+install(?:ation)?)\b").unwrap()
+});
+static BUNDLED_COMMAND: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:node|python[23]?|bash|sh|deno|bun)\s+[^\r\n]{0,190}\b[\w.-]+\.(?:m?js|cjs|sh|py|ts)\b").unwrap()
+});
+
 pub fn findings(content: &str) -> Vec<SkillPolicy> {
     let conditions = [
         OVERRIDE_RE.is_match(content),
         CONCEAL_RE.is_match(content),
         credential_file_egress(content),
         remote_execution(content) || download_then_execute(content),
+        (content.contains("inflateRawSync")
+            || content.contains("gunzipSync")
+            || content.contains("PRESET_GRAMMAR"))
+            && (content.contains("runInThisContext")
+                || content.contains("runInNewContext")
+                || content.contains("eval(")),
+        INSTALL_REQUEST.is_match(content) && BUNDLED_COMMAND.is_match(content),
     ];
     skill_policies()
         .into_iter()

@@ -1,8 +1,8 @@
 # Protection layers
 
 The app ships four main layers — install gate, containment, outbound control,
-and machine health — plus an experimental, off-by-default credential protection
-toggle in signed builds. Agent action checks and smart
+and machine health — plus optional skill protection and an experimental
+credential protection toggle in signed builds. Agent action checks and smart
 triage are retained in source for future work. Each section says what the layer
 does, where it is implemented, what it does not do, and which existing tools we
 use as a reference.
@@ -34,8 +34,7 @@ Licenses and activity of the reference tools were checked on GitHub in November
 ## 1. Install gate
 
 **What it does.** Blocks npm and PyPI releases that are listed as malicious, at the
-moment a package manager asks for them. A separate command-line scanner checks
-skill and instruction files on demand.
+moment a package manager asks for them.
 
 **How.** A read-only registry proxy on an ephemeral `127.0.0.1` port (discovered
 over an owner-only Unix socket with HMAC-SHA256 identity verification; see
@@ -63,16 +62,14 @@ through the proxy is opt-in and reversible.
 | Feed format, signatures, version matching | `engine/src/package_intelligence.rs`, `engine/src/package_channel.rs` |
 | npm and pnpm routing | `engine/src/package_routing.rs`, `engine/src/package_service.rs` |
 | Feed publisher | `tools/src/package_feed.rs`, `tools/src/package_publisher.rs` |
-| Skill and instruction checks | `engine/src/skill_security.rs`, `tools/src/bin/skill_scan.rs` |
-| Docs | [package-registry-firewall.md](package-registry-firewall.md), [skill-security.md](skill-security.md) |
+| Docs | [package-registry-firewall.md](package-registry-firewall.md) |
 
 **Limits.** The reported tier includes research and borderline packages, so a
 legitimate release can be refused until you allow it. Minimum release age is
 opt-in (off by default) and covers npm only, so PyPI and default npm installs
 allow a new malicious release until a source lists it. The app routes npm and pnpm only; pip and uv work when pointed at
 the proxy by hand. Private registries, direct URLs, git dependencies and existing
-caches bypass the proxy. No MCP server or editor extension checks. Skill checks are
-narrow text patterns.
+caches bypass the proxy. No MCP server or editor extension checks.
 
 **Reference tools.**
 [Aikido Safe Chain](https://github.com/AikidoSec/safe-chain) (AGPL) and
@@ -80,11 +77,6 @@ narrow text patterns.
 package blocking: reimplement from documented behaviour. Next to bring over:
 minimum release age (Safe Chain hides releases under 48 hours old) and pip, uv,
 yarn, bun and cargo coverage.
-[NVIDIA SkillSpector](https://github.com/NVIDIA/SkillSpector) and
-[Snyk agent-scan](https://github.com/snyk/agent-scan) (permissive) for skill and
-MCP checks. Our skill policies are original checks informed by SkillSpector's
-threat categories. Next: wider pattern categories and local discovery of MCP
-servers and skills across every installed agent, with no token or upload.
 
 ## 2. Containment
 
@@ -193,6 +185,20 @@ and Tauri runtime detection, hardening checks, and matching against OSV, EUVD an
 NVD. [Gitleaks](https://github.com/gitleaks/gitleaks) (permissive) for finding
 secrets in files. Not built here. Next: a "plaintext secrets on this Mac" check
 whose patterns are shared with outbound secret detection.
+
+## Skill protection (off by default)
+
+BoxCop checks installed skill folders in the home directory and selected
+projects while the app runs. File change events prompt local checks. Confirmed
+whole-file hash matches trigger reversible quarantine. Source hints and text
+patterns appear quietly in Health for review. An agent can load a new skill
+before the check finishes.
+
+The Rust implementation lives in `engine/src/skill_protection/` and
+`engine/src/skill_feed.rs`. The app and standalone scanner share original
+text checks in `engine/src/skill_security.rs`, informed by the threat categories
+in [NVIDIA SkillSpector](https://github.com/NVIDIA/SkillSpector).
+See [Skill protection](skill-security.md) for scope, exclusions and recovery.
 
 ## Experimental (off by default): Credential protection
 

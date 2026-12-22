@@ -2,6 +2,7 @@
 
 use crate::package_publisher::{default_collector, CollectorFn, Publisher};
 use base64::Engine as _;
+use boxcop_engine::fs_util::atomic_write;
 use ed25519_dalek::SigningKey;
 use flate2::read::GzDecoder;
 use flate2::{Compression, GzBuilder};
@@ -91,6 +92,10 @@ pub fn update(
     let mut keep = HashSet::new();
     if let Some(ref cur) = current {
         keep.insert(cur.digest.clone());
+        // The reviewed skill indicators ship on the same branch, with their own
+        // signature context. A held candidate cannot advance the freshness date.
+        let skills = publisher.skill_snapshot(&cur.policy)?;
+        atomic_write(&directory.join("skills.json"), &skills).map_err(|e| e.to_string())?;
         fs::copy(
             cur.directory.join("policy.json"),
             directory.join("policy.json"),

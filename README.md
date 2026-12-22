@@ -7,7 +7,7 @@ BoxCop is a free, open-source macOS app (Apple Silicon, macOS 14+, beta) that pu
 
 [![Download BoxCop for macOS (Apple Silicon DMG)](docs/images/download-macos.svg)](https://github.com/LIT-Protocol/boxcop/releases/latest/download/BoxCop-arm64.dmg)
 
-Coding agents run `npm install`, postinstall scripts, and shell commands with your user permissions and credentials in reach, faster than you can review what they pull down. BoxCop puts fast, auditable checks at four main local boundaries — package downloads, install scripts, outbound connections, and local software inventory — plus an optional, off-by-default Endpoint Security credential-read guard. It runs a single ~8 MB synchronous Rust engine behind a native SwiftUI app and macOS system extension — no account, no cloud service, no custom root CA / TLS interception, and no telemetry.
+Coding agents run `npm install`, postinstall scripts, and shell commands with your user permissions and credentials in reach, faster than you can review what they pull down. BoxCop puts fast, auditable checks at four main local boundaries — package downloads, install scripts, outbound connections, and local software inventory — plus optional checks for installed agent skills and an Endpoint Security credential-read guard. It runs a single ~8 MB synchronous Rust engine behind a native SwiftUI app and macOS system extension — no account, no cloud service, no custom root CA / TLS interception, and no telemetry.
 
 <p align="center">
   <picture>
@@ -87,7 +87,6 @@ A local read-only registry proxy checks package requests against an Ed25519-sign
 - Unconfirmed (`BOXCOP_REPORTED_MALWARE`) blocks can be overridden one exact version at a time from the Events view; confirmed malware cannot.
 - Automatically configures and updates `~/.npmrc` for `npm` and `pnpm`. `pip` (`--index-url`) and `uv` (`--default-index`) can opt in per command using `boxcop-engine --registry-url --format pypi` without modifying user or project config; see the [pip and uv walkthrough](docs/package-registry-firewall.md#using-pip-and-uv-with-the-local-index).
 - Optional, off-by-default **Minimum release age (npm)** cooldown blocks newly published npm versions (and versions missing a valid registry publish time) with `BOXCOP_RELEASE_TOO_NEW` while letting ranges resolve to older eligible versions.
-- The repo also includes a standalone CLI (`boxcop-skill-scan`) for checking agent skill and instruction files offline.
 
 *Limits:* Minimum release age is opt-in and covers npm only (PyPI remains feed-based only). Direct URLs, git dependencies, private registries, and existing package caches bypass the proxy. Details in [docs/package-registry-firewall.md](docs/package-registry-firewall.md).
 
@@ -127,6 +126,12 @@ Read-only background scan of `/Applications`, Homebrew, Python, npm, and common 
 
 *Limits:* Curated advisory set rather than general OSV/CVE matching; does not inspect embedded Electron/Chromium runtimes or scan for plaintext secrets on disk. Details in [docs/software-exposure.md](docs/software-exposure.md).
 
+### Skill protection *(off by default)*
+
+Turn on **Skill protection** to check installed agent skills in your home folder and projects you select. BoxCop checks `SKILL.md` and bundled helpers locally. Only a file matching a confirmed malware hash triggers automatic quarantine. Suspicious instructions and reported sources go to **Health** for quiet review. You can inspect, dismiss, quarantine and restore there.
+
+Checks happen after installation. An agent can load a skill before BoxCop sees it. See [Skill protection](docs/skill-security.md) for supported folders, recovery, limits and the separate offline `boxcop-skill-scan` command.
+
 ### Experimental (off by default): Credential protection *(signed release builds)*
 
 Built into the same system extension via Apple's Endpoint Security framework (`AUTH_OPEN`, `AUTH_CLONE`, `AUTH_RENAME`, `AUTH_LINK`, `AUTH_COPYFILE`, and `AUTH_EXCHANGEDATA`), and off by default under **Protections** (not shown in onboarding, Overview, Events, or `BoxCop --status`).
@@ -149,13 +154,14 @@ Great standalone tools exist for pieces of this (LuLu / Little Snitch for outbou
 
 ## Network access and privacy
 
-BoxCop has no accounts, analytics, telemetry, or crash reporting. The malware feed is downloaded whole and matched locally, so nobody sees which packages you install.
+BoxCop has no accounts, analytics, telemetry, or crash reporting. The package and skill lists are downloaded whole and matched locally. The feed requests reveal no package or skill names.
 
 The complete list of connections BoxCop can make is documented in [docs/network-egress.md](docs/network-egress.md) and enforced in CI by [tests/test_network_egress.py](tests/test_network_egress.py):
 
 - **All protections off:** zero outbound connections. CI runs `boxcop-engine` inside a macOS `sandbox-exec` profile that denies all non-loopback networking (verified with a failing `nc` probe) and asserts that startup, self-test, and status RPCs pass.
 - **Install gate on:** polls the signed feed from GitHub (`package-feed-v2` branch) every 5 minutes and proxies package requests to npm/PyPI.
 - **Containment on:** relays traffic only to allowlisted hosts for contained processes.
+- With **Skill protection** on, BoxCop fetches a signed list from the same GitHub branch at startup or resume and roughly every 15 minutes. File changes and manual checks stay offline.
 - **Signed release builds:** hourly Ed25519-signed Sparkle update check against GitHub Releases (`SUEnableSystemProfiling = false`, never auto-installs). Source builds have no update feed.
 - **System extension:** makes zero outbound connections; talks only to the local app over a Unix socket authenticated by audit token.
 
@@ -198,7 +204,7 @@ cd boxcop
 python3.12 desktop/macos/scripts/build_app.py --profile limited-development --output /tmp/boxcop-dev
 ```
 
-The `limited-development` build is ad-hoc signed and includes the install gate (with the official feed URL and pinned verification key), containment, and machine health. Outbound control and credential protection are omitted because macOS requires Developer ID signing and Apple-approved entitlements to load system extensions. To produce a signed, notarized build with your own certificates and provisioning profiles, see [docs/releasing.md](docs/releasing.md) and run `./build.sh`.
+The `limited-development` build is ad-hoc signed and includes the install gate (with the official feed URL and pinned verification key), containment, skill protection and machine health. Outbound control and credential protection are omitted because macOS requires Developer ID signing and Apple-approved entitlements to load system extensions. To produce a signed, notarized build with your own certificates and provisioning profiles, see [docs/releasing.md](docs/releasing.md) and run `./build.sh`.
 
 For testing changes to system extensions or `~/.npmrc` routing safely, see the disposable VM setup in [docs/vm-lab.md](docs/vm-lab.md).
 
@@ -228,6 +234,6 @@ cargo build --locked --bin boxcop-engine && .venv/bin/python -m pytest -q tests
 
 ## License and sustainability
 
-Licensed under [GPL-3.0-or-later](LICENSE) with no contributor license agreement (you keep your copyright). See [NOTICE](NOTICE) for third-party attribution. Bundled data and dependencies keep their own licenses: the HaGeZi Threat Intelligence Feeds list (GPL-3.0, in `desktop/macos/Resources/ThreatDomains/`), package malware intelligence sources, and Sparkle (all listed in [NOTICE](NOTICE)).
+Licensed under [GPL-3.0-or-later](LICENSE) with no contributor license agreement (you keep your copyright). See [NOTICE](NOTICE) for third-party attribution. Bundled data and dependencies keep their own licenses: the HaGeZi Threat Intelligence Feeds list (GPL-3.0, in `desktop/macos/Resources/ThreatDomains/`), package malware intelligence sources, reviewed skill indicators, and Sparkle (all listed in [NOTICE](NOTICE)).
 
 Built by [Lit Protocol](https://litprotocol.com) as free, open-source software for individuals — no account, no cloud, no telemetry, and no token or crypto component. If enough developers and teams adopt BoxCop, we plan to offer an optional paid team layer (shared policies and lightweight security posture for high-trust teams, not invasive MDM) while keeping the individual Mac app free and GPL-3.0.

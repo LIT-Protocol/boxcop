@@ -75,7 +75,8 @@ final class AppModelTests: XCTestCase {
         let model = AppModel(defaults: defaults)
         XCTAssertFalse(model.wants(.agentChecks))
         XCTAssertFalse(model.triageEnabled)
-        XCTAssertEqual(model.layers.map(\.id), [.installGate, .containment, .outboundControl, .machineHealth])
+        XCTAssertEqual(model.layers.map(\.id), [.installGate, .containment, .outboundControl, .skillProtection, .machineHealth])
+        XCTAssertFalse(model.wants(.skillProtection))
         XCTAssertFalse(model.needsYou.contains { $0.id == "hooks" })
     }
 

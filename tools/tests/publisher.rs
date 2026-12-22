@@ -521,6 +521,9 @@ fn publisher_staging_review_promotion_serving_concurrency_and_github_feed() {
         .sequence(),
         2
     );
+    let skills = fs::read(gh_dir.path().join("skills.json")).unwrap();
+    assert!(boxcop_engine::skill_feed::verify(&skills, &key.verifying_key().to_bytes()).is_ok());
+    assert!(verify(&skills, &pub_key).is_err());
     let cursors = seen_cursors.lock().unwrap();
     assert!(cursors[0].is_none());
     assert!(cursors[1].as_ref().unwrap()["cursor"].is_string());

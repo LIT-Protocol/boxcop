@@ -215,6 +215,11 @@ struct PublisherState {
 }
 
 impl Publisher {
+    pub(crate) fn skill_snapshot(&self, policy: &Policy) -> Result<Vec<u8>, String> {
+        let issued_at = parse_timestamp(policy.generated_at())?.timestamp();
+        boxcop_engine::skill_feed::sign_bundled(issued_at, &self.key)
+    }
+
     pub fn open(directory: impl AsRef<Path>, key: SigningKey) -> Result<Self, String> {
         let dir = directory.as_ref().to_path_buf();
         private_directory(&dir).map_err(|e| e.to_string())?;

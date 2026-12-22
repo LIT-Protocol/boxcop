@@ -23,12 +23,18 @@ The one exception is the update check in signed release builds, described below.
 | Destination | When | What is sent |
 | --- | --- | --- |
 | `raw.githubusercontent.com` (the signed package malware feed, `LIT-Protocol/boxcop`, branch `package-feed-v2`) | When the install gate starts, then every 5 minutes while it is on. | An HTTPS `GET` with `User-Agent: BoxCop-Package-Intelligence/1`, plus `If-None-Match` with the server's last `ETag` when revalidating an existing cached snapshot. No body, no identifier, no cookies. The whole feed is downloaded and matched locally, so the request does not reveal which packages you use. |
+| `raw.githubusercontent.com/LIT-Protocol/boxcop/package-feed-v2/skills.json` | Only with **Skill protection** on, when it starts or resumes and about every 15 minutes. This works independently of Install gate. | HTTPS `GET` for the complete signed list, with `User-Agent: BoxCop-Package-Intelligence/1`. No request body, identifier, cookies, names, hashes, paths or lockfile contents. A custom build uses the same filename next to its configured `policy.json`. |
 | `registry.npmjs.org`, `pypi.org`, `files.pythonhosted.org` | Only while **Install gate** is on, and only when your package manager asks the local proxy for a package. | The same `GET` your package manager would have sent, for the same package name. BoxCop does not forward your headers, tokens or cookies, and sends nothing to anyone else about the request. |
 | Hosts on the containment allowlist (`registry.npmjs.org`, `nodejs.org`, a few per-package download hosts, and any host you approve) | Only while **Containment** is on, when an npm install script or a `--contain` command connects. | The contained program's own traffic, relayed. BoxCop adds nothing to it. Anything not on the allowlist is refused and never leaves the machine. |
 | Loopback only: `script-protection/control.sock`, `package-protection/control.sock` (Unix sockets), and `http://127.0.0.1:<ephemeral>/_boxcop/identity` | Only while **Containment** or **Install gate** is on: before a wrapped npm lifecycle script enters `sandbox-exec` (via `curl -q` and `boxcop-engine --registry-url`), and during `--protection-status`, `--package-setup status`, or `--registry-url`. | Over `script-protection/control.sock`, the wrapper sends package metadata and a fresh 128-bit random hex nonce (`POST /run`); `--protection-status` sends only the nonce (`GET /probe`). Over `package-protection/control.sock`, clients send only the nonce (`GET /probe` or `GET /status`, which returns `{port, proof, status}` in one response before the client verifies the TCP identity proof). Over `127.0.0.1:<ephemeral>/_boxcop/identity`, only an HTTP `GET` with `Host: 127.0.0.1:<ephemeral>` and `X-BoxCop-Challenge: <nonce>` is sent — no token, no package metadata, and nothing leaves the machine. |
 | The update feed (`github.com/LIT-Protocol/boxcop/releases/latest/download/appcast.xml`) | Signed release builds only: at launch and then hourly, unless you turn off automatic checks in Settings. Builds from source have no update feed and never check. | An HTTPS `GET` from [Sparkle](https://sparkle-project.org) with a user agent naming the BoxCop and Sparkle versions. System profiling is off (`SUEnableSystemProfiling = false`). Updates are verified with an Ed25519 signature and are not installed without your click. |
 | Homebrew's and PyPI's own servers | Only when you click **Preview** or **Apply** on a guided update in Machine health. | Whatever `brew` and `pip` send for the named formula or for Pillow. BoxCop sets `HOMEBREW_NO_ANALYTICS=1`. |
 | Your browser | Only when you click an advisory link. | BoxCop opens the URL; your browser does the rest. |
+
+Skill folder changes, **Check skills**, reviewing a finding, quarantine and
+restore are local operations. BoxCop never visits URLs from skill files or
+their lockfiles. See [Skill protection](skill-security.md) for the offline
+fallback and the limits of post-install checks.
 
 The network system extension makes **no** connections. It decides on flows that
 other apps open, and writes what it saw to an encrypted journal on disk
@@ -51,6 +57,10 @@ It reads public malware data from
 result, and pushes it to the `package-feed-v2` branch. Feed records also carry
 source links to `github.com` and `osv.dev`; the app never fetches them.
 
+The same publisher signs the reviewed, checked-in skill indicators separately
+as `skills.json` on that branch. The publisher reads those indicators from
+the source tree and never downloads the listed skills.
+
 A separate GitHub Actions workflow checks the signed snapshot on
 `raw.githubusercontent.com` every 10 minutes. If it cannot verify a snapshot
 from the past hour, it opens a GitHub issue through `api.github.com` and
@@ -67,8 +77,8 @@ public workflow and repository links. No client data is involved.
 - a second HTTP client, an async network stack or a telemetry SDK is added to
   `Cargo.lock`, or the Swift package gains a dependency other than Sparkle,
 - the checked-in `Info.plist` gains an update feed or enables profiling,
-- the engine cannot start, self-test and answer status with outbound network
-  denied.
+- the engine cannot start, self-test, answer status and check an installed
+  skill with outbound network denied.
 
 A pull request that adds a connection therefore has to change that test and
 this page, in plain view of reviewers.

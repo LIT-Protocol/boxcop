@@ -1,4 +1,5 @@
 #if os(macOS)
+import AppKit
 import Foundation
 import BoxCopCore
 
@@ -20,6 +21,11 @@ enum StatusCommand {
         let snapshot = NetworkServiceClient.request("network-activity").flatMap { try? JSONDecoder().decode(NetworkActivitySnapshot.self, from: Data($0.utf8)) }
         let threat = snapshot?.threatProtection
         let bundled = NetworkFilterControl.bundled
+        let appRunning = Bundle.main.bundleIdentifier.map { bundle in
+            NSRunningApplication.runningApplications(withBundleIdentifier: bundle)
+                .contains { $0.processIdentifier != ProcessInfo.processInfo.processIdentifier }
+        } ?? false
+        let sinceCheck = Date().timeIntervalSince1970 - defaults.double(forKey: SkillProtection.checkedKey)
         let layers = [
             LayerRules.installGate(engineAvailable: engine, engineRunning: running, wanted: wants(.installGate), configured: protection?.package.configured,
                                    routed: protection?.package.routed ?? false, listening: protection?.package.listening ?? false,
@@ -28,6 +34,9 @@ enum StatusCommand {
                                    routed: protection?.scripts.routed ?? false, listening: protection?.scripts.listening ?? false),
             LayerRules.outboundControl(bundled: bundled || snapshot != nil, wanted: wants(.outboundControl), extensionState: .unknown, filterEnabled: nil,
                                        reachable: snapshot != nil, threatBlocking: threat?.enabled ?? false, threatError: threat?.error, hosts: threat?.domainCount),
+            LayerRules.skillProtection(engineAvailable: engine, wanted: wants(.skillProtection),
+                                       checked: appRunning && (0...900).contains(sinceCheck),
+                                       incomplete: defaults.bool(forKey: SkillProtection.incompleteKey), paused: defaults.bool(forKey: "boxcop.paused")),
             LayerRules.machineHealth(engineAvailable: engine, wanted: wants(.machineHealth),
                                      hasReport: FileManager.default.fileExists(atPath: SoftwareInventory.cacheURL.path))
         ]

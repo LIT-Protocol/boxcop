@@ -18,6 +18,9 @@ Bundled third-party data and software keep their own licenses:
   (desktop/macos/Resources/ThreatDomains/LICENSE and NOTICE.txt)
 - Package malware intelligence (Datadog, OpenSSF, GitHub Advisory Database):
   see engine/assets/package-intelligence
+- Skill indicators: file hashes, hostnames and repository identifiers reported
+  by JFrog Security Research in its LeaderboardCoup investigation
+  (https://research.jfrog.com/post/leaderboardcoup-skills-sh-campaign-windows-infostealer/)
 - Sparkle: MIT-style license, shipped in the app under Resources/Licenses
 - Rust crates: permissive licenses compatible with the GPL, listed by
   `cargo deny list` and enforced by deny.toml

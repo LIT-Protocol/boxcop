@@ -77,10 +77,14 @@ struct HealthView: View {
                 .buttonStyle(.quiet).fixedSize().disabled(busy || count == 0 || model.activeFixItems.isEmpty)
                 .help("Copies active findings and repair guidance, including local paths. Review before sharing with an agent.")
                 if model.inventoryBusy { ProgressView().controlSize(.small) }
-                Button(model.inventoryBusy ? "Checking" : "Check now") { Task { await model.refreshInventory() } }
+                Button(model.inventoryBusy ? "Checking" : model.wants(.skillProtection) ? "Check software" : "Check now") { Task { await model.refreshInventory() } }
                     .buttonStyle(.quiet).fixedSize().disabled(busy || !model.capabilities.engine)
             }
         } content: {
+            if model.wants(.skillProtection) || !model.skills.held.isEmpty || model.skills.actionError != nil {
+                SkillHealthView(model: model)
+                SectionTitle("Installed software")
+            }
             if let error = model.inventoryError { Text(error).font(.system(size: 12.5)).foregroundStyle(Palette.amber) }
             if !model.wants(.machineHealth) {
                 notice("Machine health is off.", "Turn it on to check installed software for known security issues every five minutes.", "Turn on") { model.setLayer(.machineHealth, on: true) }
@@ -89,7 +93,7 @@ struct HealthView: View {
             } else if groups.isEmpty {
                 HStack(spacing: 10) {
                     Image(systemName: "checkmark.circle.fill").font(.system(size: 18)).foregroundStyle(Palette.green)
-                    Text("No findings need your attention.")
+                    Text("No software findings need your attention.")
                         .font(.system(size: 13))
                 }
             } else {
@@ -116,9 +120,9 @@ struct HealthView: View {
     }
 
     private func subtitle(_ count: Int) -> String {
-        var checked = "Not checked yet."
-        if let date = model.inventoryCheckedAt { checked = "Last checked " + date.formatted(date: .omitted, time: .shortened) + "." }
-        else if let report = model.inventory { checked = "Last checked " + Format.stamp(report.generatedAt) + "." }
+        var checked = "Software has not been checked yet."
+        if let date = model.inventoryCheckedAt { checked = "Software checked " + date.formatted(date: .omitted, time: .shortened) + "." }
+        else if let report = model.inventory { checked = "Software checked " + Format.stamp(report.generatedAt) + "." }
         guard count > 0 else { return checked }
         return "\(count) finding\(count == 1 ? "" : "s") to review. " + checked
     }

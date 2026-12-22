@@ -48,8 +48,44 @@ enum EngineTools {
         return complete ? total : nil
     }
 
+    /// A cancelled protection pass must not continue moving files after Pause.
+    /// Serialize launch and cancellation so a queued run can be stopped too.
+    final class Cancellation: @unchecked Sendable {
+        private let lock = NSLock()
+        private var process: Process?
+        private var cancelled = false
+
+        func launch(_ child: Process) throws {
+            lock.lock()
+            defer { lock.unlock() }
+            guard !cancelled else { throw CancellationError() }
+            try child.run()
+            process = child
+        }
+
+        func cancel() {
+            lock.lock()
+            defer { lock.unlock() }
+            cancelled = true
+            if let process, process.isRunning { process.terminate() }
+        }
+    }
+
+    static func runCancellable(_ arguments: [String], timeout: TimeInterval) async -> Data? {
+        let cancellation = Cancellation()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                DispatchQueue.global(qos: .utility).async {
+                    continuation.resume(returning: run(arguments, timeout: timeout, cancellation: cancellation))
+                }
+            }
+        } onCancel: {
+            cancellation.cancel()
+        }
+    }
+
     /// Runs the engine once and returns its standard output. Blocks the calling thread; never call it on the main thread from the app.
-    static func run(_ arguments: [String], input: Data? = nil, timeout: TimeInterval? = 15, limit: Int = 2 * 1024 * 1024, requireSuccess: Bool = true) -> Data? {
+    static func run(_ arguments: [String], input: Data? = nil, timeout: TimeInterval? = 15, limit: Int = 2 * 1024 * 1024, requireSuccess: Bool = true, cancellation: Cancellation? = nil) -> Data? {
         guard let configuration = configuration() else { return nil }
         let process = Process()
         let output = Pipe()
@@ -61,7 +97,10 @@ enum EngineTools {
         process.standardInput = stdinPipe ?? FileHandle.nullDevice
         process.standardOutput = output
         process.standardError = FileHandle.nullDevice
-        do { try process.run() } catch { return nil }
+        do {
+            if let cancellation { try cancellation.launch(process) }
+            else { try process.run() }
+        } catch { return nil }
         let pid = process.processIdentifier
         let killer = DispatchWorkItem { if process.isRunning { kill(pid, SIGKILL) } }
         if let timeout { DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: killer) }

@@ -30,7 +30,7 @@ NETWORK_FILES = {
     "engine/src/package_scripts.rs": "containment proxy: relays approved connections, plus loopback UDS (script-protection/control.sock) and 127.0.0.1 /_boxcop/identity nonce checks",
     "engine/src/http_util.rs": "loopback only: wakes a local listener for shutdown",
     "engine/src/local_inference.rs": "disabled in this build: model download and loopback inference",
-    "tools/src/package_feed.rs": "feed publisher (CI): Datadog, OpenSSF/OSV and GitHub advisory sources",
+    "tools/src/package_feed.rs": "feed publisher sources and independent signed snapshot check (CI)",
     "tools/src/package_publisher.rs": "feed publisher (CI): runs the collector; optional local server",
     "desktop/macos/Sources/BoxCop/AppUpdater.swift": "Sparkle update check, signed distribution builds only",
     "desktop/macos/Sources/BoxCop/NetworkServiceClient.swift": "Unix socket to the system extension",
@@ -45,7 +45,7 @@ DOCUMENTED_HOSTS = {
     "pypi.org",                       # install gate upstream
     "files.pythonhosted.org",         # install gate upstream
     "nodejs.org",                     # default containment allowlist (node-gyp headers)
-    "api.github.com",                 # publisher only
+    "api.github.com",                 # publisher and feed health notifications (CI only)
     "storage.googleapis.com",         # publisher only: OSV export
     "api.osv.dev",                    # publisher only
     "huggingface.co",                 # disabled triage model download
@@ -81,6 +81,28 @@ def test_networking_code_lives_only_in_audited_files():
     stale = sorted(set(NETWORK_FILES) - found)
     assert not unexpected, f"networking code in files that are not on the audited list: {unexpected}"
     assert not stale, f"audited files no longer contain networking code; remove them from the list: {stale}"
+
+
+def test_official_feed_publishing_and_health_checks_run_independently():
+    workflows = ROOT / ".github/workflows"
+    publisher = (workflows / "package-feed.yml").read_text()
+    monitor = (workflows / "package-feed-health.yml").read_text()
+
+    # Catch gaps at the hour boundary and accidental synchronization of both jobs.
+    def schedule(workflow):
+        cron = re.search(r"cron: '([0-9,]+) \* \* \* \*'", workflow)
+        assert cron, "Expected a recurring feed schedule with explicit minute offsets"
+        return sorted(map(int, cron[1].split(",")))
+
+    publish = schedule(publisher)
+    check = schedule(monitor)
+    assert publish == list(range(publish[0], 60, 10)) and len(publish) == 6
+    assert check == sorted((minute + 5) % 60 for minute in publish)
+    assert "feed-signing" not in monitor and "contents: write" not in monitor
+    assert "secrets." not in monitor and "issues: write" in monitor
+    assert "prepare_package_channel" in monitor and "boxcop-package-feed -- check" in monitor
+    assert "needs.check.result == 'failure'" in monitor and "needs.check.result == 'success'" in monitor
+    assert "package_feed_alert.py" in monitor
 
 
 def test_audited_files_name_only_documented_hosts():

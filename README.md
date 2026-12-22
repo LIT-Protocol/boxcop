@@ -80,7 +80,7 @@ No custom root CA is installed into macOS or your toolchains, so TLS certificate
 
 ### 1. Install gate (npm, pnpm, PyPI)
 
-A local read-only registry proxy (ephemeral `127.0.0.1` port discovered over an owner-only Unix socket with HMAC-SHA256 identity verification; see [docs/local-service-discovery.md](docs/local-service-discovery.md)) that checks package requests against an Ed25519-signed malware feed rebuilt hourly from Datadog, OpenSSF/OSV, and GitHub advisories (refreshed locally every 15 minutes).
+A local read-only registry proxy checks package requests against an Ed25519-signed malware feed from Datadog, OpenSSF/OSV, and GitHub advisories. The publisher runs on a 10-minute schedule. While the install gate is on, BoxCop checks for updates every 5 minutes. The proxy uses an ephemeral `127.0.0.1` port discovered over an owner-only Unix socket with [HMAC-SHA256 identity verification](docs/local-service-discovery.md).
 
 - Refuses both confirmed malware (`BOXCOP_KNOWN_MALWARE`) and unconfirmed reports (`BOXCOP_REPORTED_MALWARE`) with HTTP 403.
 - Blocked versions are marked deprecated (npm/pnpm) or yanked (PyPI) in metadata rather than silently stripped, so version ranges and `latest` resolve to the newest clean version while pinning a blocked version fails loudly with a BoxCop error naming the release.
@@ -154,7 +154,7 @@ BoxCop has no accounts, analytics, telemetry, or crash reporting. The malware fe
 The complete list of connections BoxCop can make is documented in [docs/network-egress.md](docs/network-egress.md) and enforced in CI by [tests/test_network_egress.py](tests/test_network_egress.py):
 
 - **All protections off:** zero outbound connections. CI runs `boxcop-engine` inside a macOS `sandbox-exec` profile that denies all non-loopback networking (verified with a failing `nc` probe) and asserts that startup, self-test, and status RPCs pass.
-- **Install gate on:** polls the signed feed from GitHub (`package-feed-v2` branch) every 15 minutes and proxies package requests to npm/PyPI.
+- **Install gate on:** polls the signed feed from GitHub (`package-feed-v2` branch) every 5 minutes and proxies package requests to npm/PyPI.
 - **Containment on:** relays traffic only to allowlisted hosts for contained processes.
 - **Signed release builds:** hourly Ed25519-signed Sparkle update check against GitHub Releases (`SUEnableSystemProfiling = false`, never auto-installs). Source builds have no update feed.
 - **System extension:** makes zero outbound connections; talks only to the local app over a Unix socket authenticated by audit token.

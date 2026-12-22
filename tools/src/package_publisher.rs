@@ -759,7 +759,7 @@ pub fn cli_main(args: &[String]) -> i32 {
             let interval: u64 = std::env::var("BOXCOP_FEED_INTERVAL_SECONDS")
                 .ok()
                 .and_then(|s| s.parse().ok())
-                .unwrap_or(900);
+                .unwrap_or(10 * 60);
             if interval < 60 {
                 eprintln!("Update interval must be at least 60 seconds");
                 return 2;

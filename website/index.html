@@ -106,7 +106,7 @@
         <span class="num">1</span>
         <p class="risk"><b>Risk</b> An agent installs a compromised or typosquatted npm or PyPI release.</p>
         <h3>Install gate</h3>
-        <p>A local read-only registry proxy checks npm, pnpm, and PyPI requests against an hourly Ed25519-signed malware feed (Datadog, OpenSSF/OSV, GitHub). Blocked versions are marked deprecated/yanked so ranges resolve cleanly while explicit pins fail loudly.</p>
+        <p>A local read-only registry proxy checks npm, pnpm, and PyPI requests against an Ed25519-signed malware feed from Datadog, OpenSSF/OSV, and GitHub. The publisher runs on a 10-minute schedule. The proxy marks blocked versions as deprecated or yanked so ranges can resolve to a clean version and explicit pins fail.</p>
       </li>
       <li>
         <span class="num">2</span>
@@ -163,7 +163,7 @@
         <tbody>
           <tr>
             <th scope="row">1. Install gate</th>
-            <td data-label="Built today">Local registry firewall refusing npm and PyPI releases on an hourly Ed25519-signed malware feed (confirmed and reported tiers). Opt-in <code>~/.npmrc</code> routing for npm and pnpm; manual <code>--index-url</code> for pip/uv.</td>
+            <td data-label="Built today">Local registry firewall refusing npm and PyPI releases on an Ed25519-signed malware feed (confirmed and reported tiers). Opt-in <code>~/.npmrc</code> routing for npm and pnpm; manual <code>--index-url</code> for pip/uv.</td>
             <td data-label="Current limits">Feed-based only (no minimum release age yet). Reported tier can occasionally block borderline packages until allowed one release at a time. Direct URLs, git deps, private registries, and existing caches bypass it.</td>
           </tr>
           <tr>

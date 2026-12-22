@@ -4,9 +4,10 @@ use boxcop_engine::fs_util::{
     atomic_write, create_private_new, format_iso_utc_secs, now_iso_utc, parse_timestamp,
 };
 use boxcop_engine::json_util::canonical;
+use boxcop_engine::package_channel::bootstrap;
 use boxcop_engine::package_intelligence::{
     build_payload, datadog_records_excluding, github_records, osv_records, reviewed_github_records,
-    sign, source_info, PolicyStore, MAX_BYTES, REVIEWED_MALWARE_JSON,
+    sign, source_info, Policy, PolicyStore, MAX_BYTES, REVIEWED_MALWARE_JSON,
 };
 use boxcop_engine::package_transport::{download, DownloadResponse};
 use chrono::Utc;
@@ -740,12 +741,51 @@ pub fn collect(opts: CollectOptions<'_>) -> Result<(Vec<Value>, Value, Value), S
     Ok((records, Value::Object(metadata), github))
 }
 
+// Use the signed time that clients see. A publisher job can succeed and even
+// push a new commit while a candidate is still held for review.
+fn check_freshness(policy: &Policy, now: chrono::DateTime<Utc>) -> Result<(), String> {
+    let age = now - parse_timestamp(policy.generated_at())?;
+    println!(
+        "Verified sequence {} generated at {} ({} seconds old)",
+        policy.sequence(),
+        policy.generated_at(),
+        age.num_seconds()
+    );
+    if age > chrono::Duration::hours(1) {
+        return Err("The published package feed is over one hour old".into());
+    }
+    Ok(())
+}
+
+fn check_channel(path: &Path) -> Result<(), String> {
+    let channel: Value = serde_json::from_slice(&fs::read(path).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    // Exercise first-time setup, including the app's download limits, pin,
+    // signature, policy validation and sequence floor. Never touch user state.
+    let scratch = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let policy = bootstrap(&channel, scratch.path())?;
+    check_freshness(&policy, Utc::now())
+}
+
 pub fn cli_main(args: &[String]) -> i32 {
     if args.is_empty() {
-        eprintln!("Usage: boxcop-package-feed <keygen|build> ...");
+        eprintln!("Usage: boxcop-package-feed <keygen|build|check> ...");
         return 2;
     }
     match args[0].as_str() {
+        "check" => {
+            if args.len() != 2 {
+                eprintln!("Usage: boxcop-package-feed check <channel.json>");
+                return 2;
+            }
+            match check_channel(Path::new(&args[1])) {
+                Ok(()) => 0,
+                Err(e) => {
+                    eprintln!("Package feed check failed: {e}");
+                    1
+                }
+            }
+        }
         "keygen" => {
             let mut priv_key: Option<PathBuf> = None;
             let mut pub_key: Option<PathBuf> = None;
@@ -950,5 +990,33 @@ pub fn cli_main(args: &[String]) -> i32 {
             eprintln!("Unknown command: {other}");
             2
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::Engine as _;
+    use boxcop_engine::package_channel::bootstrap_with_fetcher;
+
+    #[test]
+    fn publication_deadline_uses_signed_time_even_while_the_client_accepts_the_policy() {
+        let generated = (Utc::now() - chrono::Duration::minutes(65)).to_rfc3339();
+        let key = SigningKey::from_bytes(&[1; 32]);
+        let payload = build_payload(vec![], 7, json!({}), Some(&generated)).unwrap();
+        let bytes = sign(&payload, &key).unwrap();
+        let channel = json!({
+            "schema": "boxcop.package-channel.v1",
+            "url": "https://feed.invalid/policy.json",
+            "public_key": base64::engine::general_purpose::STANDARD.encode(key.verifying_key().as_bytes()),
+            "minimum_sequence": 7,
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let policy = bootstrap_with_fetcher(&channel, dir.path(), |_| Ok(bytes)).unwrap();
+        assert_eq!(policy.status()["stale"], false);
+        let deadline = parse_timestamp(&generated).unwrap() + chrono::Duration::hours(1);
+        check_freshness(&policy, deadline - chrono::Duration::minutes(55)).unwrap();
+        check_freshness(&policy, deadline).unwrap();
+        assert!(check_freshness(&policy, deadline + chrono::Duration::seconds(1)).is_err());
     }
 }

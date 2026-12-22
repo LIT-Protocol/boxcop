@@ -42,7 +42,7 @@ over an owner-only Unix socket with HMAC-SHA256 identity verification; see
 [local-service-discovery.md](local-service-discovery.md)) sits between the package
 manager and the public registry. The list is a signed snapshot built from Datadog,
 OpenSSF and GitHub malware intelligence, verified with a public key pinned in the
-app, and refreshed every 15 minutes. It has two tiers, and the proxy refuses both:
+app, and checked for updates every 5 minutes. It has two tiers, and the proxy refuses both:
 
 - **Confirmed malware.** Refused with HTTP 403 and the code `BOXCOP_KNOWN_MALWARE`.
 - **Reported as malware, not yet confirmed.** Refused with HTTP 403 and the code

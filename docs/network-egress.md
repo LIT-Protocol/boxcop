@@ -22,7 +22,7 @@ The one exception is the update check in signed release builds, described below.
 
 | Destination | When | What is sent |
 | --- | --- | --- |
-| `raw.githubusercontent.com` (the signed package malware feed, `LIT-Protocol/boxcop`, branch `package-feed-v2`) | Only while **Install gate** is on: once when you enable it, then every 15 minutes. | An HTTPS `GET` with `User-Agent: BoxCop-Package-Intelligence/1`, plus `If-None-Match` with the server's last `ETag` when revalidating an existing cached snapshot. No body, no identifier, no cookies. The whole feed is downloaded and matched locally, so the request does not reveal which packages you use. |
+| `raw.githubusercontent.com` (the signed package malware feed, `LIT-Protocol/boxcop`, branch `package-feed-v2`) | When the install gate starts, then every 5 minutes while it is on. | An HTTPS `GET` with `User-Agent: BoxCop-Package-Intelligence/1`, plus `If-None-Match` with the server's last `ETag` when revalidating an existing cached snapshot. No body, no identifier, no cookies. The whole feed is downloaded and matched locally, so the request does not reveal which packages you use. |
 | `registry.npmjs.org`, `pypi.org`, `files.pythonhosted.org` | Only while **Install gate** is on, and only when your package manager asks the local proxy for a package. | The same `GET` your package manager would have sent, for the same package name. BoxCop does not forward your headers, tokens or cookies, and sends nothing to anyone else about the request. |
 | Hosts on the containment allowlist (`registry.npmjs.org`, `nodejs.org`, a few per-package download hosts, and any host you approve) | Only while **Containment** is on, when an npm install script or a `--contain` command connects. | The contained program's own traffic, relayed. BoxCop adds nothing to it. Anything not on the allowlist is refused and never leaves the machine. |
 | Loopback only: `script-protection/control.sock`, `package-protection/control.sock` (Unix sockets), and `http://127.0.0.1:<ephemeral>/_boxcop/identity` | Only while **Containment** or **Install gate** is on: before a wrapped npm lifecycle script enters `sandbox-exec` (via `curl -q` and `boxcop-engine --registry-url`), and during `--protection-status`, `--package-setup status`, or `--registry-url`. | Over `script-protection/control.sock`, the wrapper sends package metadata and a fresh 128-bit random hex nonce (`POST /run`); `--protection-status` sends only the nonce (`GET /probe`). Over `package-protection/control.sock`, clients send only the nonce (`GET /probe` or `GET /status`, which returns `{port, proof, status}` in one response before the client verifies the TCP identity proof). Over `127.0.0.1:<ephemeral>/_boxcop/identity`, only an HTTP `GET` with `Host: 127.0.0.1:<ephemeral>` and `X-BoxCop-Challenge: <nonce>` is sent — no token, no package metadata, and nothing leaves the machine. |
@@ -44,12 +44,18 @@ your IP address and the time of the request.
 
 ## Connections that are not made on your Mac
 
-The feed publisher in `tools/` runs hourly in this repository's GitHub Actions,
-not on your machine. It reads public malware data from
+GitHub Actions schedules the feed publisher in `tools/` every 10 minutes.
+It reads public malware data from
 `raw.githubusercontent.com` (Datadog), `storage.googleapis.com` and
 `api.osv.dev` (OpenSSF/OSV) and `api.github.com` (GitHub advisories), signs the
 result, and pushes it to the `package-feed-v2` branch. Feed records also carry
 source links to `github.com` and `osv.dev`; the app never fetches them.
+
+A separate GitHub Actions workflow checks the signed snapshot on
+`raw.githubusercontent.com` every 10 minutes. If it cannot verify a snapshot
+from the past hour, it opens a GitHub issue through `api.github.com` and
+notifies the maintainer. It closes the issue on recovery. The issue contains
+public workflow and repository links. No client data is involved.
 
 ## How this is kept true
 

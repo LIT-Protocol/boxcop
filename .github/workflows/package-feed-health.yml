@@ -1,0 +1,50 @@
+name: Check published package malware feed
+
+on:
+  schedule:
+    # Offset from the publisher. Keep checking even if publication stops running.
+    - cron: '2,12,22,32,42,52 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: official-package-feed-health
+  cancel-in-progress: false
+
+jobs:
+  check:
+    if: github.repository == 'LIT-Protocol/boxcop' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check the signed snapshot using the app's default channel
+        run: |
+          python3 - <<'PY'
+          import os
+          from desktop.macos.scripts.build_app import prepare_package_channel
+          prepare_package_channel(os.environ["RUNNER_TEMP"])
+          PY
+          cargo run --release --locked --bin boxcop-package-feed -- check "$RUNNER_TEMP/channel.json"
+
+  notify:
+    needs: check
+    if: ${{ !cancelled() && (needs.check.result == 'failure' || needs.check.result == 'success') }}
+    permissions:
+      contents: read
+      issues: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Open one incident on failure and close it on recovery
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CHECK_RESULT: ${{ needs.check.result }}
+        run: python3 .github/scripts/package_feed_alert.py

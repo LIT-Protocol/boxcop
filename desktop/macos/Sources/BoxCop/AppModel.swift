@@ -193,11 +193,12 @@ struct NeedsYouItem: Identifiable {
     var findingItems: [FindingItem] {
         let checked = inventoryCheckedAt ?? Date()
         return activeFindings.map { item in
-            let advisory = item.advisories.first
-            // A finding keeps the time it was first seen, so each check does not move it to the top.
-            let checked = findingFirstSeen[item.id + "|" + item.version] ?? checked
+            let advisory = item.advisories.min { $0.assessment.rawValue < $1.assessment.rawValue }
+            let checked = advisory.flatMap { findingFirstSeen[item.historyKey(for: $0)] }
+                ?? findingFirstSeen[item.legacyTimeKey] ?? checked
             return FindingItem(id: item.id, name: item.name, version: item.version, path: item.path, advisories: item.advisories.map(\.id),
-                               guidance: advisory?.remediation ?? "", fixedVersions: advisory?.fixedVersions ?? "", checkedAt: checked)
+                               guidance: advisory?.remediation ?? "", fixedVersions: advisory?.fixedVersions ?? "", checkedAt: checked,
+                               assessment: advisory?.assessment ?? .needsCheck)
         }
     }
     var events: [FeedEvent] {
@@ -591,19 +592,46 @@ struct NeedsYouItem: Identifiable {
     var activeFindings: [SoftwareObservation] {
         (inventory?.findings ?? []).compactMap { observation in
             var active = observation
-            active.advisories = observation.advisories.filter { $0.needsReview && !ignoredFindings.contains(observation.identity(for: $0)) }
+            active.advisories = observation.advisories.filter { $0.needsReview && !observation.isIgnored($0, by: ignoredFindings) }
             return active.advisories.isEmpty ? nil : active
         }
     }
     var activeFixItems: [SoftwareFixItem] {
         let activeIDs = Set(activeFindings.map(\.id))
-        let ignoredIDs = Set((inventory?.findings ?? []).map(\.id)).subtracting(activeIDs)
-        // Keep actions without matching findings; only an explicit dismissal hides an action.
-        return (inventory?.remediationItems ?? []).filter { $0.observationIds.isEmpty || !$0.observationIds.allSatisfy(ignoredIDs.contains) }
+        let knownIDs = (inventory?.records ?? []).filter { $0.advisories.contains { $0.needsReview || $0.fixReported } }.map(\.id)
+        let inactiveIDs = Set(knownIDs).subtracting(activeIDs)
+        // Keep unmatched actions. Only ignored and informational findings can hide a linked action.
+        return (inventory?.remediationItems ?? []).filter { $0.observationIds.isEmpty || !$0.observationIds.allSatisfy(inactiveIDs.contains) }
     }
-    func ignoreFinding(_ observation: SoftwareObservation) {
-        guard !inventoryBusy, !fixBusy else { return }
-        ignoredFindings.formUnion(observation.advisories.filter(\.needsReview).map { observation.identity(for: $0) })
+    func agentInstructions(for items: [SoftwareFixItem]) -> String? {
+        guard let report = inventory else { return nil }
+        // A single repair can cover multiple versions. Keep each active advisory
+        // with its own version and path, excluding ignored copies from the handoff.
+        let ids = Set(items.flatMap(\.observationIds))
+        let installations = activeFindings.filter { ids.contains($0.id) }.map { item in
+            SoftwareAgentInstructions.Installation(name: item.name, versions: item.version, path: item.path,
+                advisories: item.advisories.map {
+                    SoftwareAgentInstructions.Advisory(id: $0.id, state: $0.state, affectedRange: $0.affectedRange,
+                        fixedVersions: $0.fixedVersions, source: $0.source, prerequisites: $0.prerequisites,
+                        remediation: $0.remediation, reportedFixDate: $0.reportedFixDate, buildDate: $0.buildDate)
+                })
+        }
+        return SoftwareAgentInstructions.make(installations: installations, scannedAt: report.generatedAt,
+                                              incomplete: report.incomplete, coverage: report.coverage)
+    }
+    func ignoreFinding(_ finding: SoftwareFindingIdentity) {
+        guard !inventoryBusy, !fixBusy, activeFindings.contains(where: { observation in
+            observation.advisories.contains { observation.identity(for: $0) == finding }
+        }) else { return }
+        // A revised review replaces the prior choice for the same installation.
+        // Otherwise two identical Restore buttons could appear, one with no effect.
+        if finding.reviewRevision != nil {
+            ignoredFindings = ignoredFindings.filter {
+                $0.reviewRevision == nil || $0.advisoryID != finding.advisoryID ||
+                $0.name != finding.name || $0.path != finding.path || $0.kind != finding.kind
+            }
+        }
+        ignoredFindings.insert(finding)
         saveIgnoredFindings()
     }
     func restoreFinding(_ identity: SoftwareFindingIdentity) {
@@ -632,12 +660,22 @@ struct NeedsYouItem: Identifiable {
         selectedFixes.formIntersection(available)
         selectedFixes.formUnion(available.subtracting(knownFixes))
         knownFixes = available
-        inventoryCheckedAt = Date()
-        let keys = Set(report.findings.map { $0.id + "|" + $0.version })
-        findingFirstSeen = findingFirstSeen.filter { keys.contains($0.key) }
-        for key in keys where findingFirstSeen[key] == nil { findingFirstSeen[key] = Date() }
-        defaults.set(findingFirstSeen.mapValues(\.timeIntervalSince1970), forKey: "boxcop.inventory.firstSeen")
+        recordFindingTimes(in: report, at: Date())
         await notifyFindings(report)
+    }
+    func recordFindingTimes(in report: SoftwareInventoryReport, at checked: Date) {
+        inventoryCheckedAt = checked
+        // Use the same advisory identity as notifications. A routine app update
+        // should not move an unchanged installation review to the top of Events.
+        var times = [String: Date]()
+        for item in report.findings {
+            for advisory in item.advisories where advisory.needsReview {
+                let key = item.historyKey(for: advisory)
+                times[key] = findingFirstSeen[key] ?? findingFirstSeen[item.legacyTimeKey] ?? checked
+            }
+        }
+        findingFirstSeen = times
+        defaults.set(findingFirstSeen.mapValues(\.timeIntervalSince1970), forKey: "boxcop.inventory.firstSeen")
     }
     func cancelFixPlan() { fixPlans = []; fixStatus = "" }
     func prepareFixes() async {
@@ -806,19 +844,33 @@ struct NeedsYouItem: Identifiable {
         announcedNetworkBlocks = update.state
         for row in update.rows { notify(row) }
     }
+    func recordFindingNotifications(incomplete: Bool) -> Bool {
+        var previous = Set(defaults.stringArray(forKey: "boxcop.inventory.notified") ?? [])
+        var current = Set<String>()
+        for item in activeFindings {
+            for advisory in item.advisories {
+                let key = item.historyKey(for: advisory)
+                current.insert(key)
+                // Consume the old version key once, including on a partial scan.
+                // Retaining it could suppress a later revision of this review.
+                if advisory.reviewScope == "installation",
+                   previous.remove(item.historyKey(for: advisory, versionOnly: true)) != nil {
+                    previous.insert(key)
+                }
+            }
+        }
+        defaults.set(Array(incomplete ? previous.union(current) : current), forKey: "boxcop.inventory.notified")
+        return !current.isSubset(of: previous)
+    }
     private func notifyFindings(_ report: SoftwareInventoryReport) async {
-        // Stable metadata only: check times and ordering must not cause repeat notifications.
-        let current = Set(activeFindings.flatMap { item in item.advisories.map { [item.id, item.version, $0.id, $0.state].joined(separator: "|") } })
-        let previous = Set(defaults.stringArray(forKey: "boxcop.inventory.notified") ?? [])
-        defaults.set(Array(report.incomplete ? previous.union(current) : current), forKey: "boxcop.inventory.notified")
-        guard notificationsEnabled, !current.subtracting(previous).isEmpty else { return }
+        guard recordFindingNotifications(incomplete: report.incomplete), notificationsEnabled else { return }
         let center = UNUserNotificationCenter.current()
         let settings = await center.notificationSettings()
         guard settings.authorizationStatus == .authorized || settings.authorizationStatus == .provisional else { return }
         let content = UNMutableNotificationContent()
         let count = activeFindings.count
         content.title = "\(count) software finding\(count == 1 ? "" : "s") to review"
-        content.body = "Installed software on this Mac has a known security issue. This does not mean an attack was detected."
+        content.body = "Open Health to review security advisories for installed software. A finding alone does not indicate an attack."
         content.userInfo = ["page": Page.health.rawValue]
         try? await center.add(UNNotificationRequest(identifier: "boxcop-software-review", content: content, trigger: nil))
     }

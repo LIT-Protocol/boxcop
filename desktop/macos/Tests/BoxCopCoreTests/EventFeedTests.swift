@@ -22,7 +22,7 @@ final class EventFeedTests: XCTestCase {
     }
     private func finding(_ id: String) -> FindingItem {
         FindingItem(id: id, name: "node", version: "18.2.0", path: "/opt/homebrew/bin/node", advisories: ["CVE-2026-0001"],
-                    guidance: "Update to a patched release.", fixedVersions: "18.20.4", checkedAt: now.addingTimeInterval(-3600))
+                    guidance: "Update to a patched release.", fixedVersions: "18.20.4", checkedAt: now.addingTimeInterval(-3600), assessment: .affected)
     }
 
     func testThreatReasonNamesTheListedParentDomain() throws {

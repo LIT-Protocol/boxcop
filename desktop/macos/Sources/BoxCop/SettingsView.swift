@@ -12,7 +12,7 @@ struct SettingsView: View {
         ("Cached packages skip the install gate.", "A package already in the npm or pip cache, or installed before BoxCop was turned on, is not checked again."),
         ("The threat list matches exact hosts only.", "Custom rules can add exact hosts or explicit *.domain wildcards (subdomains only). Unlisted hosts, bare IP addresses and traffic inside a VPN or proxy are recorded but not blocked."),
         ("Encrypted traffic is not inspected.", "BoxCop sees which app connects to which host. It never reads what is sent."),
-        ("Machine health reads versions.", "A finding means an installed version has a known issue. It is not proof of an attack, and no finding is not proof of safety.")
+        ("Machine health reads software metadata.", SoftwareInventory.findingExplanation + " A clean scan cannot guarantee safety.")
     ]
 
     var body: some View {

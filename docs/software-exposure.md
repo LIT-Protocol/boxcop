@@ -44,7 +44,7 @@ metadata may be false, stale or replaced. Unversioned Wasmtime remains unresolve
 | WordPress / Avada / Nextcloud built-in CODE / GitLab | Local source/deployment metadata; separate WordPress incidents, exact product identities and explicit remote/runtime limits |
 | Time4Popcorn | Helper/daemon presence and ambiguous Popcorn app identity review; no blanket identification by display name |
 
-A later feed review added Cloudflare client update advice, unresolved embedded-browser app reviews, and
+A later feed review added Cloudflare client update advice, [embedded-browser app reviews](#reported-fixes), and
 explicit-root checks for Echo `go.mod`, GoAhead vendor source metadata and selected
 Compose/Kubernetes image declarations. Deployment/source findings cannot prove that
 installed or running code is fixed: their state remains unresolved even when
@@ -161,6 +161,43 @@ Recheck refreshes the evidence.
 
 For some findings BoxCop can prepare and apply the update for you; see
 [software-remediation.md](software-remediation.md).
+
+### Reported fixes
+
+The [EMBRACE researchers](https://forever.security/blog/embrace-hacking-5-ai-assistants-embedded-browsers-technical/)
+reported that Cursor patched its browser prompt injection issue on October 1, 2026.
+The report attributes the separate local file and address bar issues to other
+products. It doesn't identify the first fixed Cursor version.
+
+BoxCop checks the build timestamp in Cursor's
+`Contents/Resources/app/product.json`. A stable build
+dated **after** that UTC day appears under **Reported fixes** when its bundle
+ID and three-part version match `Info.plist`. Missing, invalid, future or
+conflicting metadata, prereleases and same-day or older builds still need review.
+Copying an old app, renaming it or clicking **Check now** cannot change its build date.
+
+The full inventory keeps both dates as `reported_fix_date` and `build_date`.
+The `fix_reported` advisory is informational. It stays out of the badge, alerts,
+repair plans and CLI `findings` and `agent` output. Other advisories for the same
+app still apply. The scanner reads metadata only. It cannot authenticate a build,
+verify the patch or tell which code is running. A reported fix never counts as a
+verified repair.
+
+### Ignoring a finding
+
+Use **Ignore this version** on a single finding. For a group, open
+**Details & ignore** and choose the advisory and installation to dismiss.
+**Ignore this review** is available when the advisory is based solely on app
+presence, as with the current VS Code, Claude Desktop and Codex browser reviews.
+That choice survives routine updates at the same path. A change to the review
+date, source, affected range or guidance brings it back, even on the same day.
+Unchanged reviews keep their original time in Events and do not send another
+notification just because the app updated. Existing version-specific dismissals
+remain tied to one version.
+
+Use **Ignored findings → Restore** to undo either choice. Dismissals affect the
+app's reminders and copied steps. The scanner continues to check the software,
+and command-line output is independent of these preferences.
 
 ### Time4Popcorn privileged helper
 

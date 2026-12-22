@@ -12,9 +12,13 @@ use crate::fs_util::{
 };
 use crate::inventory_metadata;
 use crate::november_advisories::REVIEWED_AT as NOVEMBER_REVIEWED_AT;
+use crate::remaining_advisories::EMBRACE_REVIEWED_AT;
 use crate::software_findings::{agent_prompt, findings_report};
-use crate::software_remediation::{items as remediation_items, load_results};
+use crate::software_remediation::{
+    advisory_needs_review, items as remediation_items, load_results,
+};
 use crate::supply_chain::assess;
+use chrono::{NaiveDate, Utc};
 use regex::Regex;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -348,6 +352,21 @@ impl Scan {
         info: Option<&FileStat>,
         channel: &str,
     ) {
+        self.record_with_build(name, version, path, kind, data, info, channel, None);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_with_build(
+        &mut self,
+        name: &str,
+        version: &str,
+        path: &Path,
+        kind: &str,
+        data: &[u8],
+        info: Option<&FileStat>,
+        channel: &str,
+        build_date: Option<NaiveDate>,
+    ) {
         if name.is_empty() || name.chars().count() > 128 || version.chars().count() > 128 {
             self.issue("invalid_metadata", None);
             return;
@@ -374,6 +393,22 @@ impl Scan {
         self.seen.insert(key.clone());
 
         let mut rows = exposure_advisories::findings(name, version, "unknown", channel);
+        if let Some(date) = build_date {
+            for row in &mut rows {
+                let Some(fix) = row["reported_fix_date"]
+                    .as_str()
+                    .and_then(|s| s.parse::<NaiveDate>().ok())
+                else {
+                    continue;
+                };
+                row["build_date"] = json!(date.to_string());
+                // A later build can lower the priority of an unresolved review.
+                // It cannot establish a fix or override a known affected range.
+                if row["state"] == "unresolved" && date > fix {
+                    row["state"] = json!("fix_reported");
+                }
+            }
+        }
         if declaration {
             for row in &mut rows {
                 if let Some(obj) = row.as_object_mut() {
@@ -406,12 +441,13 @@ impl Scan {
         let finding_val = assess(name, version, None)
             .map(|f| serde_json::to_value(f).unwrap_or(Value::Null))
             .unwrap_or(Value::Null);
-        let needs_review = rows.iter().any(|r| {
-            !matches!(
-                r.get("state").and_then(|v| v.as_str()),
-                Some("fixed_for_advisory" | "not_applicable_architecture")
-            )
-        });
+        let assessment = if rows.iter().any(advisory_needs_review) {
+            "review_required"
+        } else if rows.iter().any(|r| r["state"] == "fix_reported") {
+            "informational"
+        } else {
+            "no_snapshot_match"
+        };
         let identity_val = match info {
             Some(st) => json!({
                 "device": st.dev,
@@ -440,7 +476,7 @@ impl Scan {
             "architecture": "unknown",
             "channel": channel,
             "finding": finding_val,
-            "assessment": if needs_review { "review_required" } else { "no_snapshot_match" },
+            "assessment": assessment,
             "advisories": rows,
             "running_state": "unknown",
             "embedded_dependencies": "not_fully_enumerated",
@@ -549,6 +585,42 @@ impl Scan {
         Ok(())
     }
 
+    /// Optional VS Code-family build evidence. Never use the install time or
+    /// mtime: copying an old app can make either look recent.
+    fn stable_product_build(
+        &mut self,
+        contents: BorrowedFd<'_>,
+        bundle_id: &str,
+        version: &str,
+    ) -> Option<NaiveDate> {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Product {
+            darwin_bundle_identifier: String,
+            version: String,
+            quality: String,
+            date: String,
+        }
+        exposure_advisories::numeric3(version)?;
+        let flags = OFlags::RDONLY
+            | OFlags::DIRECTORY
+            | OFlags::NOFOLLOW
+            | OFlags::NONBLOCK
+            | OFlags::CLOEXEC;
+        let resources = openat(contents, "Resources", flags, Mode::empty()).ok()?;
+        let app = openat(resources, "app", flags, Mode::empty()).ok()?;
+        let (data, _) = self.read(app.as_fd(), "product.json", 262_144).ok()?;
+        let product: Product = serde_json::from_slice(&data).ok()?;
+        if product.darwin_bundle_identifier != bundle_id
+            || product.version != version
+            || product.quality != "stable"
+        {
+            return None;
+        }
+        let built = crate::fs_util::parse_timestamp(&product.date).ok()?;
+        (built <= Utc::now()).then(|| built.date_naive())
+    }
+
     fn app(&mut self, fd: BorrowedFd<'_>, path: &Path) -> Result<(), std::io::Error> {
         let flags = OFlags::RDONLY
             | OFlags::DIRECTORY
@@ -570,23 +642,35 @@ impl Scan {
         let dict = parsed.as_dictionary().ok_or_else(|| {
             std::io::Error::new(std::io::ErrorKind::InvalidData, "plist not dict")
         })?;
-        let bundle_id = dict.get("CFBundleIdentifier").and_then(|v| v.as_string());
+        let bundle_id = dict
+            .get("CFBundleIdentifier")
+            .and_then(|v| v.as_string())
+            .unwrap_or_default();
         let version_val = dict.get("CFBundleShortVersionString");
         let version = match version_val {
             None => Some(""),
             Some(v) => v.as_string(),
         };
         let info_path = path.join("Contents/Info.plist");
-        if let Some(name) = bundle_id.and_then(app_id_product) {
+        if let Some(name) = app_id_product(bundle_id) {
             if let Some(ver) = version {
-                self.record(
+                let build_date = match name {
+                    "cursor-browser" => self.stable_product_build(contents.as_fd(), bundle_id, ver),
+                    _ => None,
+                };
+                self.record_with_build(
                     name,
                     ver,
                     &info_path,
                     "app_bundle",
                     &data,
                     Some(&info),
-                    "unknown",
+                    if build_date.is_some() {
+                        "stable"
+                    } else {
+                        "unknown"
+                    },
+                    build_date,
                 );
             } else {
                 self.issue("invalid_metadata", None);
@@ -1007,10 +1091,15 @@ impl Scan {
         if owned_roots.len() > 32 {
             self.issue("root_limit", None);
         }
-        let reviewed_at = [REVIEWED_AT, FEED_REVIEWED_AT, NOVEMBER_REVIEWED_AT]
-            .into_iter()
-            .max()
-            .unwrap_or(REVIEWED_AT);
+        let reviewed_at = [
+            REVIEWED_AT,
+            FEED_REVIEWED_AT,
+            NOVEMBER_REVIEWED_AT,
+            EMBRACE_REVIEWED_AT,
+        ]
+        .into_iter()
+        .max()
+        .unwrap_or(REVIEWED_AT);
         let elapsed_ms = (self.started.elapsed().as_secs_f64() * 100000.0).round() / 100.0;
         json!({
             "schema": "boxcop.software-inventory.v2",

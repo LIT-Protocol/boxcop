@@ -99,7 +99,7 @@ final class AppModelTests: XCTestCase {
     @MainActor func testIgnoringAFindingRemovesItFromEventsAndBadges() throws {
         let model = try Fixtures.model(.active)
         let finding = try XCTUnwrap(model.activeFindings.first)
-        model.ignoreFinding(finding)
+        model.ignoreFinding(finding.identity(for: try XCTUnwrap(finding.advisories.first)))
         XCTAssertEqual(model.activeFindings.count, 3)
         XCTAssertFalse(model.events.contains { $0.id == "finding:" + finding.id })
         model.restoreFinding(try XCTUnwrap(model.ignoredFindings.first))

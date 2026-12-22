@@ -18,7 +18,9 @@ final class SoftwareAgentInstructionsTests: XCTestCase {
     }
     func testAppHandoffIncludesRelevantLimitsAndEscapesMetadata() throws {
         let path = "/Applications/odd\n\"name.app"
-        let rows = [SoftwareAgentInstructions.Installation(name: "claude-browser", versions: "unknown", path: path, advisories: []),
+        let review = SoftwareAgentInstructions.Advisory(id: "embedded-browser-security-review", state: "unresolved", affectedRange: "unknown",
+            fixedVersions: "Check the vendor build", source: "https://example.test", prerequisites: "Built-in browser", remediation: "Review")
+        let rows = [SoftwareAgentInstructions.Installation(name: "claude-browser", versions: "unknown", path: path, advisories: [review]),
                     .init(name: "lm-studio", versions: "0.4", path: "/Applications/LM Studio.app", advisories: [])]
         let text = try XCTUnwrap(SoftwareAgentInstructions.make(installations: rows, scannedAt: "fixture", incomplete: false, coverage: "Metadata"))
         XCTAssertTrue(text.contains("Do not invent a fixed desktop-version cutoff"))

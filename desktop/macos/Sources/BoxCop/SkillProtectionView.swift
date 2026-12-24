@@ -81,6 +81,10 @@ struct SkillHealthView: View {
                         }
                     }
                 }
+                if let count = report.omittedFindings, count > 0 {
+                    Text("Health lists up to \(report.findings.count) findings, prioritizing confirmed matches. \(count) more could not be displayed.")
+                        .foregroundStyle(Palette.quiet)
+                }
                 if report.deferred > 0 {
                     Text("BoxCop will continue text checks on the next pass. Files with pending checks were still checked for known malware.")
                         .foregroundStyle(Palette.quiet)

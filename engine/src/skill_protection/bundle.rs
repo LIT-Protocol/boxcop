@@ -11,6 +11,8 @@ use std::os::fd::{AsFd, OwnedFd};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
+const PASS_BYTES: usize = 256 << 20;
+const PASS_ENTRIES: usize = 65_536;
 const FILE_LIMIT: usize = 4 << 20;
 const BUNDLE_LIMIT: usize = 16 << 20;
 const TEXT_LIMIT: usize = 256 << 10;
@@ -22,6 +24,15 @@ const OPEN: OFlags = OFlags::RDONLY
 
 pub(super) fn directory(parent: impl AsFd, name: &str) -> io::Result<OwnedFd> {
     openat(parent, name, OPEN | OFlags::DIRECTORY, Mode::empty())
+}
+
+pub(super) fn skill_directory(parent: impl AsFd, name: &str) -> io::Result<OwnedFd> {
+    let root = directory(parent, name)?;
+    let marker = fstatat_nofollow(&root, "SKILL.md")?;
+    if !marker.is_reg() || marker.nlink != 1 {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(root)
 }
 
 pub(super) fn read_file(parent: impl AsFd, name: &str, max: usize) -> io::Result<Vec<u8>> {
@@ -90,11 +101,31 @@ fn relative_target(dir: &OwnedFd, parent: &Path, name: &str) -> Option<PathBuf> 
     Some(path)
 }
 
+// Every pending skill gets a share of both budgets. A small skill gives
+// unused work back immediately. Only the surplus can go to a large tree.
+fn allowance(left: usize, pending: usize, reserve: usize, ceiling: usize) -> usize {
+    let share = reserve.min(left / pending);
+    ceiling.min(left - (pending - 1) * share)
+}
+
+fn priority(name: &str) -> u8 {
+    use skill_security::TextKind;
+    if name == "SKILL.md" {
+        return 0;
+    }
+    match TextKind::installed(Path::new(name)) {
+        TextKind::Instruction | TextKind::Script => 1,
+        TextKind::Other if name == "node_modules" => 2,
+        TextKind::Other => 3,
+    }
+}
+
 pub(super) struct Scanner<'a> {
     pub rules: &'a Indicators,
     previous: Cache,
     pub cache: Cache,
     pub remaining: usize,
+    pub remaining_entries: usize,
     pub hash_only: usize,
     pub deferred: usize,
     pub text_budget: Option<Duration>,
@@ -106,7 +137,8 @@ impl<'a> Scanner<'a> {
             rules,
             previous: cache,
             cache: Cache::new(),
-            remaining: 128 << 20,
+            remaining: PASS_BYTES,
+            remaining_entries: PASS_ENTRIES,
             hash_only: 0,
             deferred: 0,
             text_budget: Some(Duration::from_secs(4)),
@@ -121,15 +153,23 @@ impl<'a> Scanner<'a> {
     }
 
     pub fn inspect(&mut self, parent: impl AsFd, path: &Path, name: &str) -> io::Result<Bundle> {
-        let root = directory(parent, name)?;
-        let identity = fstat_fd(&root)?;
-        let marker = fstatat_nofollow(&root, "SKILL.md")?;
-        if !marker.is_reg() || marker.nlink != 1 {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
+        self.inspect_shared(parent, path, name, 1)
+    }
 
+    pub fn inspect_shared(
+        &mut self,
+        parent: impl AsFd,
+        path: &Path,
+        name: &str,
+        pending: usize,
+    ) -> io::Result<Bundle> {
+        let root = skill_directory(parent, name)?;
+        let identity = fstat_fd(&root)?;
+        let bytes = allowance(self.remaining, pending, TEXT_LIMIT, BUNDLE_LIMIT);
+        let entries = allowance(self.remaining_entries, pending, 64, ENTRY_LIMIT);
         let mut bundle = Bundle {
             identity,
+            byte_limit: bytes,
             confirmed: false,
             incomplete: false,
             unlisted: false,
@@ -138,14 +178,17 @@ impl<'a> Scanner<'a> {
             aliases: Vec::new(),
             rules: BTreeSet::new(),
             digest: Sha256::new(),
-            entries: ENTRY_LIMIT,
-            bytes: BUNDLE_LIMIT,
+            entries,
+            bytes,
         };
         bundle.digest.update(path.as_os_str().as_encoded_bytes());
         bundle.digest.update([0]);
         bundle.digest.update(identity.dev.to_be_bytes());
         bundle.digest.update(identity.ino.to_be_bytes());
-        self.walk(&mut bundle, &root, Path::new(""), 0);
+        let manifest = self.walk(&mut bundle, &root, Path::new(""), 0);
+        self.remaining -= bytes - bundle.bytes;
+        self.remaining_entries -= entries - bundle.entries;
+        bundle.digest.update(manifest);
         bundle.incomplete |=
             bundle.unlisted || bundle.aliases.iter().any(|p| !bundle.files.contains(p));
         if !bundle.unchanged(&root) {
@@ -154,46 +197,55 @@ impl<'a> Scanner<'a> {
         Ok(bundle)
     }
 
-    fn walk(&mut self, bundle: &mut Bundle, dir: &OwnedFd, parent: &Path, depth: usize) {
+    fn walk(&mut self, bundle: &mut Bundle, dir: &OwnedFd, parent: &Path, depth: usize) -> Vec<u8> {
         if depth > 16 {
             bundle.unlisted = true;
-            return;
+            return Vec::new();
         }
         let before = fstat_fd(dir);
-        for name in names(dir, &mut bundle.entries, &mut bundle.unlisted) {
+        let mut names = names(dir, &mut bundle.entries, &mut bundle.unlisted);
+        // readdir order is arbitrary. We already verified the marker, so
+        // include it even when a huge directory listing was cut short.
+        if depth == 0 && bundle.unlisted && !names.iter().any(|n| n == "SKILL.md") {
+            names.pop();
+            names.push("SKILL.md".into());
+        }
+        names.sort_by_cached_key(|name| priority(name));
+        let mut records = BTreeMap::new();
+        for name in names {
             let Ok(stat) = fstatat_nofollow(dir, &name) else {
                 bundle.unlisted = true;
                 continue;
             };
             let relative = parent.join(&name);
             if stat.is_dir() {
-                bundle.record_name(&name);
+                let mut record = Vec::new();
                 match directory(dir, &name) {
                     Ok(child) => {
-                        bundle.digest.update(b"d");
-                        self.walk(bundle, &child, &relative, depth + 1);
-                        bundle.digest.update(b"/");
+                        record.push(b'd');
+                        record.extend(self.walk(bundle, &child, &relative, depth + 1));
+                        record.push(b'/');
                     }
                     Err(_) => {
                         bundle.unlisted = true;
                         bundle.access_error = true;
                     }
                 }
+                records.insert(name, record);
                 continue;
             }
-            let limit = FILE_LIMIT.min(bundle.bytes).min(self.remaining);
+            let limit = FILE_LIMIT.min(bundle.bytes);
             let Ok(bytes) = read_file(dir, &name, limit) else {
                 // Skipped files cannot match the feed. Bind their no-follow
                 // metadata to the action ID so a replacement or edit still
                 // invalidates a pending decision, without opening the target.
-                bundle.record_name(&name);
-                bundle.digest.update(b"s");
-                bundle.digest.update(stat.dev.to_be_bytes());
-                bundle.digest.update(stat.ino.to_be_bytes());
-                bundle.digest.update(stat.mode.to_be_bytes());
-                bundle.digest.update(stat.size.to_be_bytes());
-                bundle.digest.update(stat.mtime_ns.to_be_bytes());
-                bundle.digest.update(stat.ctime_ns.to_be_bytes());
+                let mut record = vec![b's'];
+                record.extend(stat.dev.to_be_bytes());
+                record.extend(stat.ino.to_be_bytes());
+                record.extend(stat.mode.to_be_bytes());
+                record.extend(stat.size.to_be_bytes());
+                record.extend(stat.mtime_ns.to_be_bytes());
+                record.extend(stat.ctime_ns.to_be_bytes());
                 if let Some(target) = stat
                     .is_symlink()
                     .then(|| relative_target(dir, parent, &name))
@@ -205,10 +257,10 @@ impl<'a> Scanner<'a> {
                     bundle.access_error |=
                         stat.is_reg() && stat.nlink == 1 && stat.size as u64 <= limit as u64;
                 }
+                records.insert(name, record);
                 continue;
             };
             bundle.bytes -= bytes.len();
-            self.remaining -= bytes.len();
             bundle.files.insert(relative.clone());
             let hash = Sha256::digest(&bytes);
             let key = hex::encode(hash);
@@ -218,9 +270,9 @@ impl<'a> Scanner<'a> {
             if name == ".DS_Store" && !confirmed {
                 continue;
             }
-            bundle.record_name(&name);
-            bundle.digest.update(b"f");
-            bundle.digest.update(hash);
+            let mut record = vec![b'f'];
+            record.extend(hash);
+            records.insert(name, record);
             bundle.confirmed |= confirmed;
             if self.text_budget.is_none() {
                 continue;
@@ -237,6 +289,15 @@ impl<'a> Scanner<'a> {
         if before.is_err() || before.ok() != fstat_fd(dir).ok() {
             bundle.unlisted = true;
         }
+        // Receipts and review acknowledgments use the original lexical
+        // order, independent of which files were inspected first.
+        let mut manifest = Vec::new();
+        for (name, record) in records {
+            manifest.extend(name.as_bytes());
+            manifest.push(0);
+            manifest.extend(record);
+        }
+        manifest
     }
 
     fn review_text(&mut self, bundle: &mut Bundle, relative: &Path, hash: &str, text: &str) {
@@ -277,6 +338,7 @@ impl<'a> Scanner<'a> {
 
 pub(super) struct Bundle {
     pub identity: FileStat,
+    byte_limit: usize,
     pub confirmed: bool,
     pub incomplete: bool,
     // A tree we could not enumerate cannot be verified for automatic recovery.
@@ -291,9 +353,36 @@ pub(super) struct Bundle {
 }
 
 impl Bundle {
-    fn record_name(&mut self, name: &str) {
-        self.digest.update(name.as_bytes());
-        self.digest.update([0]);
+    /// A manual selection comes from a shared pass. Verify it uncached with
+    /// the full per-skill allowance, then check the selected ID again if the
+    /// larger allowance included extra files. The move will independently
+    /// require the full ID to match once more.
+    pub fn recheck_selection(
+        &self,
+        parent: &OwnedFd,
+        path: &Path,
+        name: &str,
+        rules: &Indicators,
+    ) -> io::Result<Self> {
+        if self.unlisted {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let full = Scanner::new(rules, Cache::new()).inspect(parent, path, name)?;
+        if full.identity != self.identity || full.unlisted {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        if full.id() != self.id() {
+            if !self.incomplete || self.byte_limit == BUNDLE_LIMIT {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            let mut replay = Scanner::verify(rules);
+            replay.remaining = self.byte_limit;
+            let check = replay.inspect(parent, path, name)?;
+            if check.identity != self.identity || check.unlisted || check.id() != self.id() {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+        }
+        Ok(full)
     }
 
     pub fn unchanged(&self, fd: impl AsFd) -> bool {

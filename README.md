@@ -130,7 +130,7 @@ Read-only background scan of `/Applications`, Homebrew, Python, npm, and common 
 
 Turn on **Skill protection** to check installed agent skills in your home folder and projects you select. BoxCop checks `SKILL.md` and bundled helpers locally. Only a file matching a confirmed malware hash triggers automatic quarantine. Suspicious instructions and reported sources go to **Health** for quiet review. You can inspect, dismiss, quarantine and restore there.
 
-Checks happen after installation. An agent can load a skill before BoxCop sees it. See [Skill protection](docs/skill-security.md) for supported folders, recovery, limits and the separate offline `boxcop-skill-scan` command.
+Checks happen after installation. An agent can load a skill before BoxCop sees it. Each pass shares up to 256 MiB across as many as 4,096 skills, visiting different folders in turn and checking instructions and scripts first. Health shows any coverage gaps. See [Skill protection](docs/skill-security.md) for supported folders, recovery, limits and the separate offline `boxcop-skill-scan` command.
 
 ### Experimental (off by default): Credential protection *(signed release builds)*
 

@@ -133,9 +133,17 @@ to `policy.json` to support updates.
 
 ## Coverage limits
 
-The installed-skill check allows up to 512 skills, 4,096 root entries and
-128 MiB of inspected files per pass. Each skill is limited to 2,048 entries,
-16 levels of nested directories and 16 MiB, with at most 4 MiB per file.
+BoxCop looks for skills among up to 8,192 direct entries across the configured
+folders. It reserves space for later folders and visits one skill per folder
+before checking a second. Each pass can check up to 4,096 skills, 65,536
+entries inside those skills and 256 MiB of files. BoxCop keeps a share of the
+remaining bytes and entries for every pending skill. It uses leftover capacity
+from small skills for later ones.
+
+BoxCop prioritizes `SKILL.md`, other instructions and scripts ahead of bulk
+data. It still checks nested helpers in `node_modules`. Each skill is limited
+to 2,048 entries, 16 levels of nesting and 16 MiB, with at most 4 MiB per file.
+Before moving a skill, BoxCop checks it again with its own per-skill allowance.
 Binary data and files over 256 KiB receive hash checks only. A pass spends
 up to about four seconds on uncached text rules, saves progress and continues
 hashing within the byte limits. Prose rules apply to instruction files.
@@ -144,11 +152,14 @@ to 2 MiB.
 
 Health quietly lists up to eight affected locations when missing projects,
 unsupported links, hard-linked or special files, or scan limits leave gaps.
-Very large installations can repeatedly exhaust the budget before later
-folders are reached. A missing skill folder is normal. Access failures,
-unreadable recovery records and failed moves require attention. If the
-quarantine records are unreadable or 512 items are already held, BoxCop
-leaves new matches visible in their original folders until recovery is available.
+Files or folders beyond these limits can remain unchecked across passes.
+A missing skill folder is normal. Access failures, unreadable recovery records
+and failed moves require attention.
+
+Health lists up to 512 installed findings and shows how many more were omitted.
+Confirmed matches take priority. Filling this list does not stop the scan.
+If the quarantine records are unreadable or 512 items are already held, BoxCop
+leaves new matches in place and reports the problem in Health.
 
 Only the configured folders are in scope. Plugin caches, alternate layouts,
 unselected projects and already running processes can escape detection.

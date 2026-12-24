@@ -155,7 +155,7 @@ final class SkillProtectionTests: XCTestCase {
         try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: home) }
         let project = home.appendingPathComponent("project").path
-        let response = Data(#"{"schema":"boxcop.skill-protection.v1","checked_at":100,"checked":1,"incomplete":false,"needs_attention":false,"incomplete_paths":[],"unmatched_locks":[],"hash_only":0,"deferred":0,"feed_revision":1,"feed_published_at":0,"stale":true,"findings":[],"quarantined":[]}"#.utf8)
+        let response = Data(#"{"schema":"boxcop.skill-protection.v1","checked_at":100,"checked":1,"incomplete":false,"needs_attention":false,"incomplete_paths":[],"unmatched_locks":[],"hash_only":0,"deferred":0,"omitted_findings":12,"feed_revision":1,"feed_published_at":0,"stale":true,"findings":[],"quarantined":[]}"#.utf8)
         var calls = [[String]]()
         let skills = SkillProtection(defaults: defaults, home: home.path, directory: home.appendingPathComponent("data")) { args in
             calls.append(args)
@@ -171,6 +171,8 @@ final class SkillProtectionTests: XCTestCase {
         skills.start()
         for _ in 0..<100 where skills.busy || !skills.updateFailed { try await Task.sleep(for: .milliseconds(10)) }
         XCTAssertEqual(skills.report?.checked, 1)
+        XCTAssertEqual(skills.report?.omittedFindings, 12)
+        XCTAssertFalse(skills.needsAttention)
         XCTAssertTrue(skills.updateFailed)
         XCTAssertFalse(skills.failed)
         XCTAssertEqual(calls.filter { $0[1] == "refresh" }.count, 1)

@@ -17,9 +17,13 @@ use std::collections::BTreeSet;
 use std::io;
 use std::os::fd::OwnedFd;
 use std::path::{Component, Path, PathBuf};
+use std::rc::Rc;
 use std::sync::LazyLock;
 
+// Bound UI/receipt sizes independently of how many skills we can check.
 const MAX_ROWS: usize = 512;
+const MAX_SKILLS: usize = 4096;
+const ROOT_ENTRIES: usize = 8192;
 const MAX_PROJECTS: usize = 32;
 const ROOTS: [&str; 4] = [
     ".agents/skills",
@@ -53,6 +57,7 @@ struct Report {
     unmatched_locks: Vec<PathBuf>,
     hash_only: usize,
     deferred: usize,
+    omitted_findings: usize,
     feed_revision: u64,
     feed_published_at: i64,
     stale: bool,
@@ -185,6 +190,127 @@ enum Action<'a> {
     Quarantine(&'a str),
 }
 
+struct Candidate {
+    parent: Rc<OwnedFd>,
+    path: PathBuf,
+    name: String,
+    reported: bool,
+    rank: usize,
+}
+
+// Discover only direct, real skill directories. Keep the parent descriptors
+// pinned for inspection and moves, never a file descriptor per skill.
+fn discover(scopes: &[PathBuf], rules: &Indicators, report: &mut Report) -> Vec<Candidate> {
+    let mut remaining = ROOT_ENTRIES;
+    let mut candidates = Vec::new();
+    for (index, scope) in scopes.iter().enumerate() {
+        if let Err(err) = open_root(scope) {
+            report.access_error(scope, &err);
+            continue;
+        }
+        let lock_path = scope.join(if index == 0 {
+            ".agents/.skill-lock.json"
+        } else {
+            "skills-lock.json"
+        });
+        let reported = match reported_sources(scope, index == 0, rules) {
+            Ok(names) => names,
+            Err(err) => {
+                if err.kind() != io::ErrorKind::NotFound {
+                    report.access_error(&lock_path, &err);
+                }
+                BTreeSet::new()
+            }
+        };
+        let mut unmatched = reported.clone();
+        for (agent, subdir) in ROOTS.iter().enumerate() {
+            let root = scope.join(subdir);
+            for held in &report.quarantined {
+                let path = &held.item.path;
+                if path.parent() == Some(&root) {
+                    if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
+                        unmatched.remove(&lock_name(name));
+                    }
+                }
+            }
+            let dir = match open_root(&root) {
+                Ok(fd) => Rc::new(fd),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                Err(err) => {
+                    report.access_error(&root, &err);
+                    continue;
+                }
+            };
+            let mut partial = false;
+            // Leave discovery slots even for the last configured root. A
+            // directory full of unrelated entries must not hide a project.
+            let later = (scopes.len() - index) * ROOTS.len() - agent - 1;
+            let allowance = remaining.saturating_sub(later * 32);
+            let mut slots = allowance;
+            let names = bundle::names(&*dir, &mut slots, &mut partial);
+            remaining -= allowance - slots;
+            if partial {
+                report.gap(&root);
+            }
+            let mut rank = 0;
+            for name in names {
+                let path = root.join(&name);
+                if !valid_path(&path) {
+                    report.gap(&root);
+                    continue;
+                }
+                let info = match fstatat_nofollow(&*dir, &name) {
+                    Ok(info) => info,
+                    Err(err) => {
+                        report.access_error(&path, &err);
+                        continue;
+                    }
+                };
+                if info.is_symlink() {
+                    if !shared_link(&dir, &root, &name, scope) {
+                        report.gap(&path);
+                    }
+                    continue;
+                }
+                if !info.is_dir() {
+                    continue;
+                }
+
+                match bundle::skill_directory(&dir, &name) {
+                    Ok(_) => {}
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                    Err(err) => {
+                        report.access_error(&path, &err);
+                        continue;
+                    }
+                }
+                let key = lock_name(&name);
+                unmatched.remove(&key);
+                candidates.push(Candidate {
+                    parent: Rc::clone(&dir),
+                    path,
+                    name,
+                    reported: reported.contains(&key),
+                    rank,
+                });
+                rank += 1;
+            }
+        }
+        if !unmatched.is_empty() {
+            report.unmatched_locks.push(lock_path);
+        }
+    }
+    // Take one skill per root before returning for a second. Keep ties in
+    // configured order so a normal pass and a user action see the same work.
+    candidates.sort_by_key(|candidate| candidate.rank);
+    if candidates.len() > MAX_SKILLS {
+        for skipped in candidates.drain(MAX_SKILLS..) {
+            report.gap(&skipped.path);
+        }
+    }
+    candidates
+}
+
 fn scan(
     state: &Path,
     state_fd: &OwnedFd,
@@ -211,6 +337,7 @@ fn scan(
         unmatched_locks: Vec::new(),
         hash_only: 0,
         deferred: 0,
+        omitted_findings: 0,
         feed_revision: feed.rules.revision,
         feed_published_at: feed.issued_at,
         stale: feed.stale(),
@@ -221,149 +348,86 @@ fn scan(
         report.gap(&state.join("quarantine"));
     }
     let mut manual_done = false;
-    let mut remaining = 4096;
-    'scopes: for (index, scope) in scopes.iter().enumerate() {
-        if let Err(err) = open_root(scope) {
-            report.access_error(scope, &err);
-            continue;
-        }
-        let lock_path = scope.join(if index == 0 {
-            ".agents/.skill-lock.json"
-        } else {
-            "skills-lock.json"
-        });
-        let reported = match reported_sources(scope, index == 0, &feed.rules) {
-            Ok(names) => names,
+    let candidates = discover(scopes, &feed.rules, &mut report);
+    let count = candidates.len();
+    for (index, candidate) in candidates.into_iter().enumerate() {
+        let Candidate {
+            parent,
+            path,
+            name,
+            reported,
+            ..
+        } = candidate;
+        let dir = &*parent;
+        let bundle = match scanner.inspect_shared(dir, &path, &name, count - index) {
+            Ok(bundle) => bundle,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
             Err(err) => {
-                if err.kind() != io::ErrorKind::NotFound {
-                    report.access_error(&lock_path, &err);
-                }
-                BTreeSet::new()
+                report.access_error(&path, &err);
+                continue;
             }
         };
-        let mut unmatched = reported.clone();
-        for subdir in ROOTS {
-            let root = scope.join(subdir);
-            for held in &report.quarantined {
-                let path = &held.item.path;
-                if path.parent() == Some(&root) {
-                    if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
-                        unmatched.remove(&lock_name(name));
-                    }
-                }
-            }
-            let dir = match open_root(&root) {
-                Ok(fd) => fd,
-                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-                Err(err) => {
-                    report.access_error(&root, &err);
-                    continue;
-                }
-            };
-            let mut partial = false;
-            let names = bundle::names(&dir, &mut remaining, &mut partial);
-            if partial {
-                report.gap(&root);
-            }
-            for name in names {
-                if report.checked >= MAX_ROWS || scanner.remaining == 0 {
-                    report.gap(&root);
-                    break 'scopes;
-                }
-                let path = root.join(&name);
-                if !valid_path(&path) {
-                    report.gap(&root);
-                    continue;
-                }
-                let info = match fstatat_nofollow(&dir, &name) {
-                    Ok(info) => info,
-                    Err(err) => {
-                        report.access_error(&path, &err);
-                        continue;
-                    }
-                };
-                if info.is_symlink() {
-                    if !shared_link(&dir, &root, &name, scope) {
-                        report.gap(&path);
-                    }
-                    continue;
-                }
-                if !info.is_dir() {
-                    continue;
-                }
-                let bundle = match scanner.inspect(&dir, &path, &name) {
-                    Ok(bundle) => bundle,
-                    Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-                    Err(err) => {
-                        report.access_error(&path, &err);
-                        continue;
-                    }
-                };
-                report.checked += 1;
-                if bundle.incomplete {
-                    report.gap(&path);
-                }
-                report.needs_attention |= bundle.access_error;
-                let key = lock_name(&name);
-                unmatched.remove(&key);
-                // A manual action must not depend on cached evidence or the
-                // remaining text budget of unrelated skills. Recheck just the
-                // selected bundle uncached before deciding if it is flagged.
-                let bundle = if matches!(action, Action::Quarantine(id) if bundle.id() == id) {
-                    let mut selected = bundle::Scanner::new(&feed.rules, Default::default());
-                    let fresh = selected
-                        .inspect(&dir, &path, &name)
-                        .map_err(|_| "Skill could not be verified")?;
-                    if fresh.identity != bundle.identity || fresh.id() != bundle.id() {
-                        return Err("Skill changed during verification".into());
-                    }
-                    fresh
-                } else {
-                    bundle
-                };
-                let Some((rule, reason)) = evidence(&bundle, reported.contains(&key)) else {
-                    continue;
-                };
-                let item = Finding {
-                    id: bundle.id(),
-                    path,
-                    rule,
-                    reason,
-                    confirmed: bundle.confirmed,
-                    unlisted: bundle.unlisted,
-                    observed_at: report.checked_at,
-                };
-                let should_hold = match action {
-                    Action::Scan => false,
-                    Action::Protect => item.confirmed,
-                    Action::Quarantine(id) => item.id == id,
-                };
-                if should_hold {
-                    // Never move an item we could not display for recovery.
-                    if !vault_incomplete && report.quarantined.len() < MAX_ROWS {
-                        if let Ok(held) = quarantine::hold(
-                            vault,
-                            &dir,
-                            &name,
-                            &item,
-                            &bundle,
-                            &feed.rules,
-                            matches!(action, Action::Protect),
-                        ) {
-                            report.quarantined.push(held);
-                            manual_done = true;
-                            continue;
-                        }
-                    }
-                    report.gap(&item.path);
-                    report.needs_attention = true;
-                }
-                report.findings.push(item);
-            }
+        report.checked += 1;
+        if bundle.incomplete {
+            report.gap(&path);
         }
-        if !unmatched.is_empty() {
-            report.unmatched_locks.push(lock_path);
+        report.needs_attention |= bundle.access_error;
+        // A manual action must not depend on cached evidence or the
+        // remaining text budget of unrelated skills. Recheck just the
+        // selected bundle uncached before deciding if it is flagged.
+        let selected = matches!(action, Action::Quarantine(id) if bundle.id() == id);
+        let bundle = if selected {
+            bundle
+                .recheck_selection(dir, &path, &name, &feed.rules)
+                .map_err(|_| "Skill changed or could not be verified")?
+        } else {
+            bundle
+        };
+        let Some((rule, reason)) = evidence(&bundle, reported) else {
+            continue;
+        };
+        let item = Finding {
+            id: bundle.id(),
+            path,
+            rule,
+            reason,
+            confirmed: bundle.confirmed,
+            unlisted: bundle.unlisted,
+            observed_at: report.checked_at,
+        };
+        let should_hold = match action {
+            Action::Scan => false,
+            Action::Protect => item.confirmed,
+            Action::Quarantine(_) => selected,
+        };
+        if should_hold {
+            // Never move an item we could not display for recovery.
+            if !vault_incomplete && report.quarantined.len() < MAX_ROWS {
+                if let Ok(held) = quarantine::hold(
+                    vault,
+                    dir,
+                    &name,
+                    &item,
+                    &bundle,
+                    &feed.rules,
+                    matches!(action, Action::Protect),
+                ) {
+                    report.quarantined.push(held);
+                    manual_done = true;
+                    continue;
+                }
+            }
+            report.gap(&item.path);
+            report.needs_attention = true;
         }
+        report.findings.push(item);
+    }
+    // Display limits must never decide how far the scan gets. Keep confirmed
+    // matches first and report any overflow separately from coverage gaps.
+    if report.findings.len() > MAX_ROWS {
+        report.findings.sort_by_key(|item| !item.confirmed);
+        report.omitted_findings = report.findings.len() - MAX_ROWS;
+        report.findings.truncate(MAX_ROWS);
     }
     if matches!(action, Action::Quarantine(_)) && !manual_done {
         return Err("Skill changed, could not be moved, or is no longer flagged".into());

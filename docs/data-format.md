@@ -48,6 +48,9 @@ current findings and recovery records. `incomplete` includes expected gaps.
 `needs_attention` indicates an actionable failure. `deferred` counts text
 checks postponed to another pass and `unmatched_locks` names lockfiles with
 listed sources that could not be associated with an installed or held skill.
+`checked` counts inspected skills independently of the 512 displayed findings.
+`omitted_findings` counts results beyond that display limit. Confirmed matches
+have priority. Display overflow alone does not set `incomplete`.
 An `unlisted` finding has an incomplete file list and cannot be restored
 automatically. Only `protect` automatically moves confirmed matches.
 `quarantine` takes a current finding ID and checks the

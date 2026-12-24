@@ -37,6 +37,7 @@ struct SkillReport: Decodable {
     var unmatchedLocks: [String] = []
     let hashOnly: Int
     var deferred = 0
+    var omittedFindings: Int?
     let feedRevision: Int
     let feedPublishedAt: TimeInterval
     let stale: Bool
@@ -320,7 +321,8 @@ struct SkillReport: Decodable {
         let active = Set(findings.filter(\.confirmed).map(\.id))
         let moved = Set(held.filter { $0.item.confirmed }.map(\.id))
         let current = active.union(moved)
-        let remembered = result.incomplete ? current.union(prior) : current
+        let partial = result.incomplete || (result.omittedFindings ?? 0) > 0
+        let remembered = partial ? current.union(prior) : current
         defaults.set(Array(remembered.sorted().prefix(1024)), forKey: Self.notifiedKey)
         if !current.isSubset(of: prior) {
             onConfirmed?(moved.subtracting(prior).count, active.subtracting(prior).count)

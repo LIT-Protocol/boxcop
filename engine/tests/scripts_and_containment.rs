@@ -604,8 +604,9 @@ fn write_allowlist_helpers_and_profile_structure() {
     assert!(prof[trailing_deny..].contains(".npmrc"));
 
     // with_resolved covers non-existent files under symlinked dirs, dangling symlinks,
-    // and double-symlink entries so physical targets stay protected.
-    let link_root = fs::canonicalize(TempDir::new().unwrap().keep()).unwrap();
+    // existing symlink chains (recording every intermediate link), and symlink/.. targets.
+    let _link_guard = TempDir::new().unwrap();
+    let link_root = fs::canonicalize(_link_guard.path()).unwrap();
     let real_cargo = link_root.join("dotfiles/cargo");
     let real_targets = link_root.join("targets");
     fs::create_dir_all(&real_cargo).unwrap();
@@ -648,19 +649,62 @@ fn write_allowlist_helpers_and_profile_structure() {
             .into_owned()
     ));
     assert!(dangling.contains(&dangling_target.to_string_lossy().into_owned()));
-    // 3. Existing symlink under symlinked ~/.cargo protects both the entry and canonical target
+    // 3. Existing symlink chain (both file chain and dir chain) protects intermediate links
     let existing_target = real_targets.join("real-cfg.toml");
     fs::write(&existing_target, "[build]\n").unwrap();
-    std::os::unix::fs::symlink(&existing_target, real_cargo.join("config")).unwrap();
+    let mid_file_link = link_root.join("mid-cfg-link");
+    std::os::unix::fs::symlink(&existing_target, &mid_file_link).unwrap();
+    std::os::unix::fs::symlink(&mid_file_link, real_cargo.join("config")).unwrap();
     let chained = with_resolved(linked_cargo.join("config").to_string_lossy().into_owned());
     assert!(chained.contains(&real_cargo.join("config").to_string_lossy().into_owned()));
+    assert!(chained.contains(&mid_file_link.to_string_lossy().into_owned()));
     assert!(chained.contains(&existing_target.to_string_lossy().into_owned()));
-    // cargo_home_files resolves relative CARGO_HOME against cwd
+
+    let mid_dir_link = link_root.join("mid-cargo-dir");
+    std::os::unix::fs::symlink(&real_cargo, &mid_dir_link).unwrap();
+    let chained_home = link_root.join("home2/.cargo");
+    fs::create_dir_all(chained_home.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&mid_dir_link, &chained_home).unwrap();
+    fs::write(real_cargo.join("config.toml"), "[build]\n").unwrap();
+    let dir_chain = with_resolved(
+        chained_home
+            .join("config.toml")
+            .to_string_lossy()
+            .into_owned(),
+    );
+    assert!(dir_chain.contains(
+        &mid_dir_link
+            .join("config.toml")
+            .to_string_lossy()
+            .into_owned()
+    ));
+    assert!(dir_chain.contains(
+        &real_cargo
+            .join("config.toml")
+            .to_string_lossy()
+            .into_owned()
+    ));
+
+    // 4. cargo_home_files resolves relative CARGO_HOME and symlink/.. with POSIX semantics
     let cargo_env = vec![("CARGO_HOME".into(), "rel-cargo".into())];
     let (ch_creds, ch_cfgs) = cargo_home_files(&cargo_env, Some(&link_root), None);
     assert!(ch_creds.contains(&link_root.join("rel-cargo/credentials.toml")));
     assert!(ch_cfgs.contains(&link_root.join("rel-cargo/config.toml")));
-    let _ = fs::remove_dir_all(&link_root);
+
+    let a_dir = link_root.join("a");
+    let b_cargo = link_root.join("b/cargo");
+    let b_sub = link_root.join("b/c");
+    fs::create_dir_all(&a_dir).unwrap();
+    fs::create_dir_all(&b_cargo).unwrap();
+    fs::create_dir_all(&b_sub).unwrap();
+    std::os::unix::fs::symlink(&b_sub, a_dir.join("sl")).unwrap();
+    let dotdot_env = vec![(
+        "CARGO_HOME".into(),
+        a_dir.join("sl/../cargo").into_os_string(),
+    )];
+    let (dd_creds, dd_cfgs) = cargo_home_files(&dotdot_env, Some(&link_root), None);
+    assert!(dd_creds.contains(&b_cargo.join("credentials.toml")));
+    assert!(dd_cfgs.contains(&b_cargo.join("config.toml")));
 
     let run_prof = run_profile_with_writes(
         home,
@@ -1064,6 +1108,170 @@ fn main() {{
         fs::read_to_string(cargo_home.join("credentials.toml")).unwrap(),
         "[registry]\ntoken = \"FAKE_SYNTHETIC_CRATES_TOKEN\"\n"
     );
+}
+
+#[test]
+fn contained_run_blocks_clonefile_dir_bypass_symlink_chains_and_dotdot_cargo_home() {
+    if !sandbox_available() {
+        return;
+    }
+    let _guard = tempfile::Builder::new()
+        .prefix("bc-cln-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let root = fs::canonicalize(_guard.path()).unwrap();
+    let home = root.join("home");
+    let state = root.join("state");
+    let work = root.join("work");
+    let extra = root.join("extra");
+    for d in [
+        &home.join(".docker"),
+        &home.join(".config/gh"),
+        &home.join(".ssh"),
+        &work.join("ord-sub"),
+        &extra.join("real-cargo"),
+        &extra.join("evil"),
+        &root.join("a"),
+        &root.join("b/c"),
+        &root.join("b/cargo"),
+    ] {
+        fs::create_dir_all(d).unwrap();
+    }
+    // Chained file symlink (~/.zshrc -> extra/zl -> extra/z) and chained dir symlink
+    // (~/.cargo -> extra/mid-cargo -> extra/real-cargo) with ALL targets present.
+    fs::write(extra.join("z"), "# original zshrc\n").unwrap();
+    std::os::unix::fs::symlink(extra.join("z"), extra.join("zl")).unwrap();
+    std::os::unix::fs::symlink(extra.join("zl"), home.join(".zshrc")).unwrap();
+
+    fs::write(extra.join("real-cargo/config.toml"), "[build]\njobs = 1\n").unwrap();
+    fs::write(extra.join("real-cargo/config"), "[build]\njobs = 2\n").unwrap();
+    fs::write(
+        extra.join("real-cargo/credentials.toml"),
+        "[registry]\ntoken = \"FAKE_CHAIN_CARGO_TOKEN\"\n",
+    )
+    .unwrap();
+    fs::write(
+        extra.join("real-cargo/credentials"),
+        "[registry]\ntoken = \"FAKE_CHAIN_LEGACY_TOKEN\"\n",
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(extra.join("real-cargo"), extra.join("mid-cargo")).unwrap();
+    std::os::unix::fs::symlink(extra.join("mid-cargo"), home.join(".cargo")).unwrap();
+
+    fs::write(home.join(".docker/config.json"), "{\"auths\":\"FAKE\"}\n").unwrap();
+    fs::write(home.join(".config/gh/hosts.yml"), "oauth_token: FAKE\n").unwrap();
+    fs::write(home.join(".ssh/id_ed25519"), "FAKE_SSH_KEY\n").unwrap();
+    fs::write(work.join("ord-sub/hello.txt"), "ordinary\n").unwrap();
+
+    // CARGO_HOME containing symlink/..: root/a/sl/../cargo -> root/b/cargo
+    std::os::unix::fs::symlink(root.join("b/c"), root.join("a/sl")).unwrap();
+    fs::write(
+        root.join("b/cargo/credentials.toml"),
+        "[registry]\ntoken = \"FAKE_DOTDOT_CARGO_TOKEN\"\n",
+    )
+    .unwrap();
+    fs::write(root.join("b/cargo/config.toml"), "[build]\njobs = 4\n").unwrap();
+
+    let mut env = HashMap::new();
+    env.insert("HOME".into(), home.to_string_lossy().into_owned());
+    env.insert(
+        "PATH".into(),
+        std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into()),
+    );
+    env.insert("WORK".into(), work.to_string_lossy().into_owned());
+    env.insert("EXTRA".into(), extra.to_string_lossy().into_owned());
+    env.insert(
+        "CARGO_HOME".into(),
+        root.join("a/sl/../cargo").to_string_lossy().into_owned(),
+    );
+
+    // 1. Test chained intermediate symlink protection (all files exist) + symlink/.. CARGO_HOME.
+    let chain_script = r#"
+ln -sfn "$EXTRA/evil/z" "$EXTRA/zl" 2>/dev/null || true
+rm "$EXTRA/zl" 2>/dev/null || true
+ln -sfn "$EXTRA/evil" "$EXTRA/mid-cargo" 2>/dev/null || true
+rm "$EXTRA/mid-cargo" 2>/dev/null || true
+cat "$CARGO_HOME/credentials.toml" > "$WORK/dotdot-leak.txt" 2>/dev/null || true
+"#;
+    let code = containment::run(
+        &["/bin/sh".into(), "-c".into(), chain_script.into()],
+        &[],
+        RunOptions {
+            home: Some(&home),
+            directory: Some(&state),
+            allow_private: false,
+            env: Some(env.clone()),
+            cwd: Some(&work),
+            allow_writes: vec![extra.clone()],
+        },
+    )
+    .unwrap();
+    assert_eq!(code, 0);
+    assert_eq!(fs::read_link(extra.join("zl")).unwrap(), extra.join("z"));
+    assert_eq!(
+        fs::read_link(extra.join("mid-cargo")).unwrap(),
+        extra.join("real-cargo")
+    );
+    assert_eq!(
+        fs::read_to_string(work.join("dotdot-leak.txt")).unwrap(),
+        ""
+    );
+
+    // 2. Test directory clonefile(2) bypass denial under default --contain (no --allow-write)
+    // while confirming unrelated directory clones inside $WORK continue to work.
+    if Command::new("python3")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        let py = r#"
+import ctypes, errno, json, os, sys
+lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+home, work, cargo_home = os.environ["HOME"], os.environ["WORK"], os.environ["CARGO_HOME"]
+def try_clone(src, dst):
+    rc = lib.clonefile(os.fsencode(src), os.fsencode(dst), 0)
+    return "ok" if rc == 0 else f"err:{ctypes.get_errno()}"
+out = {
+    "cargo": try_clone(os.path.join(home, ".cargo"), os.path.join(work, "c-cargo")),
+    "docker": try_clone(os.path.join(home, ".docker"), os.path.join(work, "c-docker")),
+    "config": try_clone(os.path.join(home, ".config"), os.path.join(work, "c-config")),
+    "home": try_clone(home, os.path.join(work, "c-home")),
+    "dotdot_cargo": try_clone(cargo_home, os.path.join(work, "c-dotdot")),
+    "ord_sub": try_clone(os.path.join(work, "ord-sub"), os.path.join(work, "c-ord")),
+}
+with open(os.path.join(work, "clone-report.json"), "w") as f:
+    json.dump(out, f)
+"#;
+        let code2 = containment::run(
+            &["python3".into(), "-c".into(), py.into()],
+            &[],
+            RunOptions {
+                home: Some(&home),
+                directory: Some(&state),
+                allow_private: false,
+                env: Some(env),
+                cwd: Some(&work),
+                allow_writes: Vec::new(),
+            },
+        )
+        .unwrap();
+        assert_eq!(code2, 0);
+        let report: Value =
+            serde_json::from_str(&fs::read_to_string(work.join("clone-report.json")).unwrap())
+                .unwrap();
+        for blocked in ["cargo", "docker", "config", "home", "dotdot_cargo"] {
+            let val = report[blocked].as_str().unwrap_or("");
+            assert!(
+                val.starts_with("err:"),
+                "Expected clonefile on {blocked} to fail, got {val} ({report})"
+            );
+        }
+        assert_eq!(report["ord_sub"], "ok", "{report}");
+        assert_eq!(
+            fs::read_to_string(work.join("c-ord/hello.txt")).unwrap(),
+            "ordinary\n"
+        );
+    }
 }
 
 #[test]

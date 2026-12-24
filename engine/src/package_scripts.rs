@@ -315,13 +315,15 @@ fn registry_value(value: &str) -> bool {
 }
 
 /// How many `NPM_CONFIG_<n>` parameters the install-script profile takes.
-pub const NPM_CONFIG_PARAMS: usize = 12;
+pub const NPM_CONFIG_PARAMS: usize = 32;
 /// How many `CARGO_CRED_<n>` parameters the install-script profile takes.
-pub const CARGO_CRED_PARAMS: usize = 12;
+pub const CARGO_CRED_PARAMS: usize = 32;
 /// How many `CARGO_CFG_<n>` parameters the install-script profile takes.
-pub const CARGO_CFG_PARAMS: usize = 12;
+pub const CARGO_CFG_PARAMS: usize = 32;
+/// How many `CLONE_DENY_<n>` ancestor parameters the install-script profile takes.
+pub const CLONE_DENY_PARAMS: usize = 48;
 /// How many `PINNED_ANCESTOR_<n>` parameters the install-script profile takes.
-pub const PINNED_ANCESTOR_PARAMS: usize = 24;
+pub const PINNED_ANCESTOR_PARAMS: usize = 48;
 
 /// Resolve every candidate path (logical, physical parent entry, canonical target,
 /// deepest-ancestor resolution, and dangling symlink target) into `out` without duplicates.
@@ -400,10 +402,11 @@ pub fn cargo_home_files(
                 _ => raw,
             };
             if abs.is_absolute() {
+                homes.push(abs.clone());
                 if let Some(normalized) = normalize_lexical(&abs) {
-                    homes.push(normalized);
-                } else {
-                    homes.push(abs);
+                    if normalized != abs {
+                        homes.push(normalized);
+                    }
                 }
             }
         }
@@ -419,6 +422,24 @@ pub fn cargo_home_files(
         }
     }
     (creds, cfgs)
+}
+
+/// Every strict ancestor directory of `targets` (up to and including `/`).
+/// Used to deny `file-clone` on directories containing read-denied credentials so
+/// `clonefile(2)` cannot copy a parent folder to a new path outside literal read rules.
+pub fn collect_all_ancestors(targets: &[String]) -> BTreeSet<String> {
+    let mut ancestors = BTreeSet::new();
+    for target in targets {
+        let mut cur = Path::new(target).parent();
+        while let Some(parent) = cur {
+            let s = parent.to_string_lossy().into_owned();
+            if !s.is_empty() {
+                ancestors.insert(s);
+            }
+            cur = parent.parent();
+        }
+    }
+    ancestors
 }
 
 /// Ancestor directories inside `allowed_paths` that hold any denied target. Pinning
@@ -641,10 +662,11 @@ fn normalize_lexical(path: &Path) -> Option<PathBuf> {
     Some(out)
 }
 
-/// A protected path and, when it is a symlink or sits behind one, the physical paths it
-/// resolves to — including non-existent filenames beneath a symlinked directory and
-/// dangling symlinks. The sandbox matches rules against resolved paths, so a rule naming
-/// only the link (or missing a symlinked parent) would not protect its physical target.
+/// A protected path and every physical path traversed on the way to its target —
+/// walking symlinks component-by-component with POSIX semantics (resolving symlinks
+/// before `..`, recording intermediate symlink entries even when the final target
+/// exists, resolving non-existent filenames beneath symlinked ancestors, and following
+/// dangling symlinks up to 32 hops).
 pub fn with_resolved(path: String) -> Vec<String> {
     let mut out = Vec::new();
     let mut push_unique = |candidate: String| {
@@ -652,82 +674,101 @@ pub fn with_resolved(path: String) -> Vec<String> {
             out.push(candidate);
         }
     };
-    push_unique(path.clone());
-    // When the parent resolves through a symlink, protect the entry path under that
-    // physical parent too so a symlink entry inside a symlinked folder cannot be replaced.
-    if let (Some(parent), Some(name)) = (Path::new(&path).parent(), Path::new(&path).file_name()) {
-        if let Ok(parent_real) = fs::canonicalize(parent) {
-            push_unique(parent_real.join(name).to_string_lossy().into_owned());
-        }
-    }
-    if let Ok(real) = fs::canonicalize(&path) {
-        push_unique(real.to_string_lossy().into_owned());
+    let input = Path::new(&path);
+    if !input.is_absolute() {
+        push_unique(path);
         return out;
     }
-    let mut current = PathBuf::from(&path);
-    for _ in 0..16 {
-        if let Ok(real) = fs::canonicalize(&current) {
-            push_unique(real.to_string_lossy().into_owned());
-            break;
+    let has_parent_dir = input
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir));
+    if !has_parent_dir {
+        push_unique(path.clone());
+    }
+
+    let mut remaining: VecDeque<OsString> = VecDeque::new();
+    for comp in input.components() {
+        match comp {
+            std::path::Component::RootDir | std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => remaining.push_back(OsString::from("..")),
+            std::path::Component::Normal(p) => remaining.push_back(p.to_os_string()),
+            std::path::Component::Prefix(_) => return out,
         }
-        let mut tail: Vec<OsString> = Vec::new();
-        let mut probe = current.as_path();
-        let mut found = None;
-        loop {
-            if let Ok(meta) = fs::symlink_metadata(probe) {
-                found = Some((probe.to_path_buf(), meta));
-                break;
-            }
-            let Some(name) = probe.file_name() else {
-                break;
-            };
-            tail.push(name.to_os_string());
-            let Some(parent) = probe.parent() else {
-                break;
-            };
-            probe = parent;
-        }
-        let Some((existing, meta)) = found else {
-            break;
-        };
-        if meta.file_type().is_symlink() {
-            let parent_real = existing.parent().and_then(|p| fs::canonicalize(p).ok());
-            if let (Some(ref pr), Some(name)) = (&parent_real, existing.file_name()) {
-                let mut at_entry = pr.join(name);
-                for part in tail.iter().rev() {
-                    at_entry.push(part);
-                }
-                push_unique(at_entry.to_string_lossy().into_owned());
-            }
-            let Ok(target) = fs::read_link(&existing) else {
-                break;
-            };
-            let base = parent_real
-                .or_else(|| existing.parent().map(Path::to_path_buf))
-                .unwrap_or_else(|| PathBuf::from("/"));
-            let mut next = if target.is_absolute() {
-                target
-            } else {
-                base.join(target)
-            };
-            for part in tail.into_iter().rev() {
-                next.push(part);
-            }
-            let Some(normalized) = normalize_lexical(&next) else {
-                break;
-            };
-            push_unique(normalized.to_string_lossy().into_owned());
-            current = normalized;
+    }
+
+    let mut resolved = PathBuf::from("/");
+    let mut hops = 0usize;
+    while let Some(comp) = remaining.pop_front() {
+        if comp == "." {
             continue;
         }
-        if let Ok(real_existing) = fs::canonicalize(&existing) {
-            let mut joined = real_existing;
-            for part in tail.into_iter().rev() {
-                joined.push(part);
-            }
-            push_unique(joined.to_string_lossy().into_owned());
+        if comp == ".." {
+            resolved.pop();
+            continue;
         }
-        break;
+        let candidate = resolved.join(&comp);
+        match fs::symlink_metadata(&candidate) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                // Record the path through this symlink entry (when the remaining suffix
+                // contains no `..`) so intermediate file links and symlinked parent
+                // directories stay protected even when the final target exists.
+                if !remaining.iter().any(|p| p == "..") {
+                    let mut through = candidate.clone();
+                    for part in &remaining {
+                        if part != "." {
+                            through.push(part);
+                        }
+                    }
+                    push_unique(through.to_string_lossy().into_owned());
+                }
+                if hops >= 32 {
+                    return out;
+                }
+                let Ok(target) = fs::read_link(&candidate) else {
+                    return out;
+                };
+                hops += 1;
+                let mut target_parts: Vec<OsString> = Vec::new();
+                let mut is_abs = false;
+                for tc in target.components() {
+                    match tc {
+                        std::path::Component::RootDir => is_abs = true,
+                        std::path::Component::CurDir => {}
+                        std::path::Component::ParentDir => {
+                            target_parts.push(OsString::from(".."));
+                        }
+                        std::path::Component::Normal(p) => target_parts.push(p.to_os_string()),
+                        std::path::Component::Prefix(_) => return out,
+                    }
+                }
+                if is_abs {
+                    resolved = PathBuf::from("/");
+                }
+                for part in target_parts.into_iter().rev() {
+                    remaining.push_front(part);
+                }
+            }
+            Ok(_) => {
+                resolved = candidate;
+            }
+            Err(_) => {
+                resolved = candidate;
+                while let Some(part) = remaining.pop_front() {
+                    if part == "." {
+                        continue;
+                    }
+                    if part == ".." {
+                        resolved.pop();
+                    } else {
+                        resolved.push(part);
+                    }
+                }
+                break;
+            }
+        }
+    }
+    if resolved != Path::new("/") {
+        push_unique(resolved.to_string_lossy().into_owned());
     }
     out
 }
@@ -1189,6 +1230,9 @@ pub fn profile(home: &Path, directory: &Path, _port: u16, _registry_port: u16) -
         lines.push(format!(
             "(if (and (param \"{param}\") (not (string=? (param \"{param}\") \"\"))) (deny file-write* (literal (param \"{param}\"))))"
         ));
+        lines.push(format!(
+            "(if (and (param \"{param}\") (not (string=? (param \"{param}\") \"\"))) (deny file-clone (literal (param \"{param}\"))))"
+        ));
     }
     for index in 0..CARGO_CRED_PARAMS {
         let param = format!("CARGO_CRED_{index}");
@@ -1198,11 +1242,20 @@ pub fn profile(home: &Path, directory: &Path, _port: u16, _registry_port: u16) -
         lines.push(format!(
             "(if (and (param \"{param}\") (not (string=? (param \"{param}\") \"\"))) (deny file-write* (literal (param \"{param}\"))))"
         ));
+        lines.push(format!(
+            "(if (and (param \"{param}\") (not (string=? (param \"{param}\") \"\"))) (deny file-clone (literal (param \"{param}\"))))"
+        ));
     }
     for index in 0..CARGO_CFG_PARAMS {
         let param = format!("CARGO_CFG_{index}");
         lines.push(format!(
             "(if (and (param \"{param}\") (not (string=? (param \"{param}\") \"\"))) (deny file-write* (literal (param \"{param}\"))))"
+        ));
+    }
+    for index in 0..CLONE_DENY_PARAMS {
+        let param = format!("CLONE_DENY_{index}");
+        lines.push(format!(
+            "(if (and (param \"{param}\") (not (string=? (param \"{param}\") \"\"))) (deny file-clone (literal (param \"{param}\"))))"
         ));
     }
     for index in 0..PINNED_ANCESTOR_PARAMS {

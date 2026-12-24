@@ -54,8 +54,12 @@ interception, so it also works in a limited-development build.
    configuration files in use: the installing project's `.npmrc`, a user or
    global configuration named by `npm_config_userconfig` or
    `npm_config_globalconfig` (in any letter case, as npm reads them) and
-   `etc/npmrc` under npm's prefix. Each is denied under its own name and, when
-   it is a link, the name of the file it points to. `boxcop-engine --contain`
+   `etc/npmrc` under npm's prefix. Each is denied under its own name and every
+   traversed symlink entry and physical target (including missing files under
+   symlinked folders and dangling symlinks), and `file-clone` (`clonefile(2)`)
+   is denied on every credential file/folder and its ancestor directories so
+   cloning `~/.cargo`, `~/.docker`, `~/.config`, `$HOME`, or `CARGO_HOME`
+   cannot copy credentials to an unprotected path. `boxcop-engine --contain`
    denies the same home locations and configuration files, and `.npmrc` in the
    working folder and every folder above it. Not covered: a hard link to one of
    these files under another name, and key or certificate files a configuration
@@ -282,7 +286,10 @@ isolated per-run `TMPDIR`/`TMP`/`TEMP` subdirectory (separate from the generated
 `profile.sb`),
 any extra directories passed via repeatable `--allow-write DIR` (absolute,
 no `..`, and not a broad system/temp/home root), and standard `/dev/*` devices.
-A trailing deny keeps shell startup files, npm, git and user-level Cargo
+A trailing deny keeps shell startup files, npm configuration (including
+`~/.npmrc` and `.npmrc` in the working directory and its parent directories,
+which can affect scaffolding tools that try to write `.npmrc` in the current
+folder), git and user-level Cargo
 configuration (`~/.cargo/config.toml`, `~/.cargo/config`, plus `config.toml` and
 `config` under `CARGO_HOME` when set),
 LaunchAgents, `~/.ssh`, coding-agent configuration folders, all read-denied
@@ -291,11 +298,13 @@ pins their writable ancestors) even if an allowed directory overlaps them. Reads
 are denied to the usual credential locations: `~/.ssh`, `~/.aws`, `~/.gnupg`,
 cloud CLI folders, `~/.cargo/credentials.toml`, `~/.cargo/credentials` (and
 under `CARGO_HOME` when set), `~/.docker/config.json`, `~/.pypirc`,
-`~/.git-credentials`, `~/.netrc` and the Keychains folder. Do not pass
+`~/.git-credentials`, `~/.netrc` and the Keychains folder (and `clonefile(2)` is
+denied on their ancestor directories). Do not pass
 `--allow-write "$HOME/.cargo"` for Cargo builds: `~/.cargo/bin`,
-`~/.cargo/registry/src`, and `~/.cargo/git` hold shared executables and unpacked
-dependency sources that later uncontained commands execute. Instead, prefetch
-with `cargo fetch --locked` (which downloads and unpacks crates before
+`~/.cargo/env` (sourced by shell startup files under `rustup`),
+`~/.cargo/registry/src`, and `~/.cargo/git` hold shared executables, shell
+hooks, and unpacked dependency sources that later uncontained commands execute.
+Instead, prefetch with `cargo fetch --locked` (which downloads and unpacks crates before
 containment), vendor dependencies (`cargo vendor`), or use a disposable
 `CARGO_HOME`. Note that only user-level Cargo configuration files receive
 trailing write protection: a project-local `.cargo/config.toml` inside an

@@ -3,12 +3,12 @@
 use crate::event_log::EventLog;
 use crate::fs_util::{home_dir, private_directory, random_hex};
 use crate::package_scripts::{
-    append_device_write_allows, cargo_home_files, collect_pinned_ancestors, constant_time_eq,
-    contained_npmrc, initiator, is_inside_project_metadata, is_safe_write_root, is_secret_env,
-    is_valid_host, npm_config_files, realpath_best_effort, resolve_address,
+    append_device_write_allows, cargo_home_files, collect_all_ancestors, collect_pinned_ancestors,
+    constant_time_eq, contained_npmrc, initiator, is_inside_project_metadata, is_safe_write_root,
+    is_secret_env, is_valid_host, npm_config_files, realpath_best_effort, resolve_address,
     resolve_existing_or_ancestor, sandbox_available, sb_quote, state_directory, with_resolved,
-    ProxyDecision, ProxyGuard, ProxyServer, CARGO_CFG_PARAMS, CARGO_CRED_PARAMS, CONTAINMENT_LOG,
-    ESCAPE_DENIALS, NPM_CONFIG_PARAMS, PINNED_ANCESTOR_PARAMS, SANDBOX,
+    ProxyDecision, ProxyGuard, ProxyServer, CARGO_CFG_PARAMS, CARGO_CRED_PARAMS, CLONE_DENY_PARAMS,
+    CONTAINMENT_LOG, ESCAPE_DENIALS, NPM_CONFIG_PARAMS, PINNED_ANCESTOR_PARAMS, SANDBOX,
 };
 use rustix::process::{kill_process, Pid, Signal};
 use serde_json::{Map, Value};
@@ -220,23 +220,62 @@ pub fn run_profile_with_denies(
             lines.push(format!("  (literal {})", sb_quote(path)));
         }
         lines.push(")".to_string());
+        let extra_list: Vec<String> = extra_read_denies.iter().cloned().collect();
+        let extra_clone_ancestors = collect_all_ancestors(&extra_list);
+        lines.push("(deny file-clone".to_string());
+        for path in &extra_read_denies {
+            lines.push(format!("  (literal {})", sb_quote(path)));
+        }
+        for anc in extra_clone_ancestors {
+            lines.push(format!("  (literal {})", sb_quote(&anc)));
+        }
+        lines.push(")".to_string());
     }
     lines.push(String::new());
     lines.join("\n")
 }
 
-/// The credential read denials shared by `--contain` and the install-script profile.
+/// The credential read and directory-clone denials shared by `--contain` and the
+/// install-script profile. Denying `file-clone` on every ancestor directory of each
+/// read-denied target stops `clonefile(2)` on `~/.cargo`, `~/.docker`, `~/.config`,
+/// or `$HOME` from copying credentials to a new path outside literal read rules.
 pub fn read_denials(home_real: &str) -> String {
-    let mut lines = vec!["(deny file-read*".to_string()];
+    let mut denied_files: BTreeSet<String> = BTreeSet::new();
+    let mut denied_folders: BTreeSet<String> = BTreeSet::new();
     for name in READ_DENIED_FILES {
         for path in with_resolved(format!("{home_real}/{name}")) {
-            lines.push(format!("  (literal {})", sb_quote(&path)));
+            denied_files.insert(path);
         }
     }
     for name in READ_DENIED_FOLDERS {
         for path in with_resolved(format!("{home_real}/{name}")) {
-            lines.push(format!("  (subpath {})", sb_quote(&path)));
+            denied_folders.insert(path);
         }
+    }
+    let all_targets: Vec<String> = denied_files
+        .iter()
+        .chain(denied_folders.iter())
+        .cloned()
+        .collect();
+    let clone_ancestors = collect_all_ancestors(&all_targets);
+
+    let mut lines = vec!["(deny file-read*".to_string()];
+    for path in &denied_files {
+        lines.push(format!("  (literal {})", sb_quote(path)));
+    }
+    for path in &denied_folders {
+        lines.push(format!("  (subpath {})", sb_quote(path)));
+    }
+    lines.push(")".to_string());
+    lines.push("(deny file-clone".to_string());
+    for path in &denied_files {
+        lines.push(format!("  (literal {})", sb_quote(path)));
+    }
+    for path in &denied_folders {
+        lines.push(format!("  (subpath {})", sb_quote(path)));
+    }
+    for anc in &clone_ancestors {
+        lines.push(format!("  (literal {})", sb_quote(anc)));
     }
     lines.push(")".to_string());
     lines.join("\n")
@@ -338,7 +377,10 @@ pub fn script_env_main(arguments: &[OsString]) -> i32 {
         let home_real = realpath_best_effort(&home);
         let files = npm_config_files(&original, cwd.as_deref(), false);
         if files.len() > NPM_CONFIG_PARAMS {
-            return refuse("there are more npm configuration files than can be protected");
+            return refuse(&format!(
+                "there are more npm configuration paths than can be protected ({} > {NPM_CONFIG_PARAMS})",
+                files.len()
+            ));
         }
         for index in 0..NPM_CONFIG_PARAMS {
             let mut value = OsString::from(format!("NPM_CONFIG_{index}="));
@@ -349,8 +391,17 @@ pub fn script_env_main(arguments: &[OsString]) -> i32 {
             inserted.push(value);
         }
         let (cargo_creds, cargo_cfgs) = cargo_home_files(&original, cwd.as_deref(), Some(&home));
-        if cargo_creds.len() > CARGO_CRED_PARAMS || cargo_cfgs.len() > CARGO_CFG_PARAMS {
-            return refuse("there are more Cargo paths than can be protected");
+        if cargo_creds.len() > CARGO_CRED_PARAMS {
+            return refuse(&format!(
+                "there are more Cargo credential paths than can be protected ({} > {CARGO_CRED_PARAMS})",
+                cargo_creds.len()
+            ));
+        }
+        if cargo_cfgs.len() > CARGO_CFG_PARAMS {
+            return refuse(&format!(
+                "there are more Cargo configuration paths than can be protected ({} > {CARGO_CFG_PARAMS})",
+                cargo_cfgs.len()
+            ));
         }
         for index in 0..CARGO_CRED_PARAMS {
             let mut value = OsString::from(format!("CARGO_CRED_{index}="));
@@ -364,6 +415,32 @@ pub fn script_env_main(arguments: &[OsString]) -> i32 {
             let mut value = OsString::from(format!("CARGO_CFG_{index}="));
             if let Some(file) = cargo_cfgs.get(index) {
                 value.push(file);
+            }
+            inserted.push("-D".into());
+            inserted.push(value);
+        }
+        // Deny `file-clone` on every ancestor of dynamic read-denied paths (`NPM_CONFIG_*`
+        // and `CARGO_CRED_*`) so cloning a custom/linked Cargo home or project folder
+        // cannot copy credentials to an unprotected path (`/` is always statically denied).
+        let dynamic_read_strings: Vec<String> = files
+            .iter()
+            .chain(cargo_creds.iter())
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        let clone_ancestors: Vec<String> = collect_all_ancestors(&dynamic_read_strings)
+            .into_iter()
+            .filter(|anc| anc != "/")
+            .collect();
+        if clone_ancestors.len() > CLONE_DENY_PARAMS {
+            return refuse(&format!(
+                "there are more credential ancestor folders than can be clone-denied ({} > {CLONE_DENY_PARAMS})",
+                clone_ancestors.len()
+            ));
+        }
+        for index in 0..CLONE_DENY_PARAMS {
+            let mut value = OsString::from(format!("CLONE_DENY_{index}="));
+            if let Some(anc) = clone_ancestors.get(index) {
+                value.push(anc);
             }
             inserted.push("-D".into());
             inserted.push(value);
@@ -424,7 +501,10 @@ pub fn script_env_main(arguments: &[OsString]) -> i32 {
             .into_iter()
             .collect();
         if pinned.len() > PINNED_ANCESTOR_PARAMS {
-            return refuse("there are more protected parent folders than can be pinned");
+            return refuse(&format!(
+                "there are more protected parent folders than can be pinned ({} > {PINNED_ANCESTOR_PARAMS})",
+                pinned.len()
+            ));
         }
         for index in 0..PINNED_ANCESTOR_PARAMS {
             let mut value = OsString::from(format!("PINNED_ANCESTOR_{index}="));

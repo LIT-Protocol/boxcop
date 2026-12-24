@@ -22,14 +22,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Check the signed snapshot using the app's default channel
+      - name: Verify the signed package and skill snapshots using the app's default channel
         run: |
           python3 - <<'PY'
           import os
           from desktop.macos.scripts.build_app import prepare_package_channel
           prepare_package_channel(os.environ["RUNNER_TEMP"])
           PY
-          cargo run --release --locked --bin boxcop-package-feed -- check "$RUNNER_TEMP/channel.json"
+          cargo run --release --locked --bin boxcop-package-feed -- check "$RUNNER_TEMP/channel.json" --skills
 
   notify:
     needs: check

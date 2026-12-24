@@ -27,7 +27,7 @@ MAC = ROOT / "desktop/macos"
 # Every source file that may open a socket or start a downloader, and why.
 NETWORK_FILES = {
     "engine/src/package_transport.rs": "HTTPS GET helper: signed feed, and the publisher's sources",
-    "engine/src/skill_feed.rs": "downloads the signed skills.json next to the package policy only on Skill protection refresh",
+    "engine/src/skill_feed.rs": "downloads the signed skills.json on Skill protection refresh and the publisher's CI health check",
     "engine/src/package_channel.rs": "fetches the signed package feed through package_transport",
     "engine/src/package_proxy.rs": "install gate: registry metadata and artifacts from npm and PyPI, plus loopback UDS (package-protection/control.sock) and 127.0.0.1 /_boxcop/identity verification",
     "engine/src/package_scripts.rs": "containment proxy: relays approved connections, plus loopback UDS (script-protection/control.sock) and 127.0.0.1 /_boxcop/identity nonce checks",
@@ -104,6 +104,7 @@ def test_official_feed_publishing_and_health_checks_run_independently():
     assert "feed-signing" not in monitor and "contents: write" not in monitor
     assert "secrets." not in monitor and "issues: write" in monitor
     assert "prepare_package_channel" in monitor and "boxcop-package-feed -- check" in monitor
+    assert 'check "$RUNNER_TEMP/channel.json" --skills' in monitor
     assert "needs.check.result == 'failure'" in monitor and "needs.check.result == 'success'" in monitor
     assert "package_feed_alert.py" in monitor
 

@@ -215,9 +215,8 @@ struct PublisherState {
 }
 
 impl Publisher {
-    pub(crate) fn skill_snapshot(&self, policy: &Policy) -> Result<Vec<u8>, String> {
-        let issued_at = parse_timestamp(policy.generated_at())?.timestamp();
-        boxcop_engine::skill_feed::sign_bundled(issued_at, &self.key)
+    pub(crate) fn publish_skills(&self) -> Result<(), String> {
+        boxcop_engine::skill_feed::publish(&self.directory, &self.key)
     }
 
     pub fn open(directory: impl AsRef<Path>, key: SigningKey) -> Result<Self, String> {

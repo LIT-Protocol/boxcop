@@ -757,14 +757,23 @@ fn check_freshness(policy: &Policy, now: chrono::DateTime<Utc>) -> Result<(), St
     Ok(())
 }
 
-fn check_channel(path: &Path) -> Result<(), String> {
+fn check_channel(path: &Path, skills: bool) -> Result<(), String> {
     let channel: Value = serde_json::from_slice(&fs::read(path).map_err(|e| e.to_string())?)
         .map_err(|e| e.to_string())?;
     // Exercise first-time setup, including the app's download limits, pin,
     // signature, policy validation and sequence floor. Never touch user state.
     let scratch = tempfile::tempdir().map_err(|e| e.to_string())?;
-    let policy = bootstrap(&channel, scratch.path())?;
-    check_freshness(&policy, Utc::now())
+    let packages =
+        bootstrap(&channel, scratch.path()).and_then(|policy| check_freshness(&policy, Utc::now()));
+    if !skills {
+        return packages;
+    }
+    let list = boxcop_engine::skill_feed::check_published(&channel)
+        .map_err(|err| format!("Skill list: {err}"));
+    match (packages, list) {
+        (Err(package), Err(skill)) => Err(format!("{package}\n{skill}")),
+        (packages, list) => packages.and(list),
+    }
 }
 
 pub fn cli_main(args: &[String]) -> i32 {
@@ -774,14 +783,15 @@ pub fn cli_main(args: &[String]) -> i32 {
     }
     match args[0].as_str() {
         "check" => {
-            if args.len() != 2 {
-                eprintln!("Usage: boxcop-package-feed check <channel.json>");
+            let skills = args.get(2).is_some_and(|flag| flag == "--skills");
+            if args.len() != 2 + usize::from(skills) {
+                eprintln!("Usage: boxcop-package-feed check <channel.json> [--skills]");
                 return 2;
             }
-            match check_channel(Path::new(&args[1])) {
+            match check_channel(Path::new(&args[1]), skills) {
                 Ok(()) => 0,
                 Err(e) => {
-                    eprintln!("Package feed check failed: {e}");
+                    eprintln!("Feed check failed: {e}");
                     1
                 }
             }

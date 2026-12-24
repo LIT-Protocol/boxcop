@@ -16,6 +16,7 @@ use url::Url;
 const CONTEXT: &[u8] = b"boxcop.skill-policy.v1\0";
 const MAX_BYTES: usize = 1024 * 1024;
 const DAY: i64 = 86_400;
+const RENEW_AFTER: i64 = 6 * 3600;
 const BUNDLED: &str = include_str!("../assets/package-intelligence/reviewed-skills.json");
 
 #[derive(Serialize, Deserialize, PartialEq, Eq, Debug, Clone)]
@@ -137,14 +138,37 @@ fn sign(snapshot: &Snapshot, key: &SigningKey) -> Result<Vec<u8>, String> {
     Ok(data)
 }
 
-pub fn sign_bundled(issued_at: i64, key: &SigningKey) -> Result<Vec<u8>, String> {
-    sign(
-        &Snapshot {
-            issued_at,
-            rules: Indicators::bundled(),
-        },
+/// Reviewed indicators advance independently of package promotion. Leave a
+/// fresh, identical snapshot alone during repeated package review runs.
+pub fn publish(directory: &Path, key: &SigningKey) -> Result<(), String> {
+    publish_at(
+        directory,
         key,
+        Indicators::bundled(),
+        Utc::now().timestamp(),
     )
+}
+
+fn publish_at(
+    directory: &Path,
+    key: &SigningKey,
+    rules: Indicators,
+    now: i64,
+) -> Result<(), String> {
+    let mut next = Snapshot {
+        issued_at: now,
+        rules,
+    };
+    if let Some(previous) = read_signed(directory, &key.verifying_key().to_bytes()) {
+        if previous.rules == next.rules && now.saturating_sub(previous.issued_at) < RENEW_AFTER {
+            return Ok(());
+        }
+        next.issued_at = now.max(previous.issued_at);
+        if !next.succeeds(&previous) {
+            return Err("Changed skill indicators require a higher revision".into());
+        }
+    }
+    atomic_write(&directory.join("skills.json"), &sign(&next, key)?).map_err(|e| e.to_string())
 }
 
 pub fn verify(bytes: &[u8], public: &[u8; 32]) -> Result<Snapshot, String> {
@@ -171,7 +195,10 @@ pub fn verify(bytes: &[u8], public: &[u8; 32]) -> Result<Snapshot, String> {
 // Use only the release-provisioned HTTPS channel and key. An on-disk
 // package cache, project setting or lockfile cannot supply the trust pin.
 fn channel() -> Option<(Url, [u8; 32])> {
-    let config = bundled_channel().ok()??;
+    endpoint(&bundled_channel().ok()??)
+}
+
+fn endpoint(config: &serde_json::Value) -> Option<(Url, [u8; 32])> {
     let base = Url::parse(config.get("url")?.as_str()?).ok()?;
     if !base.path().ends_with("/policy.json") {
         return None;
@@ -184,22 +211,24 @@ fn channel() -> Option<(Url, [u8; 32])> {
     Some((base.join("skills.json").ok()?, key))
 }
 
+fn read_signed(dir: &Path, public: &[u8; 32]) -> Option<Snapshot> {
+    let file = open_readonly_nofollow(&dir.join("skills.json")).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    verify(&bytes, public).ok()
+}
+
 fn load(dir: &Path, key: Option<&[u8; 32]>) -> Snapshot {
     let seed = Snapshot {
         issued_at: 0,
         rules: Indicators::bundled(),
     };
-    let cached = key.and_then(|public| {
-        let file = open_readonly_nofollow(&dir.join("skills.json")).ok()?;
-        if !file.metadata().ok()?.is_file() {
-            return None;
-        }
-        let mut bytes = Vec::new();
-        file.take(MAX_BYTES as u64 + 1)
-            .read_to_end(&mut bytes)
-            .ok()?;
-        verify(&bytes, public).ok()
-    });
+    let cached = key.and_then(|public| read_signed(dir, public));
     cached.filter(|s| s.succeeds(&seed)).unwrap_or(seed)
 }
 
@@ -226,6 +255,22 @@ pub(crate) fn refresh(dir: &Path) -> Result<bool, String> {
     let (url, public) = channel().ok_or("Skill feed unavailable")?;
     let bytes = download_bytes(url.as_str(), MAX_BYTES)?;
     install(dir, &bytes, &public)
+}
+
+/// Publisher health check only. Use the client's URL, signature context and
+/// download limit. Alert after two missed renewals, before clients go stale.
+pub fn check_published(config: &serde_json::Value) -> Result<(), String> {
+    crate::package_channel::validate_channel(config)?;
+    let (url, public) = endpoint(config).ok_or("Skill feed unavailable")?;
+    let snapshot = verify(&download_bytes(url.as_str(), MAX_BYTES)?, &public)?;
+    check_age(&snapshot, Utc::now().timestamp())
+}
+
+fn check_age(snapshot: &Snapshot, now: i64) -> Result<(), String> {
+    if now.saturating_sub(snapshot.issued_at) > 2 * RENEW_AFTER {
+        return Err("The published skill feed is over twelve hours old".into());
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -301,10 +346,46 @@ mod tests {
         assert!(sign(&s, &key).is_err());
         assert_eq!(load(dir.path(), Some(&pin)).rules, s.rules);
         assert_eq!(load(dir.path(), None).rules, Indicators::bundled());
-        let stale = sign_bundled(now - DAY - 60, &key).unwrap();
+        let stale = sign(
+            &Snapshot {
+                issued_at: now - DAY - 60,
+                rules: Indicators::bundled(),
+            },
+            &key,
+        )
+        .unwrap();
         assert!(install(tempfile::tempdir().unwrap().path(), &stale, &pin).is_err());
         std::fs::write(dir.path().join("skills.json"), b"bad data").unwrap();
         assert_eq!(load(dir.path(), Some(&pin)).issued_at, 0);
         assert!(update(&good).unwrap());
+    }
+
+    #[test]
+    fn publication_renews_independently_and_changes_require_a_new_revision() {
+        let branch = tempfile::tempdir().unwrap();
+        let client = tempfile::tempdir().unwrap();
+        let key = test_key();
+        let pin = key.verifying_key().to_bytes();
+        let now = Utc::now().timestamp();
+        let mut rules = Indicators::bundled();
+        let write = |rules: &Indicators, time| publish_at(branch.path(), &key, rules.clone(), time);
+        let read = || read_signed(branch.path(), &pin).unwrap();
+        write(&rules, now - DAY - 60).unwrap();
+        assert!(read().stale());
+        assert!(check_age(&read(), now).is_err());
+        write(&rules, now - 60).unwrap();
+        write(&rules, now - 30).unwrap();
+        assert_eq!(read().issued_at, now - 60);
+        assert!(check_age(&read(), now).is_ok());
+        assert!(check_age(&read(), now + 2 * RENEW_AFTER).is_err());
+        rules.sha256.insert("b".repeat(64));
+        assert!(write(&rules, now).is_err());
+        rules.revision += 1;
+        write(&rules, now).unwrap();
+        assert_eq!(read().issued_at, now);
+        let bytes = std::fs::read(branch.path().join("skills.json")).unwrap();
+        assert!(install(client.path(), &bytes, &pin).unwrap());
+        assert_eq!(load(client.path(), Some(&pin)).rules, rules);
+        assert!(write(&Indicators::bundled(), now).is_err());
     }
 }

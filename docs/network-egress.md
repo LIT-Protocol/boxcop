@@ -58,12 +58,14 @@ result, and pushes it to the `package-feed-v2` branch. Feed records also carry
 source links to `github.com` and `osv.dev`; the app never fetches them.
 
 The same publisher signs the reviewed, checked-in skill indicators separately
-as `skills.json` on that branch. The publisher reads those indicators from
-the source tree and never downloads the listed skills.
+as `skills.json` on that branch. It publishes new reviewed revisions and renews
+the signed time after six hours independently of package approval. It reads
+those indicators from the source tree and never downloads the listed skills.
 
-A separate GitHub Actions workflow checks the signed snapshot on
-`raw.githubusercontent.com` every 10 minutes. If it cannot verify a snapshot
-from the past hour, it opens a GitHub issue through `api.github.com` and
+A separate GitHub Actions workflow checks both signed snapshots on
+`raw.githubusercontent.com` every 10 minutes. The package snapshot must be
+at most one hour old and the skill list at most twelve hours old. If either
+check fails, the workflow opens a GitHub issue through `api.github.com` and
 notifies the maintainer. It closes the issue on recovery. The issue contains
 public workflow and repository links. No client data is involved.
 

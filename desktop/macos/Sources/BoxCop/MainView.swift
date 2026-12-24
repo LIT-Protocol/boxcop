@@ -193,12 +193,13 @@ struct OverviewView: View {
     }
 
     private func layerRow(_ layer: LayerStatus) -> some View {
+        let historyPaused = layer.id == .outboundControl && model.network.snapshot?.journalError != nil
         let busy = model.busyLayers.contains(layer.id) || (layer.id == .outboundControl && model.network.busy)
         return HStack(spacing: 11) {
             Image(systemName: layer.id.icon).font(.system(size: 14)).foregroundStyle(layer.state == .on ? Palette.accent : Palette.quiet).frame(width: 22)
             VStack(alignment: .leading, spacing: 1) {
                 Text(layer.id.name).font(.system(size: 13, weight: .semibold))
-                Text(layer.state == .on || layer.state == .off ? layer.id.summary : layer.detail)
+                Text((layer.state == .on && !historyPaused) || layer.state == .off ? layer.id.summary : layer.detail)
                     .font(.system(size: 11.5)).foregroundStyle(Palette.quiet).lineLimit(1)
             }
             Spacer(minLength: 8)

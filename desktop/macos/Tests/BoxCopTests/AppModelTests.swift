@@ -74,6 +74,27 @@ final class AppModelTests: XCTestCase {
         XCTAssertEqual(model.needsYou.first?.button, "Open Settings")
     }
 
+    @MainActor func testCompletedUpgradeOffersReconnectInsteadOfRepeatingApproval() throws {
+        let model = try Fixtures.model(.partly)
+        let network = model.network
+        XCTAssertEqual(network.setupPhase, .extensionApproval)
+        XCTAssertEqual(model.needsYou.first?.button, "Open Settings")
+        network.extensionState = .installed
+        network.filterEnabled = true
+        XCTAssertFalse(network.setupReady)
+        XCTAssertEqual(model.needsYou.first?.button, "Fix")
+        XCTAssertTrue(model.needsYou.first?.text.contains("reconnect") == true)
+    }
+
+    @MainActor func testUnavailableJournalDoesNotClaimRecordingOrDisableBlocking() throws {
+        let model = try Fixtures.model(.protected)
+        model.network.snapshot?.journalError = "Cannot open the journal."
+        let layer = model.layer(.outboundControl)
+        XCTAssertEqual(layer.state, .on)
+        XCTAssertTrue(layer.detail.contains("Saving connection history is paused"))
+        XCTAssertTrue(model.needsYou.isEmpty)
+    }
+
     @MainActor func testPackageSetupOffersRepairOnlyAfterTheWorkerFinishes() throws {
         let model = try Fixtures.model(.protected)
         for busy in [true, false] {

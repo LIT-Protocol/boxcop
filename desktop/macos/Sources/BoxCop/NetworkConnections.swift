@@ -24,6 +24,10 @@ import UniformTypeIdentifiers
     @Published var extensionState: NetworkExtensionInspection.State = .checking
     @Published var filterEnabled = false
     @Published var setupPhase = NetworkSetupPhase.idle
+    /// A completed upgrade supersedes a pending approval callback.
+    var needsExtensionApproval: Bool {
+        extensionState == .awaitingApproval || (setupPhase == .extensionApproval && extensionState != .installed)
+    }
     /// The extension is installed, the filter is on and the extension answers.
     var setupReady: Bool { snapshot?.mode == "observe_all" && (filterEnabled || !provisioning.available) }
     func setupStatus(_ layer: LayerStatus) -> LayerStatus {
@@ -52,7 +56,8 @@ import UniformTypeIdentifiers
         busy = true
         defer { busy = false }
         if await inspection.inspect() == .upgradeRequired {
-            _ = await provisioning.activate(NetworkFilterControl.identifier)
+            let activated = await provisioning.activate(NetworkFilterControl.identifier)
+            setupPhase = activated ? .idle : .failed(provisioningStatus)
         }
         await refresh()
     }

@@ -162,7 +162,8 @@ struct NeedsYouItem: Identifiable {
         }
         let outbound = LayerRules.outboundControl(bundled: capabilities.networkExtension, placementIssue: capabilities.networkPlacementIssue,
                                                    wanted: wants(.outboundControl), extensionState: extensionState, filterEnabled: network.filterEnabled,
-                                                   reachable: network.setupReady, threatBlocking: threat?.enabled ?? false, threatError: threat?.error, hosts: threat?.domainCount)
+                                                   reachable: network.setupReady, threatBlocking: threat?.enabled ?? false, threatError: threat?.error, hosts: threat?.domainCount,
+                                                   journalAvailable: network.snapshot?.journalError == nil)
         let all = [
             LayerRules.installGate(engineAvailable: capabilities.engine, engineRunning: running, wanted: wants(.installGate),
                                    configured: packageStatus?.configured, routed: packageStatus?.routed ?? false, listening: packageStatus?.active ?? false,
@@ -221,7 +222,7 @@ struct NeedsYouItem: Identifiable {
         }
         for layer in layers where layer.state == .needsSetup {
             switch layer.id {
-            case .outboundControl where network.extensionState == .awaitingApproval || network.setupPhase == .extensionApproval:
+            case .outboundControl where network.needsExtensionApproval:
                 items.append(.init(id: "network", icon: "network", text: "macOS is waiting for you to approve the network extension.", button: "Open Settings", action: .openNetworkSettings))
             case .agentChecks where agentsLoaded:
                 items.append(.init(id: "hooks", icon: "terminal", text: layer.detail.replacingOccurrences(of: " Choose Fix.", with: "").replacingOccurrences(of: " Choose Fix to connect.", with: ""), button: "Repair", action: .repairHooks))
@@ -449,7 +450,7 @@ struct NeedsYouItem: Identifiable {
             if engineState == .running { Task { await reconcile() } } else { restartEngine() }
         case .outboundControl:
             setWanted(.outboundControl, true)
-            if network.extensionState == .awaitingApproval { network.provisioning.openApprovalSettings() }
+            if network.needsExtensionApproval { network.provisioning.openApprovalSettings() }
             else if network.setupReady { network.setThreatBlocking(true) }
             else { network.enable() }
         case .agentChecks: setWanted(.agentChecks, true); changeHooks(.install)

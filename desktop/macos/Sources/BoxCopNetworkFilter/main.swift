@@ -55,9 +55,9 @@ final class ActivityServiceStartup<Service> {
     private let lock = NSLock()
     private var service: Service?
     var current: Service? { lock.withLock { service } }
-    private var retryToken: Int32 = -1
+    private var retryToken: Int32?
     private var nextAttempt = DispatchTime.now()
-    private var registered = false
+    private var didScheduleAutomaticRetry = false
     private var retryPending = false
     private let logger = Logger(subsystem: "local.sentinel.endpoint.network-filter", category: "activity")
 
@@ -74,23 +74,28 @@ final class ActivityServiceStartup<Service> {
         guard current == nil, !retryPending else { return }
         // Anyone can post a wakeup. Rate-limit retries and run the same ownership,
         // lock and peer checks as at launch. Never touch a running service.
-        nextAttempt = .now() + .seconds(1)
         do {
             let candidate = try launch()
             lock.withLock { service = candidate }
-            if retryToken >= 0 { notify_cancel(retryToken) }
+            if let retryToken { notify_cancel(retryToken) }
         } catch {
             let failure = error as NSError
             logger.error("Control service startup failed (\(failure.domain, privacy: .public) \(failure.code)).")
-            guard !registered else { return }
-            registered = true
-            let status = notify_register_dispatch(notification, &retryToken, .main) { [weak self] _ in
-                self?.scheduleRetry()
+            nextAttempt = .now() + .seconds(1)
+            if retryToken == nil {
+                var token: Int32 = -1
+                let status = notify_register_dispatch(notification, &token, .main) { [weak self] _ in
+                    self?.scheduleRetry()
+                }
+                if status == NOTIFY_STATUS_OK {
+                    retryToken = token
+                } else {
+                    logger.error("Could not register for control service retries (\(status)).")
+                }
             }
-            if status != NOTIFY_STATUS_OK {
-                logger.error("Could not register for control service retries (\(status)).")
-            }
-            // An upgrade can overlap a previous instance's shutdown.
+            // Retry once even if notification registration also failed during startup.
+            guard !didScheduleAutomaticRetry else { return }
+            didScheduleAutomaticRetry = true
             scheduleRetry()
         }
     }

@@ -86,6 +86,8 @@ static CHMOD_EXEC: LazyLock<Regex> =
 pub static HOME_PREFIX: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^(?:~|\$HOME|\$\{HOME\}|/home/[^/]+|/Users/[^/]+|/root)(?:/|$)").unwrap()
 });
+static CARGO_HOME_PREFIX: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(?:\$CARGO_HOME|\$\{CARGO_HOME\})/").unwrap());
 static TOKEN_SPLIT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[\s|;&()<>]+").unwrap());
 
 static CREDENTIAL_FILES: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
@@ -102,7 +104,7 @@ static CREDENTIAL_FILES: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
         ".cargo/credentials",
         ".config/gcloud/application_default_credentials.json",
         ".config/gcloud/credentials.db",
-        ".azure/accessTokens.json",
+        ".azure/accesstokens.json",
         ".azure/msal_token_cache.json",
     ]
     .into_iter()
@@ -385,6 +387,14 @@ pub fn is_credential_path(token: &str, include_dotenv: bool) -> bool {
     if path.contains("://") {
         return false;
     }
+    if let Some(m) = CARGO_HOME_PREFIX.find(path) {
+        let sub = posix_normpath(&path[m.end()..])
+            .trim_matches('/')
+            .trim_end_matches('*')
+            .trim_end_matches('/')
+            .to_ascii_lowercase();
+        return matches!(sub.as_str(), "credentials.toml" | "credentials");
+    }
     let relative = if let Some(m) = HOME_PREFIX.find(path) {
         &path[m.end()..]
     } else {
@@ -394,7 +404,7 @@ pub fn is_credential_path(token: &str, include_dotenv: bool) -> bool {
         .trim_matches('/')
         .trim_end_matches('*')
         .trim_end_matches('/')
-        .to_string();
+        .to_ascii_lowercase();
     let components: Vec<&str> = normalized.split('/').collect();
     for (idx, comp) in components.iter().enumerate() {
         if CREDENTIAL_ROOT_COMPONENTS.contains(comp) || CREDENTIAL_FILES.contains(comp) {

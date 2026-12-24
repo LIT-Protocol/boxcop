@@ -49,7 +49,8 @@ interception, so it also works in a limited-development build.
    `~/.aws`, `~/.gnupg`, `~/.config/gcloud`, `~/.azure`, `~/.kube`,
    `~/.config/gh`, `~/Library/Keychains`, `~/.netrc`, `~/.git-credentials`,
    `~/.pypirc`, `~/.docker/config.json`, `~/.cargo/credentials.toml`,
-   `~/.cargo/credentials` and `~/.npmrc`, and the other npm
+   `~/.cargo/credentials` (plus `credentials.toml` and `credentials` under
+   `CARGO_HOME` when set) and `~/.npmrc`, and the other npm
    configuration files in use: the installing project's `.npmrc`, a user or
    global configuration named by `npm_config_userconfig` or
    `npm_config_globalconfig` (in any letter case, as npm reads them) and
@@ -127,10 +128,15 @@ interception, so it also works in a limited-development build.
    protocol and lifecycle details.
 
 As defense in depth, a trailing `(deny file-write* ...)` block also denies writes
-to `~/.npmrc`, `~/.gitconfig`, `~/.cargo/config.toml`, `~/.cargo/config`, shell startup files, `~/.ssh`, coding-agent
+to `~/.npmrc`, `~/.gitconfig`, `~/.cargo/config.toml`, `~/.cargo/config` (and
+`config.toml`/`config` under `CARGO_HOME` when set), all read-denied credential
+files and folders (preventing modifying, deleting, or renaming a credential out
+from under its read rule), shell startup files, `~/.ssh`, coding-agent
 configuration folders, `~/Library/LaunchAgents`, and BoxCop's own
 `script-protection` and `package-protection` folders (including resolved symlink
-targets), so even an overlapping or misconfigured cache path cannot modify them.
+targets, missing files under symlinked directories, and dangling symlinks), and
+pins writable ancestor directories of those targets against `unlink`/`create`
+so even an overlapping or misconfigured cache path cannot move or modify them.
 Unrelated sibling packages in `node_modules`, `.git/hooks`, the consuming
 project's files, and directories outside the allowlist are not writable.
 
@@ -261,7 +267,7 @@ ENGINE=/Applications/BoxCop.app/Contents/Resources/engine/boxcop-engine
 $ENGINE --contain --allow-host registry.npmjs.org -- npm ci
 $ENGINE --contain --allow-write /path/to/output -- ./build.sh
 $ENGINE --contain -- ./downloaded-script.sh        # no network at all
-$ENGINE --contain -- cargo build --offline         # contain build.rs & proc-macros (add --allow-write "$HOME/.cargo" if crates still need unpacking)
+cargo fetch --locked && $ENGINE --contain -- cargo build --offline --locked
 ```
 
 The command and everything it starts can reach only the hosts named with
@@ -276,15 +282,26 @@ isolated per-run `TMPDIR`/`TMP`/`TEMP` subdirectory (separate from the generated
 `profile.sb`),
 any extra directories passed via repeatable `--allow-write DIR` (absolute,
 no `..`, and not a broad system/temp/home root), and standard `/dev/*` devices.
-A trailing deny keeps shell startup files, npm, git and Cargo configuration
-(`~/.cargo/config.toml`, `~/.cargo/config`),
-LaunchAgents, `~/.ssh`, coding-agent configuration folders, and BoxCop's own
-state folders unwritable even if an allowed directory overlaps them (including
-when `--allow-write "$HOME/.cargo"` is passed for unpacking crates). Reads are
-denied to the usual credential locations: `~/.ssh`, `~/.aws`, `~/.gnupg`, cloud
-CLI folders, `~/.cargo/credentials.toml`, `~/.cargo/credentials`,
-`~/.docker/config.json`, `~/.pypirc`, `~/.git-credentials`, `~/.netrc` and the
-Keychains folder. The command's exit code is
+A trailing deny keeps shell startup files, npm, git and user-level Cargo
+configuration (`~/.cargo/config.toml`, `~/.cargo/config`, plus `config.toml` and
+`config` under `CARGO_HOME` when set),
+LaunchAgents, `~/.ssh`, coding-agent configuration folders, all read-denied
+credential files and folders, and BoxCop's own state folders unwritable (and
+pins their writable ancestors) even if an allowed directory overlaps them. Reads
+are denied to the usual credential locations: `~/.ssh`, `~/.aws`, `~/.gnupg`,
+cloud CLI folders, `~/.cargo/credentials.toml`, `~/.cargo/credentials` (and
+under `CARGO_HOME` when set), `~/.docker/config.json`, `~/.pypirc`,
+`~/.git-credentials`, `~/.netrc` and the Keychains folder. Do not pass
+`--allow-write "$HOME/.cargo"` for Cargo builds: `~/.cargo/bin`,
+`~/.cargo/registry/src`, and `~/.cargo/git` hold shared executables and unpacked
+dependency sources that later uncontained commands execute. Instead, prefetch
+with `cargo fetch --locked` (which downloads and unpacks crates before
+containment), vendor dependencies (`cargo vendor`), or use a disposable
+`CARGO_HOME`. Note that only user-level Cargo configuration files receive
+trailing write protection: a project-local `.cargo/config.toml` inside an
+allowed working directory remains writable, and user-level Cargo config remains
+readable (keep registry tokens in `credentials.toml`, not `config.toml`). The
+command's exit code is
 passed through, and refused connections appear in Events.
 
 If the sandbox cannot be started, the command is not run. The same limits apply

@@ -74,4 +74,25 @@ final class CredentialFileIndexTests: XCTestCase {
         XCTAssertEqual(index[identity(key)], "SSH private key")
         XCTAssertNil(index[identity(publicKey)])
     }
+
+    func testSymlinkedCargoHomeIsIndexedAndTracksReplacement() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let cred = try write(root, "dotfiles/cargo/credentials.toml")
+        let legacy = try write(root, "dotfiles/cargo/credentials")
+        let config = try write(root, "dotfiles/cargo/config.toml")
+        let cargoDir = root.appendingPathComponent("dotfiles/cargo")
+        try FileManager.default.createSymbolicLink(at: root.appendingPathComponent(".cargo"),
+                                                   withDestinationURL: cargoDir)
+        let first = CredentialFileIndex.loadSnapshot(homes: [root.path])
+        XCTAssertEqual(first.files[identity(cred)], "Cargo registry credentials")
+        XCTAssertEqual(first.files[identity(legacy)], "Cargo registry credentials")
+        XCTAssertNil(first.files[identity(config)])
+        XCTAssertEqual(first.directories[identity(cargoDir)], "Cargo credential folder")
+        try FileManager.default.removeItem(at: cred)
+        try Data("[registry]\ntoken = \"replacement\"\n".utf8).write(to: cred)
+        XCTAssertNil(first.files[identity(cred)])
+        let refreshed = CredentialFileIndex.loadSnapshot(homes: [root.path])
+        XCTAssertEqual(refreshed.files[identity(cred)], "Cargo registry credentials")
+    }
 }

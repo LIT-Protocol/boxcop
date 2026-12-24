@@ -3,11 +3,12 @@
 use crate::event_log::EventLog;
 use crate::fs_util::{home_dir, private_directory, random_hex};
 use crate::package_scripts::{
-    append_device_write_allows, constant_time_eq, contained_npmrc, initiator,
-    is_inside_project_metadata, is_safe_write_root, is_secret_env, is_valid_host, npm_config_files,
-    realpath_best_effort, resolve_address, resolve_existing_or_ancestor, sandbox_available,
-    sb_quote, state_directory, with_resolved, ProxyDecision, ProxyGuard, ProxyServer,
-    CONTAINMENT_LOG, ESCAPE_DENIALS, NPM_CONFIG_PARAMS, SANDBOX,
+    append_device_write_allows, cargo_home_files, collect_pinned_ancestors, constant_time_eq,
+    contained_npmrc, initiator, is_inside_project_metadata, is_safe_write_root, is_secret_env,
+    is_valid_host, npm_config_files, realpath_best_effort, resolve_address,
+    resolve_existing_or_ancestor, sandbox_available, sb_quote, state_directory, with_resolved,
+    ProxyDecision, ProxyGuard, ProxyServer, CARGO_CFG_PARAMS, CARGO_CRED_PARAMS, CONTAINMENT_LOG,
+    ESCAPE_DENIALS, NPM_CONFIG_PARAMS, PINNED_ANCESTOR_PARAMS, SANDBOX,
 };
 use rustix::process::{kill_process, Pid, Signal};
 use serde_json::{Map, Value};
@@ -97,13 +98,27 @@ pub fn run_profile_with_writes(
     run_profile_with(home, state, port, allow_writes, &[])
 }
 
-/// `deny_reads` are further files (npm configuration in use) no contained command may read.
+/// `deny_reads` are further files (npm configuration or custom `CARGO_HOME` credentials)
+/// no contained command may read or move/modify.
 pub fn run_profile_with(
     home: &Path,
     state: &Path,
     port: u16,
     allow_writes: &[PathBuf],
     deny_reads: &[PathBuf],
+) -> String {
+    run_profile_with_denies(home, state, port, allow_writes, deny_reads, &[])
+}
+
+/// Like `run_profile_with`, plus `deny_writes` for extra configuration files (such as
+/// custom `CARGO_HOME/config.toml`) that must remain unwritable even inside allowed roots.
+pub fn run_profile_with_denies(
+    home: &Path,
+    state: &Path,
+    port: u16,
+    allow_writes: &[PathBuf],
+    deny_reads: &[PathBuf],
+    deny_writes: &[PathBuf],
 ) -> String {
     let home_real = realpath_best_effort(home);
     let home_real_path = Path::new(&home_real);
@@ -137,41 +152,60 @@ pub fn run_profile_with(
         }
         lines.push(")".to_string());
     }
-    let allowed_paths: Vec<&Path> = allowed.iter().map(Path::new).collect();
-    let mut pinned_ancestors: BTreeSet<String> = BTreeSet::new();
-    let mut record_ancestors = |target: &str| {
-        let mut cur = Path::new(target).parent();
-        while let Some(parent) = cur {
-            if allowed_paths.iter().any(|root| parent.starts_with(root)) {
-                pinned_ancestors.insert(parent.to_string_lossy().into_owned());
-            } else {
-                break;
-            }
-            cur = parent.parent();
-        }
-    };
-    lines.push("(deny file-write*".to_string());
-    for name in WRITE_DENIED_FILES {
+    let mut denied_file_writes: BTreeSet<String> = BTreeSet::new();
+    let mut denied_folder_writes: BTreeSet<String> = BTreeSet::new();
+    let mut extra_read_denies: BTreeSet<String> = BTreeSet::new();
+
+    for name in WRITE_DENIED_FILES.iter().chain(READ_DENIED_FILES.iter()) {
         for path in with_resolved(format!("{home_real}/{name}")) {
-            record_ancestors(&path);
-            lines.push(format!("  (literal {})", sb_quote(&path)));
+            denied_file_writes.insert(path);
         }
     }
-    for name in WRITE_DENIED_FOLDERS {
+    for name in WRITE_DENIED_FOLDERS
+        .iter()
+        .chain(READ_DENIED_FOLDERS.iter())
+    {
         for path in with_resolved(format!("{home_real}/{name}")) {
-            record_ancestors(&path);
-            lines.push(format!("  (subpath {})", sb_quote(&path)));
+            denied_folder_writes.insert(path);
         }
     }
     for folder in [state_real, pkg_dir] {
         for path in with_resolved(folder) {
-            record_ancestors(&path);
-            lines.push(format!("  (subpath {})", sb_quote(&path)));
+            denied_folder_writes.insert(path);
         }
+    }
+    for path in deny_writes {
+        for resolved in with_resolved(path.to_string_lossy().into_owned()) {
+            denied_file_writes.insert(resolved);
+        }
+    }
+    for path in deny_reads {
+        for resolved in with_resolved(path.to_string_lossy().into_owned()) {
+            extra_read_denies.insert(resolved.clone());
+            // Keep read-denied files unwritable/unmovable inside allowed roots so a
+            // contained process cannot rename a credential out from under its read rule.
+            denied_file_writes.insert(resolved);
+        }
+    }
+
+    let allowed_paths: Vec<&Path> = allowed.iter().map(Path::new).collect();
+    let all_denied_targets: Vec<String> = denied_file_writes
+        .iter()
+        .chain(denied_folder_writes.iter())
+        .cloned()
+        .collect();
+    let pinned_ancestors = collect_pinned_ancestors(&allowed_paths, &all_denied_targets);
+
+    lines.push("(deny file-write*".to_string());
+    for path in &denied_file_writes {
+        lines.push(format!("  (literal {})", sb_quote(path)));
+    }
+    for path in &denied_folder_writes {
+        lines.push(format!("  (subpath {})", sb_quote(path)));
     }
     lines.push(")".to_string());
     // Prevent renaming an ancestor directory inside an allowed root to move a symlinked
-    // denied target (such as a dotfiles repo) out from under its literal deny rule.
+    // denied target (such as a dotfiles repo or Cargo home) out from under its literal deny rule.
     if !pinned_ancestors.is_empty() {
         lines.push("(deny file-write-unlink file-write-create".to_string());
         for anc in pinned_ancestors {
@@ -180,10 +214,10 @@ pub fn run_profile_with(
         lines.push(")".to_string());
     }
     lines.push(read_denials(&home_real));
-    if !deny_reads.is_empty() {
+    if !extra_read_denies.is_empty() {
         lines.push("(deny file-read*".to_string());
-        for path in deny_reads {
-            lines.push(format!("  (literal {})", sb_quote(&path.to_string_lossy())));
+        for path in &extra_read_denies {
+            lines.push(format!("  (literal {})", sb_quote(path)));
         }
         lines.push(")".to_string());
     }
@@ -299,7 +333,10 @@ pub fn script_env_main(arguments: &[OsString]) -> i32 {
         .collect();
     let mut inserted: Vec<OsString> = Vec::new();
     if config_params {
-        let files = npm_config_files(&original, std::env::current_dir().ok().as_deref(), false);
+        let cwd = std::env::current_dir().ok();
+        let home = home_dir();
+        let home_real = realpath_best_effort(&home);
+        let files = npm_config_files(&original, cwd.as_deref(), false);
         if files.len() > NPM_CONFIG_PARAMS {
             return refuse("there are more npm configuration files than can be protected");
         }
@@ -307,6 +344,92 @@ pub fn script_env_main(arguments: &[OsString]) -> i32 {
             let mut value = OsString::from(format!("NPM_CONFIG_{index}="));
             if let Some(file) = files.get(index) {
                 value.push(file);
+            }
+            inserted.push("-D".into());
+            inserted.push(value);
+        }
+        let (cargo_creds, cargo_cfgs) = cargo_home_files(&original, cwd.as_deref(), Some(&home));
+        if cargo_creds.len() > CARGO_CRED_PARAMS || cargo_cfgs.len() > CARGO_CFG_PARAMS {
+            return refuse("there are more Cargo paths than can be protected");
+        }
+        for index in 0..CARGO_CRED_PARAMS {
+            let mut value = OsString::from(format!("CARGO_CRED_{index}="));
+            if let Some(file) = cargo_creds.get(index) {
+                value.push(file);
+            }
+            inserted.push("-D".into());
+            inserted.push(value);
+        }
+        for index in 0..CARGO_CFG_PARAMS {
+            let mut value = OsString::from(format!("CARGO_CFG_{index}="));
+            if let Some(file) = cargo_cfgs.get(index) {
+                value.push(file);
+            }
+            inserted.push("-D".into());
+            inserted.push(value);
+        }
+        // Mirror `--contain`'s ancestor pinning for the dynamic write roots passed to
+        // `sandbox-exec` (`PACKAGE_DIR`, `CACHE_DIR`, `TMP_DIR`, `PACKAGE_CACHE_DIR`).
+        let mut allowed_roots: Vec<PathBuf> = Vec::new();
+        let mut profile_dir: Option<PathBuf> = None;
+        let mut idx = 1usize;
+        while idx + 1 < command.len() {
+            if command[idx] == "-D" {
+                if let Some(param) = command[idx + 1].to_str() {
+                    if let Some((key, val)) = param.split_once('=') {
+                        if matches!(
+                            key,
+                            "PACKAGE_DIR" | "CACHE_DIR" | "TMP_DIR" | "PACKAGE_CACHE_DIR"
+                        ) && !val.is_empty()
+                        {
+                            allowed_roots.push(PathBuf::from(val));
+                        }
+                    }
+                }
+                idx += 2;
+            } else if command[idx] == "-f" {
+                profile_dir = Path::new(&command[idx + 1]).parent().map(Path::to_path_buf);
+                idx += 2;
+            } else {
+                break;
+            }
+        }
+        let allowed_refs: Vec<&Path> = allowed_roots.iter().map(PathBuf::as_path).collect();
+        let mut denied_targets: Vec<String> = Vec::new();
+        for name in WRITE_DENIED_FILES
+            .iter()
+            .chain(READ_DENIED_FILES.iter())
+            .chain(WRITE_DENIED_FOLDERS.iter())
+            .chain(READ_DENIED_FOLDERS.iter())
+        {
+            denied_targets.extend(with_resolved(format!("{home_real}/{name}")));
+        }
+        if let Some(dir) = profile_dir {
+            let dir_real = realpath_best_effort(&dir);
+            let pkg_dir = Path::new(&dir_real)
+                .parent()
+                .map(|p| p.join("package-protection").to_string_lossy().into_owned())
+                .unwrap_or_else(|| "package-protection".to_string());
+            denied_targets.extend(with_resolved(dir_real));
+            denied_targets.extend(with_resolved(pkg_dir));
+        }
+        for path in files
+            .iter()
+            .chain(cargo_creds.iter())
+            .chain(cargo_cfgs.iter())
+        {
+            denied_targets.push(path.to_string_lossy().into_owned());
+        }
+        let pinned: Vec<String> = collect_pinned_ancestors(&allowed_refs, &denied_targets)
+            .into_iter()
+            .collect();
+        if pinned.len() > PINNED_ANCESTOR_PARAMS {
+            return refuse("there are more protected parent folders than can be pinned");
+        }
+        for index in 0..PINNED_ANCESTOR_PARAMS {
+            let mut value = OsString::from(format!("PINNED_ANCESTOR_{index}="));
+            if let Some(anc) = pinned.get(index) {
+                value.push(anc);
             }
             inserted.push("-D".into());
             inserted.push(value);
@@ -643,11 +766,20 @@ pub fn run(
         .cwd
         .map(PathBuf::from)
         .or_else(|| std::env::current_dir().ok());
-    let npm_files = npm_config_files(&original, run_cwd.as_deref(), true);
+    let mut deny_reads = npm_config_files(&original, run_cwd.as_deref(), true);
+    let (cargo_creds, cargo_cfgs) = cargo_home_files(&original, run_cwd.as_deref(), None);
+    deny_reads.extend(cargo_creds);
     let profile_path = temp_dir.path().join("profile.sb");
     fs::write(
         &profile_path,
-        run_profile_with(&home, &directory, port, &allow_writes, &npm_files),
+        run_profile_with_denies(
+            &home,
+            &directory,
+            port,
+            &allow_writes,
+            &deny_reads,
+            &cargo_cfgs,
+        ),
     )
     .map_err(|e| e.to_string())?;
 

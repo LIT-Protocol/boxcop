@@ -80,10 +80,13 @@ turn off BoxCop's registry routing and install-script containment for agent-run
 npm. Registry tokens in it are kept from install scripts by containment instead
 (see [install-script-protection.md](install-script-protection.md)). With
 protection on, an agent cannot read the credential files of `gh`, `docker`,
-`kubectl`, `az`, `gcloud` or `cargo` publish/login tokens, so those
-authenticated commands fail for it unless you allow the block (normal public
-`cargo check`, `cargo build` and `cargo test` do not open Cargo's credentials
-file and continue to work). A tool that keeps its token in the Keychain or takes it from the
+`kubectl`, `az`, `gcloud` or default `~/.cargo` publish/login tokens, so those
+authenticated commands (and private authenticated Cargo registries) fail for it
+unless you allow the block. Ordinary public `cargo check`, `cargo build` and
+`cargo test` against `crates.io` do not require reading Cargo's credentials
+file (verified offline against Cargo; live signed VM acceptance for the Cargo
+fixtures is pending). Custom `CARGO_HOME` locations remain outside the ES
+boundary, like other custom credential paths. A tool that keeps its token in the Keychain or takes it from the
 environment (`gh` does both by default on macOS) is not affected: neither is
 covered here.
 
@@ -143,7 +146,10 @@ access check.
 
 This is not a complete credential sandbox. While `AUTH_OPEN`, `AUTH_CLONE`,
 `AUTH_RENAME`, `AUTH_LINK`, `AUTH_COPYFILE`, and `AUTH_EXCHANGEDATA` are now
-subscribed, only `AUTH_OPEN` has been verified on a live signed VM so far.
+subscribed, live signed VM acceptance has verified `open`, `clone`, `link`, and
+`rename` (December 2026); `copyfile`, `exchangedata`, and the newly added Cargo
+credential fixtures are verified by unit tests (`swift test`) and await the next
+signed VM run.
 Already-open/inherited descriptors, credentials in memory or environment variables,
 Keychain and SSH-agent APIs, custom paths, unrecognized independent tools
 (including npm/Homebrew-installed agent CLIs), and helpers launched through an

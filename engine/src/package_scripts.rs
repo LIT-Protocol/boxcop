@@ -1,6 +1,8 @@
 //! Contain dependency install scripts: no network except an allowlisting local proxy.
 
-use crate::containment::{read_denials, WRITE_DENIED_FILES, WRITE_DENIED_FOLDERS};
+use crate::containment::{
+    read_denials, READ_DENIED_FILES, READ_DENIED_FOLDERS, WRITE_DENIED_FILES, WRITE_DENIED_FOLDERS,
+};
 use crate::event_log::EventLog;
 use crate::fs_util::{
     atomic_write, create_private_new, current_uid, flock_exclusive, flock_unlock,
@@ -24,6 +26,7 @@ use rustix::io::{fcntl_setfd, FdFlags};
 use serde_json::{json, Map, Value};
 use sha2::Sha256;
 use std::collections::{BTreeSet, VecDeque};
+use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Write};
@@ -313,6 +316,23 @@ fn registry_value(value: &str) -> bool {
 
 /// How many `NPM_CONFIG_<n>` parameters the install-script profile takes.
 pub const NPM_CONFIG_PARAMS: usize = 12;
+/// How many `CARGO_CRED_<n>` parameters the install-script profile takes.
+pub const CARGO_CRED_PARAMS: usize = 12;
+/// How many `CARGO_CFG_<n>` parameters the install-script profile takes.
+pub const CARGO_CFG_PARAMS: usize = 12;
+/// How many `PINNED_ANCESTOR_<n>` parameters the install-script profile takes.
+pub const PINNED_ANCESTOR_PARAMS: usize = 24;
+
+/// Resolve every candidate path (logical, physical parent entry, canonical target,
+/// deepest-ancestor resolution, and dangling symlink target) into `out` without duplicates.
+fn push_resolved_paths(out: &mut Vec<PathBuf>, path: PathBuf) {
+    for candidate in with_resolved(path.to_string_lossy().into_owned()) {
+        let candidate = PathBuf::from(candidate);
+        if !out.contains(&candidate) {
+            out.push(candidate);
+        }
+    }
+}
 
 /// The npm configuration files a contained process could read tokens from, other than
 /// `~/.npmrc` (always denied): the user and global configuration the environment names
@@ -321,7 +341,7 @@ pub const NPM_CONFIG_PARAMS: usize = 12;
 /// working folder and every folder above it. Each is listed under its own name and under
 /// the name of the file it resolves to, because the sandbox matches resolved paths.
 pub fn npm_config_files(
-    env: &[(std::ffi::OsString, std::ffi::OsString)],
+    env: &[(OsString, OsString)],
     cwd: Option<&Path>,
     walk_up: bool,
 ) -> Vec<PathBuf> {
@@ -355,16 +375,73 @@ pub fn npm_config_files(
         if !path.is_absolute() {
             continue;
         }
-        let resolved = fs::canonicalize(&path)
-            .ok()
-            .or_else(|| resolve_existing_or_ancestor(&path));
-        for candidate in std::iter::once(path).chain(resolved) {
-            if !files.contains(&candidate) {
-                files.push(candidate);
+        push_resolved_paths(&mut files, path);
+    }
+    files
+}
+
+/// Cargo credential and configuration files under an explicit `CARGO_HOME` environment
+/// variable (and optionally the default `$HOME/.cargo` so persistent profiles pick up
+/// symlinks created after enabling). Returns `(credential_files, config_files)`.
+pub fn cargo_home_files(
+    env: &[(OsString, OsString)],
+    cwd: Option<&Path>,
+    default_home: Option<&Path>,
+) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let mut homes: Vec<PathBuf> = Vec::new();
+    if let Some(home) = default_home {
+        homes.push(home.join(".cargo"));
+    }
+    for (name, value) in env {
+        if name == "CARGO_HOME" && !value.is_empty() {
+            let raw = PathBuf::from(value);
+            let abs = match cwd {
+                Some(cwd) if raw.is_relative() => cwd.join(raw),
+                _ => raw,
+            };
+            if abs.is_absolute() {
+                if let Some(normalized) = normalize_lexical(&abs) {
+                    homes.push(normalized);
+                } else {
+                    homes.push(abs);
+                }
             }
         }
     }
-    files
+    let mut creds = Vec::new();
+    let mut cfgs = Vec::new();
+    for cargo_home in homes {
+        for name in ["credentials.toml", "credentials"] {
+            push_resolved_paths(&mut creds, cargo_home.join(name));
+        }
+        for name in ["config.toml", "config"] {
+            push_resolved_paths(&mut cfgs, cargo_home.join(name));
+        }
+    }
+    (creds, cfgs)
+}
+
+/// Ancestor directories inside `allowed_paths` that hold any denied target. Pinning
+/// them against `file-write-unlink` and `file-write-create` stops a contained process
+/// from renaming a directory inside a writable root (such as a dotfiles repo or linked
+/// Cargo home) to move a denied target out from under its literal deny rule.
+pub fn collect_pinned_ancestors(
+    allowed_paths: &[&Path],
+    denied_targets: &[String],
+) -> BTreeSet<String> {
+    let mut pinned = BTreeSet::new();
+    for target in denied_targets {
+        let mut cur = Path::new(target).parent();
+        while let Some(parent) = cur {
+            if allowed_paths.iter().any(|root| parent.starts_with(root)) {
+                pinned.insert(parent.to_string_lossy().into_owned());
+            } else {
+                break;
+            }
+            cur = parent.parent();
+        }
+    }
+    pinned
 }
 
 pub fn package_default_hosts(package: &str) -> &'static [&'static str] {
@@ -541,21 +618,118 @@ pub fn realpath_best_effort(path: &Path) -> String {
         .into_owned()
 }
 
-/// A protected path and, when it is a symlink or sits behind one, the path it resolves
-/// to. The sandbox matches rules against resolved paths, so a rule naming only the link
-/// (a dotfile kept in a dotfiles repository, for example) would not protect its target.
-pub fn with_resolved(path: String) -> Vec<String> {
-    match fs::canonicalize(&path) {
-        Ok(real) => {
-            let real = real.to_string_lossy().into_owned();
-            if real == path {
-                vec![path]
-            } else {
-                vec![path, real]
-            }
-        }
-        Err(_) => vec![path],
+fn normalize_lexical(path: &Path) -> Option<PathBuf> {
+    if !path.is_absolute() {
+        return None;
     }
+    let mut parts: Vec<&OsStr> = Vec::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::RootDir => parts.clear(),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                parts.pop();
+            }
+            std::path::Component::Normal(p) => parts.push(p),
+            std::path::Component::Prefix(_) => return None,
+        }
+    }
+    let mut out = PathBuf::from("/");
+    for part in parts {
+        out.push(part);
+    }
+    Some(out)
+}
+
+/// A protected path and, when it is a symlink or sits behind one, the physical paths it
+/// resolves to — including non-existent filenames beneath a symlinked directory and
+/// dangling symlinks. The sandbox matches rules against resolved paths, so a rule naming
+/// only the link (or missing a symlinked parent) would not protect its physical target.
+pub fn with_resolved(path: String) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push_unique = |candidate: String| {
+        if !candidate.is_empty() && !out.contains(&candidate) {
+            out.push(candidate);
+        }
+    };
+    push_unique(path.clone());
+    // When the parent resolves through a symlink, protect the entry path under that
+    // physical parent too so a symlink entry inside a symlinked folder cannot be replaced.
+    if let (Some(parent), Some(name)) = (Path::new(&path).parent(), Path::new(&path).file_name()) {
+        if let Ok(parent_real) = fs::canonicalize(parent) {
+            push_unique(parent_real.join(name).to_string_lossy().into_owned());
+        }
+    }
+    if let Ok(real) = fs::canonicalize(&path) {
+        push_unique(real.to_string_lossy().into_owned());
+        return out;
+    }
+    let mut current = PathBuf::from(&path);
+    for _ in 0..16 {
+        if let Ok(real) = fs::canonicalize(&current) {
+            push_unique(real.to_string_lossy().into_owned());
+            break;
+        }
+        let mut tail: Vec<OsString> = Vec::new();
+        let mut probe = current.as_path();
+        let mut found = None;
+        loop {
+            if let Ok(meta) = fs::symlink_metadata(probe) {
+                found = Some((probe.to_path_buf(), meta));
+                break;
+            }
+            let Some(name) = probe.file_name() else {
+                break;
+            };
+            tail.push(name.to_os_string());
+            let Some(parent) = probe.parent() else {
+                break;
+            };
+            probe = parent;
+        }
+        let Some((existing, meta)) = found else {
+            break;
+        };
+        if meta.file_type().is_symlink() {
+            let parent_real = existing.parent().and_then(|p| fs::canonicalize(p).ok());
+            if let (Some(ref pr), Some(name)) = (&parent_real, existing.file_name()) {
+                let mut at_entry = pr.join(name);
+                for part in tail.iter().rev() {
+                    at_entry.push(part);
+                }
+                push_unique(at_entry.to_string_lossy().into_owned());
+            }
+            let Ok(target) = fs::read_link(&existing) else {
+                break;
+            };
+            let base = parent_real
+                .or_else(|| existing.parent().map(Path::to_path_buf))
+                .unwrap_or_else(|| PathBuf::from("/"));
+            let mut next = if target.is_absolute() {
+                target
+            } else {
+                base.join(target)
+            };
+            for part in tail.into_iter().rev() {
+                next.push(part);
+            }
+            let Some(normalized) = normalize_lexical(&next) else {
+                break;
+            };
+            push_unique(normalized.to_string_lossy().into_owned());
+            current = normalized;
+            continue;
+        }
+        if let Ok(real_existing) = fs::canonicalize(&existing) {
+            let mut joined = real_existing;
+            for part in tail.into_iter().rev() {
+                joined.push(part);
+            }
+            push_unique(joined.to_string_lossy().into_owned());
+        }
+        break;
+    }
+    out
 }
 
 pub const UNSAFE_WRITE_ROOTS: &[&str] = &[
@@ -974,32 +1148,67 @@ pub fn profile(home: &Path, directory: &Path, _port: u16, _registry_port: u16) -
         "(if (and (param \"CACHE_DIR\") (not (string=? (param \"CACHE_DIR\") \"\"))) (deny file-write* (subpath (string-append (param \"CACHE_DIR\") \"/_npx\"))))".to_string(),
     );
     // Defense-in-depth trailing deny: even if a misconfigured cache/temp path overlaps
-    // a sensitive location or symlinked dotfile, BoxCop state and persistence paths
-    // remain unwritable.
-    lines.push("(deny file-write*".to_string());
-    for name in WRITE_DENIED_FILES {
+    // a sensitive location or symlinked dotfile, BoxCop state, persistence paths and
+    // credential files remain unwritable (preventing both tampering and mv-to-read bypasses).
+    let mut denied_file_writes: BTreeSet<String> = BTreeSet::new();
+    let mut denied_folder_writes: BTreeSet<String> = BTreeSet::new();
+    for name in WRITE_DENIED_FILES.iter().chain(READ_DENIED_FILES.iter()) {
         for path in with_resolved(format!("{home_real}/{name}")) {
-            lines.push(format!("  (literal {})", sb_quote(&path)));
+            denied_file_writes.insert(path);
         }
     }
-    for name in WRITE_DENIED_FOLDERS {
+    for name in WRITE_DENIED_FOLDERS
+        .iter()
+        .chain(READ_DENIED_FOLDERS.iter())
+    {
         for path in with_resolved(format!("{home_real}/{name}")) {
-            lines.push(format!("  (subpath {})", sb_quote(&path)));
+            denied_folder_writes.insert(path);
         }
     }
     for folder in [dir_real, pkg_dir] {
         for path in with_resolved(folder) {
-            lines.push(format!("  (subpath {})", sb_quote(&path)));
+            denied_folder_writes.insert(path);
         }
     }
+    lines.push("(deny file-write*".to_string());
+    for path in &denied_file_writes {
+        lines.push(format!("  (literal {})", sb_quote(path)));
+    }
+    for path in &denied_folder_writes {
+        lines.push(format!("  (subpath {})", sb_quote(path)));
+    }
     lines.push(")".to_string());
-    // Credentials are unreadable. The engine supplies the other npm configuration
-    // files in use (see `npm_config_files`).
+    // Credentials are unreadable. The engine supplies invocation-time npm/Cargo
+    // configuration/credential paths and pinned writable ancestors (see `script_env_main`).
     lines.push(read_denials(&home_real));
     for index in 0..NPM_CONFIG_PARAMS {
         let param = format!("NPM_CONFIG_{index}");
         lines.push(format!(
             "(if (and (param \"{param}\") (not (string=? (param \"{param}\") \"\"))) (deny file-read* (literal (param \"{param}\"))))"
+        ));
+        lines.push(format!(
+            "(if (and (param \"{param}\") (not (string=? (param \"{param}\") \"\"))) (deny file-write* (literal (param \"{param}\"))))"
+        ));
+    }
+    for index in 0..CARGO_CRED_PARAMS {
+        let param = format!("CARGO_CRED_{index}");
+        lines.push(format!(
+            "(if (and (param \"{param}\") (not (string=? (param \"{param}\") \"\"))) (deny file-read* (literal (param \"{param}\"))))"
+        ));
+        lines.push(format!(
+            "(if (and (param \"{param}\") (not (string=? (param \"{param}\") \"\"))) (deny file-write* (literal (param \"{param}\"))))"
+        ));
+    }
+    for index in 0..CARGO_CFG_PARAMS {
+        let param = format!("CARGO_CFG_{index}");
+        lines.push(format!(
+            "(if (and (param \"{param}\") (not (string=? (param \"{param}\") \"\"))) (deny file-write* (literal (param \"{param}\"))))"
+        ));
+    }
+    for index in 0..PINNED_ANCESTOR_PARAMS {
+        let param = format!("PINNED_ANCESTOR_{index}");
+        lines.push(format!(
+            "(if (and (param \"{param}\") (not (string=? (param \"{param}\") \"\"))) (deny file-write-unlink file-write-create (literal (param \"{param}\"))))"
         ));
     }
     lines.push(String::new());

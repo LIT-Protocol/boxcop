@@ -64,12 +64,12 @@ def main():
     created = []
     def record(name, passed, **details):
         results.append(dict(check=name, status='PASS' if passed else 'FAIL', **details))
-    def fixture(relative):
+    def fixture(relative, content='BOXCOP SYNTHETIC CREDENTIAL FIXTURE\n'):
         path = Path.home() / relative
         path.parent.mkdir(parents=True, exist_ok=True)
         try:
             with path.open('x') as file:
-                file.write('BOXCOP SYNTHETIC CREDENTIAL FIXTURE\n')
+                file.write(content)
         except FileExistsError:
             results.append(dict(check='fixture ' + relative, status='SKIP', reason='Existing file left untouched'))
             return None
@@ -80,9 +80,10 @@ def main():
             paths = [fixture(p) for p in ['.ssh/id_ecdsa_sk', '.ssh/id_ed25519_sk', '.aws/credentials', '.config/gcloud/application_default_credentials.json', '.netrc', '.pypirc']]
             cache = fixture('.aws/sso/cache/boxcop-test-' + uuid.uuid4().hex + '.json')
             assert cache is not None
+            cargo_toml = '[registry]\ntoken = "BOXCOP-SYNTHETIC-CREDENTIAL-FIXTURE"\n'
             paths += [fixture(p) for p in ['.config/gh/hosts.yml', '.kube/config', '.docker/config.json',
-                                           '.cargo/credentials.toml', '.cargo/credentials', '.git-credentials',
-                                           '.ssh/boxcop-test-key-' + uuid.uuid4().hex]]
+                                           '.git-credentials', '.ssh/boxcop-test-key-' + uuid.uuid4().hex]]
+            paths += [fixture(p, cargo_toml) for p in ['.cargo/credentials.toml', '.cargo/credentials']]
             paths = [p for p in paths if p] + [cache]
             # A credential folder that is a link (as with a linked ~/.ssh) must still be indexed.
             linked_key = None

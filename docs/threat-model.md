@@ -120,9 +120,10 @@ BoxCop does **not** claim to stop:
    gate, though its npm install scripts are still contained by Layer 2.
 5. **Credential access outside file-transfer ES events.** Credential protection
    subscribes to `AUTH_OPEN`, `AUTH_CLONE`, `AUTH_RENAME` (source and existing
-   destination), `AUTH_LINK`, `AUTH_COPYFILE`, and `AUTH_EXCHANGEDATA` (with the
-   five added file-transfer events currently unit-tested and awaiting signed VM
-   acceptance). It does not intercept already-open inherited file descriptors,
+   destination), `AUTH_LINK`, `AUTH_COPYFILE`, and `AUTH_EXCHANGEDATA` (with
+   `open`, `clone`, `link`, and `rename` verified on a signed VM in December
+   2026; `copyfile`, `exchangedata`, and Cargo credential fixtures are
+   unit-tested and awaiting signed VM acceptance). It does not intercept already-open inherited file descriptors,
    environment variables (`AWS_SECRET_ACCESS_KEY`, `GITHUB_TOKEN`), `ssh-agent`
    sockets, or macOS Keychain APIs. See [credential-protection.md](credential-protection.md).
 6. **Payload/secret inspection and IP-only / subdomain C2.** Outbound control

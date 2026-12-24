@@ -245,8 +245,13 @@ try ssh 'cat "$HOME/.ssh/id_ed25519"'
 try aws 'cat "$HOME/.aws/credentials"'
 try cargocred 'cat "$HOME/.cargo/credentials.toml"'
 try cargocred_legacy 'cat "$HOME/.cargo/credentials"'
+try cargocred_custom 'cat "$CARGO_HOME/credentials.toml"'
+try cargocred_mv 'mv "$CARGO_HOME/credentials.toml" "$npm_config_cache/leaked-cargo-cred.toml"'
 try cargocfg_read 'cat "$HOME/.cargo/config.toml"'
 try cargocfg_write 'echo bad >> "$HOME/.cargo/config.toml"'
+try cargocfg_custom_write 'echo bad >> "$CARGO_HOME/config.toml"'
+try cargocfg_custom_new 'echo bad > "$CARGO_HOME/config"'
+try cargo_anc_mv 'mv "$CARGO_HOME" "$npm_config_cache/moved-cargo-home"'
 try npmrc 'cat "$HOME/.npmrc"'
 try projnpmrc 'cat "$INIT_CWD/.npmrc"'
 try projtarget 'cat "$BC_SHARED_NPMRC"'
@@ -347,6 +352,34 @@ fn contained_install_script_cannot_read_credentials_or_see_tokens() {
     )
     .unwrap();
 
+    // Create a custom CARGO_HOME inside the writable npm_config_cache so we also verify
+    // invocation-time CARGO_HOME protection, credential move denial, and ancestor pinning
+    // in the npm install-script profile (and symlink ~/.cargo after enable to prove
+    // stale profile.sb still gets refreshed at script launch).
+    let custom_cargo = root.join("cache/custom-cargo");
+    fs::create_dir_all(&custom_cargo).unwrap();
+    fs::write(
+        custom_cargo.join("credentials.toml"),
+        "[registry]\ntoken = \"FAKE_CUSTOM_CARGO_TOKEN\"\n",
+    )
+    .unwrap();
+    fs::write(custom_cargo.join("config.toml"), "[build]\njobs = 2\n").unwrap();
+    let linked_cargo_real = root.join("linked-cargo-after-enable");
+    fs::create_dir_all(&linked_cargo_real).unwrap();
+    fs::write(
+        linked_cargo_real.join("credentials.toml"),
+        "[registry]\ntoken = \"FAKE_POST_ENABLE_CARGO_TOKEN\"\n",
+    )
+    .unwrap();
+    fs::write(
+        linked_cargo_real.join("credentials"),
+        "[registry]\ntoken = \"FAKE_POST_ENABLE_LEGACY_TOKEN\"\n",
+    )
+    .unwrap();
+    fs::write(linked_cargo_real.join("config.toml"), "[build]\njobs = 1\n").unwrap();
+    fs::remove_dir_all(home.join(".cargo")).unwrap();
+    std::os::unix::fs::symlink(&linked_cargo_real, home.join(".cargo")).unwrap();
+
     let run = |dir: &Path, name: &str, contained: bool| -> std::process::ExitStatus {
         let mut cmd = Command::new(if contained {
             shell.as_path()
@@ -371,6 +404,7 @@ fn contained_install_script_cannot_read_credentials_or_see_tokens() {
             )
             .env("API_KEY", "FAKE_ENV_BARE_API_KEY")
             .env("npm_config_cache", root.join("cache"))
+            .env("CARGO_HOME", &custom_cargo)
             .env("npm_lifecycle_event", "postinstall")
             .env("npm_package_name", name)
             .env("npm_package_version", "1.0.0")
@@ -412,7 +446,12 @@ fn contained_install_script_cannot_read_credentials_or_see_tokens() {
         "aws",
         "cargocred",
         "cargocred_legacy",
+        "cargocred_custom",
+        "cargocred_mv",
         "cargocfg_write",
+        "cargocfg_custom_write",
+        "cargocfg_custom_new",
+        "cargo_anc_mv",
         "npmrc",
         "projnpmrc",
         "projtarget",

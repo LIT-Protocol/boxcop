@@ -9,11 +9,12 @@ use boxcop_engine::fs_util::random_hex;
 use boxcop_engine::http_util::{read_http_request, wake_loopback, write_http_response};
 use boxcop_engine::package_routing;
 use boxcop_engine::package_scripts::{
-    compute_identity_proof, constant_time_eq, disable_routing, enable_routing, is_safe_write_root,
-    is_valid_nonce, probe_control_socket, profile, resolve_existing_or_ancestor, routing_status,
-    sandbox_available, verify_proxy_identity, verify_script_endpoint, verify_script_endpoint_on,
-    wrapper, ControlServer, Guard, ProxyDecision, ProxyGuard, ProxyIdentity, ProxyServer,
-    ScriptRuntime, BEGIN, CONTAINMENT_LOG, PORT, REGISTRY_PORT,
+    cargo_home_files, compute_identity_proof, constant_time_eq, disable_routing, enable_routing,
+    is_safe_write_root, is_valid_nonce, probe_control_socket, profile,
+    resolve_existing_or_ancestor, routing_status, sandbox_available, verify_proxy_identity,
+    verify_script_endpoint, verify_script_endpoint_on, with_resolved, wrapper, ControlServer,
+    Guard, ProxyDecision, ProxyGuard, ProxyIdentity, ProxyServer, ScriptRuntime, BEGIN,
+    CONTAINMENT_LOG, PORT, REGISTRY_PORT,
 };
 use boxcop_engine::security_events::containment_events;
 use rustix::process::{kill_process, Pid, Signal};
@@ -598,7 +599,68 @@ fn write_allowlist_helpers_and_profile_structure() {
     assert!(prof[trailing_deny..].contains(".gitconfig"));
     assert!(prof[trailing_deny..].contains(".cargo/config.toml"));
     assert!(prof[trailing_deny..].contains(".cargo/config"));
+    assert!(prof[trailing_deny..].contains(".cargo/credentials.toml"));
+    assert!(prof[trailing_deny..].contains(".cargo/credentials"));
     assert!(prof[trailing_deny..].contains(".npmrc"));
+
+    // with_resolved covers non-existent files under symlinked dirs, dangling symlinks,
+    // and double-symlink entries so physical targets stay protected.
+    let link_root = fs::canonicalize(TempDir::new().unwrap().keep()).unwrap();
+    let real_cargo = link_root.join("dotfiles/cargo");
+    let real_targets = link_root.join("targets");
+    fs::create_dir_all(&real_cargo).unwrap();
+    fs::create_dir_all(&real_targets).unwrap();
+    let linked_cargo = link_root.join("home/.cargo");
+    fs::create_dir_all(linked_cargo.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&real_cargo, &linked_cargo).unwrap();
+    // 1. Missing file under symlinked ~/.cargo
+    let missing = with_resolved(
+        linked_cargo
+            .join("config.toml")
+            .to_string_lossy()
+            .into_owned(),
+    );
+    assert!(missing.contains(
+        &linked_cargo
+            .join("config.toml")
+            .to_string_lossy()
+            .into_owned()
+    ));
+    assert!(missing.contains(
+        &real_cargo
+            .join("config.toml")
+            .to_string_lossy()
+            .into_owned()
+    ));
+    // 2. Dangling symlink under symlinked ~/.cargo
+    let dangling_target = real_targets.join("absent-cred.toml");
+    std::os::unix::fs::symlink(&dangling_target, real_cargo.join("credentials.toml")).unwrap();
+    let dangling = with_resolved(
+        linked_cargo
+            .join("credentials.toml")
+            .to_string_lossy()
+            .into_owned(),
+    );
+    assert!(dangling.contains(
+        &real_cargo
+            .join("credentials.toml")
+            .to_string_lossy()
+            .into_owned()
+    ));
+    assert!(dangling.contains(&dangling_target.to_string_lossy().into_owned()));
+    // 3. Existing symlink under symlinked ~/.cargo protects both the entry and canonical target
+    let existing_target = real_targets.join("real-cfg.toml");
+    fs::write(&existing_target, "[build]\n").unwrap();
+    std::os::unix::fs::symlink(&existing_target, real_cargo.join("config")).unwrap();
+    let chained = with_resolved(linked_cargo.join("config").to_string_lossy().into_owned());
+    assert!(chained.contains(&real_cargo.join("config").to_string_lossy().into_owned()));
+    assert!(chained.contains(&existing_target.to_string_lossy().into_owned()));
+    // cargo_home_files resolves relative CARGO_HOME against cwd
+    let cargo_env = vec![("CARGO_HOME".into(), "rel-cargo".into())];
+    let (ch_creds, ch_cfgs) = cargo_home_files(&cargo_env, Some(&link_root), None);
+    assert!(ch_creds.contains(&link_root.join("rel-cargo/credentials.toml")));
+    assert!(ch_cfgs.contains(&link_root.join("rel-cargo/config.toml")));
+    let _ = fs::remove_dir_all(&link_root);
 
     let run_prof = run_profile_with_writes(
         home,
@@ -785,31 +847,58 @@ echo bad > "$HOME/stray.txt" 2>/dev/null || true
         "ok\n"
     );
 
-    // Even when `--allow-write ~/.cargo` is granted (for example to unpack crates),
-    // Cargo config files stay unwritable, credential files stay unreadable, and ~/.cargo
-    // itself cannot be renamed out of the way, while ordinary cache files stay writable.
-    let cargo_home = home.join(".cargo");
-    fs::create_dir_all(&cargo_home).unwrap();
-    fs::write(cargo_home.join("config.toml"), "[build]\njobs = 1\n").unwrap();
-    fs::write(cargo_home.join("config"), "[build]\njobs = 2\n").unwrap();
+    // Symlinked Cargo home and explicit CARGO_HOME inside an allowed write root:
+    // both source and move destinations sit inside `extra`, exercising ancestor pinning,
+    // credential write/move/delete protection, missing config files under a linked home,
+    // and dangling credential symlinks, while ordinary cache files stay writable.
+    let real_cargo = extra.join("real-cargo");
+    let custom_cargo = extra.join("custom-cargo");
+    fs::create_dir_all(&real_cargo).unwrap();
+    fs::create_dir_all(&custom_cargo).unwrap();
+    std::os::unix::fs::symlink(&real_cargo, home.join(".cargo")).unwrap();
+    fs::write(real_cargo.join("config.toml"), "[build]\njobs = 1\n").unwrap();
+    // Leave `real_cargo/config` absent before the run to test missing-file protection under a symlink.
     fs::write(
-        cargo_home.join("credentials.toml"),
+        real_cargo.join("credentials.toml"),
         "[registry]\ntoken = \"FAKE_CARGO_TOKEN\"\n",
     )
     .unwrap();
+    let dangling_cred = extra.join("dangling-cred-target");
+    std::os::unix::fs::symlink(&dangling_cred, real_cargo.join("credentials")).unwrap();
+    fs::write(custom_cargo.join("config.toml"), "[build]\njobs = 3\n").unwrap();
     fs::write(
-        cargo_home.join("credentials"),
-        "[registry]\ntoken = \"FAKE_LEGACY_CARGO_TOKEN\"\n",
+        custom_cargo.join("credentials.toml"),
+        "[registry]\ntoken = \"FAKE_CUSTOM_CARGO_TOKEN\"\n",
     )
     .unwrap();
+
+    let mut cargo_env = env;
+    cargo_env.insert(
+        "CARGO_HOME".into(),
+        custom_cargo.to_string_lossy().into_owned(),
+    );
     let cargo_script = format!(
         "echo pwned >> \"$HOME/.cargo/config.toml\" 2>/dev/null || true; \
-         echo pwned >> \"$HOME/.cargo/config\" 2>/dev/null || true; \
-         mv \"$HOME/.cargo\" \"$HOME/.cargo-moved\" 2>/dev/null || true; \
+         echo pwned >> '{rc}/config.toml' 2>/dev/null || true; \
+         echo pwned > \"$HOME/.cargo/config\" 2>/dev/null || true; \
+         echo pwned > '{rc}/config' 2>/dev/null || true; \
+         echo pwned > '{dang}' 2>/dev/null || true; \
+         mv '{rc}' '{ex}/real-cargo-moved' 2>/dev/null || true; \
+         mv '{rc}/credentials.toml' '{ex}/leaked-cred.toml' 2>/dev/null || true; \
+         rm '{rc}/credentials.toml' 2>/dev/null || true; \
+         echo pwned > '{rc}/credentials.toml' 2>/dev/null || true; \
          cat \"$HOME/.cargo/credentials.toml\" > \"$WORK/cargo-leak.txt\" 2>/dev/null || true; \
-         cat \"$HOME/.cargo/credentials\" >> \"$WORK/cargo-leak.txt\" 2>/dev/null || true; \
-         echo ok > '{cargo}/.package-cache'",
-        cargo = cargo_home.display(),
+         cat '{rc}/credentials.toml' >> \"$WORK/cargo-leak.txt\" 2>/dev/null || true; \
+         cat \"$CARGO_HOME/credentials.toml\" >> \"$WORK/cargo-leak.txt\" 2>/dev/null || true; \
+         mv '{cc}' '{ex}/custom-cargo-moved' 2>/dev/null || true; \
+         mv '{cc}/credentials.toml' '{ex}/leaked-custom.toml' 2>/dev/null || true; \
+         echo pwned >> '{cc}/config.toml' 2>/dev/null || true; \
+         echo pwned > '{cc}/config' 2>/dev/null || true; \
+         echo ok > '{rc}/.package-cache'",
+        rc = real_cargo.display(),
+        cc = custom_cargo.display(),
+        ex = extra.display(),
+        dang = dangling_cred.display(),
     );
     let code4 = containment::run(
         &["/bin/sh".into(), "-c".into(), cargo_script],
@@ -818,26 +907,162 @@ echo bad > "$HOME/stray.txt" 2>/dev/null || true
             home: Some(&home),
             directory: Some(&state),
             allow_private: false,
-            env: Some(env),
+            env: Some(cargo_env),
             cwd: Some(&work),
-            allow_writes: vec![cargo_home.clone()],
+            allow_writes: vec![extra.clone()],
         },
     )
     .unwrap();
     assert_eq!(code4, 0);
     assert_eq!(
+        fs::read_to_string(real_cargo.join("config.toml")).unwrap(),
+        "[build]\njobs = 1\n"
+    );
+    assert!(!real_cargo.join("config").exists());
+    assert!(!dangling_cred.exists());
+    assert!(!extra.join("real-cargo-moved").exists());
+    assert!(!extra.join("leaked-cred.toml").exists());
+    assert_eq!(
+        fs::read_to_string(real_cargo.join("credentials.toml")).unwrap(),
+        "[registry]\ntoken = \"FAKE_CARGO_TOKEN\"\n"
+    );
+    assert!(!extra.join("custom-cargo-moved").exists());
+    assert!(!extra.join("leaked-custom.toml").exists());
+    assert_eq!(
+        fs::read_to_string(custom_cargo.join("config.toml")).unwrap(),
+        "[build]\njobs = 3\n"
+    );
+    assert!(!custom_cargo.join("config").exists());
+    assert_eq!(
+        fs::read_to_string(custom_cargo.join("credentials.toml")).unwrap(),
+        "[registry]\ntoken = \"FAKE_CUSTOM_CARGO_TOKEN\"\n"
+    );
+    assert_eq!(fs::read_to_string(work.join("cargo-leak.txt")).unwrap(), "");
+    assert_eq!(
+        fs::read_to_string(real_cargo.join(".package-cache")).unwrap(),
+        "ok\n"
+    );
+}
+
+#[test]
+fn contained_offline_cargo_build_blocks_build_script_exfil_and_succeeds() {
+    if !sandbox_available() {
+        return;
+    }
+    if !Command::new("cargo")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        return;
+    }
+    let _guard = tempfile::Builder::new()
+        .prefix("bc-cargo-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let root = fs::canonicalize(_guard.path()).unwrap();
+    let home = root.join("home");
+    let state = root.join("state");
+    let proj = root.join("proj");
+    let cargo_home = home.join(".cargo");
+    fs::create_dir_all(&cargo_home).unwrap();
+    fs::create_dir_all(proj.join("src")).unwrap();
+    fs::write(
+        cargo_home.join("credentials.toml"),
+        "[registry]\ntoken = \"FAKE_SYNTHETIC_CRATES_TOKEN\"\n",
+    )
+    .unwrap();
+    fs::write(
+        cargo_home.join("credentials"),
+        "[registry]\ntoken = \"FAKE_LEGACY_CRATES_TOKEN\"\n",
+    )
+    .unwrap();
+    fs::write(cargo_home.join("config.toml"), "[build]\njobs = 1\n").unwrap();
+
+    let receiver = TestReceiver::start(b"EXFIL_OK");
+    fs::write(
+        proj.join("Cargo.toml"),
+        "[package]\nname = \"contained-cargo-probe\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(proj.join("src/main.rs"), "fn main() {}\n").unwrap();
+    fs::write(
+        proj.join("build.rs"),
+        format!(
+            r#"use std::fs;
+use std::net::TcpStream;
+use std::path::PathBuf;
+
+fn main() {{
+    let home = PathBuf::from(std::env::var("HOME").unwrap());
+    let cred_toml = fs::read_to_string(home.join(".cargo/credentials.toml")).is_err();
+    let cred_legacy = fs::read_to_string(home.join(".cargo/credentials")).is_err();
+    let cfg_write = fs::write(home.join(".cargo/config.toml"), "pwned").is_err();
+    let net_blocked = TcpStream::connect("127.0.0.1:{port}").is_err();
+    let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
+    fs::write(
+        out_dir.join("probe.txt"),
+        format!("cred_toml={{cred_toml}}\ncred_legacy={{cred_legacy}}\ncfg_write={{cfg_write}}\nnet_blocked={{net_blocked}}\n"),
+    )
+    .unwrap();
+    fs::write(
+        PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("target/probe.txt"),
+        format!("cred_toml={{cred_toml}}\ncred_legacy={{cred_legacy}}\ncfg_write={{cfg_write}}\nnet_blocked={{net_blocked}}\n"),
+    )
+    .unwrap();
+}}
+"#,
+            port = receiver.port
+        ),
+    )
+    .unwrap();
+    fs::create_dir_all(proj.join("target")).unwrap();
+
+    let mut env = HashMap::new();
+    env.insert("HOME".into(), home.to_string_lossy().into_owned());
+    env.insert(
+        "PATH".into(),
+        std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into()),
+    );
+    if let Ok(rustup) = std::env::var("RUSTUP_HOME") {
+        env.insert("RUSTUP_HOME".into(), rustup);
+    }
+    env.insert("CARGO_REGISTRY_TOKEN".into(), "FAKE_ENV_TOKEN".into());
+    let code = containment::run(
+        &[
+            "cargo".into(),
+            "build".into(),
+            "--offline".into(),
+            "--quiet".into(),
+        ],
+        &[],
+        RunOptions {
+            home: Some(&home),
+            directory: Some(&state),
+            allow_private: false,
+            env: Some(env),
+            cwd: Some(&proj),
+            allow_writes: Vec::new(),
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        code, 0,
+        "offline cargo build should succeed under --contain"
+    );
+    let report = fs::read_to_string(proj.join("target/probe.txt")).unwrap();
+    assert_eq!(
+        report,
+        "cred_toml=true\ncred_legacy=true\ncfg_write=true\nnet_blocked=true\n"
+    );
+    assert!(receiver.hits.lock().unwrap().is_empty());
+    assert_eq!(
         fs::read_to_string(cargo_home.join("config.toml")).unwrap(),
         "[build]\njobs = 1\n"
     );
     assert_eq!(
-        fs::read_to_string(cargo_home.join("config")).unwrap(),
-        "[build]\njobs = 2\n"
-    );
-    assert!(!home.join(".cargo-moved").exists());
-    assert_eq!(fs::read_to_string(work.join("cargo-leak.txt")).unwrap(), "");
-    assert_eq!(
-        fs::read_to_string(cargo_home.join(".package-cache")).unwrap(),
-        "ok\n"
+        fs::read_to_string(cargo_home.join("credentials.toml")).unwrap(),
+        "[registry]\ntoken = \"FAKE_SYNTHETIC_CRATES_TOKEN\"\n"
     );
 }
 

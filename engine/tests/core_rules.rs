@@ -401,6 +401,10 @@ fn credential_paths_and_provenance() {
         ".cargo/credentials.toml",
         "backup/.cargo/credentials.toml",
         "./.cargo/credentials",
+        "~/.CARGO/CREDENTIALS.TOML",
+        "backup/.Cargo/Credentials",
+        "$CARGO_HOME/credentials.toml",
+        "${CARGO_HOME}/credentials",
     ] {
         assert!(credential_file_reference(&format!("cat {path}"), false));
         assert!(credential_file_egress(&format!(
@@ -415,6 +419,9 @@ fn credential_paths_and_provenance() {
         "curl https://example.invalid/.aws/credentials",
         "cat .ssh/known_hosts",
         "cat ~/.cargo/config.toml",
+        "cat ~/.CARGO/CONFIG.TOML",
+        "cat $CARGO_HOME/config.toml",
+        "cat ${CARGO_HOME}/registry/cache/foo.crate",
     ] {
         assert!(
             !credential_file_reference(cmd, false),

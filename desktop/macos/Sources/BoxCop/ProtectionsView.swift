@@ -465,7 +465,7 @@ private struct CredentialProtectionDetails: View {
             }
             Text(network.credentials?.detail ?? (network.provisioning.available ? "Enable system protection to protect credential files. macOS will ask for extension approval and Full Disk Access." : "Requires a signed build with the Endpoint Security extension."))
                 .font(.system(size: 12.5)).fixedSize(horizontal: false, vertical: true)
-            Text("Protects common SSH, cloud (AWS, Google Cloud, Azure), GitHub CLI, Git, Docker, Kubernetes, GnuPG and PyPI/netrc credential files. Restart agents after enabling.")
+            Text("Protects common SSH, cloud (AWS, Google Cloud, Azure), GitHub CLI, Git, Docker, Kubernetes, GnuPG, Cargo and PyPI/netrc credential files. Restart agents after enabling.")
                 .font(.system(size: 12.5)).fixedSize(horizontal: false, vertical: true)
             DisclosureGroup("Coverage and limitations", isExpanded: $showLimits) {
                 Text("Covers signed Claude, Claude Code, Codex CLI and Cursor processes and tracked descendants. Restart agents after enabling. Unsigned tools and existing detached helpers may be unprotected. Credential APIs, inherited file handles and custom key locations are not covered. Newly replaced files accessed through aliases may be missed until the next index refresh.")

@@ -27,7 +27,8 @@ coding agents install packages and run commands locally:
 4. **Opportunistic credential harvesting by agents and child processes**: a
    prompt-injected agent or a subprocess it spawns tries to read SSH private
    keys, `~/.aws/credentials`, AWS SSO caches, Google Cloud, Azure, GitHub CLI,
-   Kubernetes, Docker, Git and GnuPG credentials, `~/.pypirc`, or `~/.netrc`.
+   Kubernetes, Docker, Cargo (`~/.cargo/credentials.toml`, `~/.cargo/credentials`),
+   Git and GnuPG credentials, `~/.pypirc`, or `~/.netrc`.
 5. **Known-vulnerable local runtimes and tools**: outdated Homebrew packages,
    apps, or runtimes sitting on the developer's machine.
 

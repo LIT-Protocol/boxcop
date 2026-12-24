@@ -44,6 +44,7 @@ final class CredentialFileIndexTests: XCTestCase {
         let expected: [String: String] = [
             ".ssh/work_github": "SSH private key", ".ssh/id_ed25519": "SSH private key",
             ".git-credentials": "Git credentials", ".docker/config.json": "Docker registry credentials",
+            ".cargo/credentials.toml": "Cargo registry credentials", ".cargo/credentials": "Cargo registry credentials",
             ".config/gh/hosts.yml": "GitHub CLI token", ".kube/config": "Kubernetes credentials",
             ".gnupg/private-keys-v1.d/ABCDEF.key": "GnuPG private key",
             ".config/gcloud/legacy_credentials/a@example.com/adc.json": "Google Cloud credentials",
@@ -52,11 +53,13 @@ final class CredentialFileIndexTests: XCTestCase {
         var urls: [String: URL] = [:]
         for relative in expected.keys { urls[relative] = try write(root, relative) }
         let ignored = try [".npmrc", ".ssh/id_ed25519.pub", ".ssh/known_hosts", ".ssh/config", ".gnupg/pubring.kbx",
-                           ".docker/daemon.json"].map { try write(root, $0) }
-        let index = CredentialFileIndex.load(homes: [root.path])
+                           ".docker/daemon.json", ".cargo/config.toml"].map { try write(root, $0) }
+        let snapshot = CredentialFileIndex.loadSnapshot(homes: [root.path])
+        let index = snapshot.files
         for (relative, category) in expected { XCTAssertEqual(index[identity(urls[relative]!)], category, relative) }
         for url in ignored { XCTAssertNil(index[identity(url)], url.path) }
         XCTAssertEqual(index.count, expected.count)
+        XCTAssertEqual(snapshot.directories[identity(root.appendingPathComponent(".cargo"))], "Cargo credential folder")
     }
 
     func testSymlinkedCredentialFolderIsStillIndexed() throws {

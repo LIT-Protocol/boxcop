@@ -67,7 +67,7 @@ Protected defaults across discovered account homes:
 - Google Cloud: `.config/gcloud/application_default_credentials.json`,
   `credentials.db`, `access_tokens.db` and everything under `legacy_credentials/`.
 - Azure CLI token caches under `.azure/`.
-- `.config/gh/hosts.yml`, `.kube/config`, `.docker/config.json`, `.git-credentials`.
+- `.config/gh/hosts.yml`, `.kube/config`, `.docker/config.json`, `.cargo/credentials.toml`, `.cargo/credentials`, `.git-credentials`.
 - `.gnupg/secring.gpg` and everything under `.gnupg/private-keys-v1.d/`.
 - Home-level `.pypirc`, `.netrc`.
 
@@ -80,8 +80,10 @@ turn off BoxCop's registry routing and install-script containment for agent-run
 npm. Registry tokens in it are kept from install scripts by containment instead
 (see [install-script-protection.md](install-script-protection.md)). With
 protection on, an agent cannot read the credential files of `gh`, `docker`,
-`kubectl`, `az` or `gcloud`, so those tools fail for it unless you allow the
-block. A tool that keeps its token in the Keychain or takes it from the
+`kubectl`, `az`, `gcloud` or `cargo` publish/login tokens, so those
+authenticated commands fail for it unless you allow the block (normal public
+`cargo check`, `cargo build` and `cargo test` do not open Cargo's credentials
+file and continue to work). A tool that keeps its token in the Keychain or takes it from the
 environment (`gh` does both by default on macOS) is not affected: neither is
 covered here.
 
@@ -94,7 +96,7 @@ against Apple's `EndpointSecurity/ESTypes.h`):
 | Event | First macOS | Response API | Checked operands | Why / destination semantics |
 | --- | --- | --- | --- | --- |
 | `AUTH_OPEN` | 10.15 | `es_respond_flags_result` | `file` (only when `FREAD` is set) | Blocks read opens of protected files and indexed file aliases. Does **not** block ancestor directories (so listing `~/.ssh` or `~/.config` continues to work) or write-only opens. |
-| `AUTH_CLONE` | 10.15.1 | `es_respond_auth_result` | `source` | `clonefile(2)` copies `source` into a new inode at `target_dir`/`target_name` (failing with `EEXIST` if it exists). Also checks protected ancestor directories (`.aws`, `.aws/sso`, `.aws/sso/cache`, `.ssh`, `.config`, `.config/gcloud`, plus `home` and its parent components such as `/Users` and `/`, reported under folder-specific labels such as `AWS credential folder` or `credential parent folder`) so cloning a directory cannot mint unindexed copies. Destination is not read. |
+| `AUTH_CLONE` | 10.15.1 | `es_respond_auth_result` | `source` | `clonefile(2)` copies `source` into a new inode at `target_dir`/`target_name` (failing with `EEXIST` if it exists). Also checks protected ancestor directories (`.aws`, `.aws/sso`, `.aws/sso/cache`, `.ssh`, `.config`, `.config/gcloud`, `.docker`, `.cargo`, `.kube`, `.azure`, `.gnupg`, plus `home` and its parent components such as `/Users` and `/`, reported under folder-specific labels such as `AWS credential folder` or `credential parent folder`) so cloning a directory cannot mint unindexed copies. Destination is not read. |
 | `AUTH_RENAME` | 10.15 | `es_respond_auth_result` | `source`, plus `destination.existing_file` when `destination_type == ES_DESTINATION_TYPE_EXISTING_FILE` | Blocks moving a protected file or ancestor directory out of its protected path. Also checks `existing_file` because `es_event_rename_t` does not expose `renameatx_np` flags (such as `RENAME_SWAP`, which swaps `existing_file` into `source`). `ES_DESTINATION_TYPE_NEW_PATH` is not read; unknown `destination_type` values fail open and record `degraded` (unless `source` is already denied). |
 | `AUTH_LINK` | 10.15 | `es_respond_auth_result` | `source` | Blocks creating a new hard link pointing to a protected file (or indexed alias) at an unprotected path. `target_dir`/`target_filename` is a new entry and is not read. |
 | `AUTH_COPYFILE` | 12.0 | `es_respond_auth_result` | `source` | Covers the kernel `copyfile` syscall (distinct from `copyfile(3)` in userspace, which issues `clonefile`/`open` events). `target_file` (nullable) is overwritten rather than read or swapped, so only `source` is checked under this read-protection policy. |
@@ -105,7 +107,8 @@ Existing hard links and symlink aliases to indexed credentials match by device
 and inode; for whole-entry operations (`AUTH_CLONE`, `AUTH_RENAME`, `AUTH_LINK`,
 `AUTH_COPYFILE`, `AUTH_EXCHANGEDATA`), a separate directory-identity index covers
 existing protected subdirectories (`.aws`, `.aws/sso`, `.aws/sso/cache`, `.ssh`,
-`.config`, `.config/gcloud`) so case aliases or resolved directory symlinks cannot
+`.config`, `.config/gcloud`, `.config/gh`, `.azure`, `.kube`, `.docker`, `.cargo`,
+`.gnupg`, `.gnupg/private-keys-v1.d`) so case aliases or resolved directory symlinks cannot
 be moved or cloned while `AUTH_OPEN` on those directories remains allowed. The
 index refreshes during status polling, outside the ES callback. Non-agent
 processes (and write-only `AUTH_OPEN` events) return immediately on a zero-lock

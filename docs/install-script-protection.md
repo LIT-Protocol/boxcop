@@ -48,7 +48,8 @@ interception, so it also works in a limited-development build.
    **Credentials and tokens.** The same profile denies reads of `~/.ssh`,
    `~/.aws`, `~/.gnupg`, `~/.config/gcloud`, `~/.azure`, `~/.kube`,
    `~/.config/gh`, `~/Library/Keychains`, `~/.netrc`, `~/.git-credentials`,
-   `~/.pypirc`, `~/.docker/config.json` and `~/.npmrc`, and the other npm
+   `~/.pypirc`, `~/.docker/config.json`, `~/.cargo/credentials.toml`,
+   `~/.cargo/credentials` and `~/.npmrc`, and the other npm
    configuration files in use: the installing project's `.npmrc`, a user or
    global configuration named by `npm_config_userconfig` or
    `npm_config_globalconfig` (in any letter case, as npm reads them) and
@@ -126,7 +127,7 @@ interception, so it also works in a limited-development build.
    protocol and lifecycle details.
 
 As defense in depth, a trailing `(deny file-write* ...)` block also denies writes
-to `~/.npmrc`, `~/.gitconfig`, shell startup files, `~/.ssh`, coding-agent
+to `~/.npmrc`, `~/.gitconfig`, `~/.cargo/config.toml`, `~/.cargo/config`, shell startup files, `~/.ssh`, coding-agent
 configuration folders, `~/Library/LaunchAgents`, and BoxCop's own
 `script-protection` and `package-protection` folders (including resolved symlink
 targets), so even an overlapping or misconfigured cache path cannot modify them.
@@ -260,6 +261,7 @@ ENGINE=/Applications/BoxCop.app/Contents/Resources/engine/boxcop-engine
 $ENGINE --contain --allow-host registry.npmjs.org -- npm ci
 $ENGINE --contain --allow-write /path/to/output -- ./build.sh
 $ENGINE --contain -- ./downloaded-script.sh        # no network at all
+$ENGINE --contain -- cargo build --offline         # contain build.rs & proc-macros (add --allow-write "$HOME/.cargo" if crates still need unpacking)
 ```
 
 The command and everything it starts can reach only the hosts named with
@@ -274,11 +276,15 @@ isolated per-run `TMPDIR`/`TMP`/`TEMP` subdirectory (separate from the generated
 `profile.sb`),
 any extra directories passed via repeatable `--allow-write DIR` (absolute,
 no `..`, and not a broad system/temp/home root), and standard `/dev/*` devices.
-A trailing deny keeps shell startup files, npm and git configuration,
+A trailing deny keeps shell startup files, npm, git and Cargo configuration
+(`~/.cargo/config.toml`, `~/.cargo/config`),
 LaunchAgents, `~/.ssh`, coding-agent configuration folders, and BoxCop's own
-state folders unwritable even if an allowed directory overlaps them. Reads are
+state folders unwritable even if an allowed directory overlaps them (including
+when `--allow-write "$HOME/.cargo"` is passed for unpacking crates). Reads are
 denied to the usual credential locations: `~/.ssh`, `~/.aws`, `~/.gnupg`, cloud
-CLI folders, `~/.netrc` and the Keychains folder. The command's exit code is
+CLI folders, `~/.cargo/credentials.toml`, `~/.cargo/credentials`,
+`~/.docker/config.json`, `~/.pypirc`, `~/.git-credentials`, `~/.netrc` and the
+Keychains folder. The command's exit code is
 passed through, and refused connections appear in Events.
 
 If the sandbox cannot be started, the command is not run. The same limits apply

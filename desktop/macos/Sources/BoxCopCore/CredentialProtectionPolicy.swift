@@ -29,6 +29,8 @@ public struct CredentialProtectionPolicy {
         ".config/gh/hosts.yml": "GitHub CLI token",
         ".kube/config": "Kubernetes credentials",
         ".docker/config.json": "Docker registry credentials",
+        ".cargo/credentials.toml": "Cargo registry credentials",
+        ".cargo/credentials": "Cargo registry credentials",
         ".git-credentials": "Git credentials",
         ".gnupg/secring.gpg": "GnuPG private key",
         ".pypirc": "Registry or service credentials",
@@ -75,6 +77,7 @@ public struct CredentialProtectionPolicy {
         (".azure", "Azure CLI credential folder"),
         (".kube", "Kubernetes credential folder"),
         (".docker", "Docker credential folder"),
+        (".cargo", "Cargo credential folder"),
         (".gnupg", "GnuPG folder"),
         (".gnupg/private-keys-v1.d", "GnuPG private key folder"),
     ]

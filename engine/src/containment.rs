@@ -34,6 +34,8 @@ pub const WRITE_DENIED_FILES: &[&str] = &[
     ".yarnrc",
     ".yarnrc.yml",
     ".gitconfig",
+    ".cargo/config.toml",
+    ".cargo/config",
     ".zshenv",
     ".zshrc",
     ".zprofile",
@@ -67,6 +69,8 @@ pub const READ_DENIED_FILES: &[&str] = &[
     ".git-credentials",
     ".pypirc",
     ".docker/config.json",
+    ".cargo/credentials.toml",
+    ".cargo/credentials",
 ];
 
 pub const READ_DENIED_FOLDERS: &[&str] = &[

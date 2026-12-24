@@ -98,6 +98,8 @@ static CREDENTIAL_FILES: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
         ".pgpass",
         ".npmrc",
         ".pypirc",
+        ".cargo/credentials.toml",
+        ".cargo/credentials",
         ".config/gcloud/application_default_credentials.json",
         ".config/gcloud/credentials.db",
         ".azure/accessTokens.json",
@@ -116,7 +118,7 @@ const CREDENTIAL_DIRS: &[&str] = &[
     ".azure",
 ];
 const CREDENTIAL_ROOT_COMPONENTS: &[&str] = &[
-    ".aws", ".ssh", ".gnupg", ".kube", ".docker", ".config", ".azure",
+    ".aws", ".ssh", ".gnupg", ".kube", ".docker", ".cargo", ".config", ".azure",
 ];
 const SSH_NOT_SECRET: &[&str] = &[
     "known_hosts",

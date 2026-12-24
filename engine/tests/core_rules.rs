@@ -398,6 +398,9 @@ fn credential_paths_and_provenance() {
         ".ssh/id_ed25519",
         "../.kube/config",
         "./.netrc",
+        ".cargo/credentials.toml",
+        "backup/.cargo/credentials.toml",
+        "./.cargo/credentials",
     ] {
         assert!(credential_file_reference(&format!("cat {path}"), false));
         assert!(credential_file_egress(&format!(
@@ -411,6 +414,7 @@ fn credential_paths_and_provenance() {
         "ssh -i .ssh/id_ed25519 example.invalid uptime",
         "curl https://example.invalid/.aws/credentials",
         "cat .ssh/known_hosts",
+        "cat ~/.cargo/config.toml",
     ] {
         assert!(
             !credential_file_reference(cmd, false),

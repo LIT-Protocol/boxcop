@@ -359,6 +359,10 @@ fn containment_profile_host_parsing_and_real_sandbox_effects() {
     for path in [
         "/Users/example/.zshrc",
         "/Users/example/.gitconfig",
+        "/Users/example/.cargo/config.toml",
+        "/Users/example/.cargo/config",
+        "/Users/example/.cargo/credentials.toml",
+        "/Users/example/.cargo/credentials",
         "/Users/example/.npmrc",
         "/Users/example/.claude",
         "/Users/example/.ssh",
@@ -592,6 +596,8 @@ fn write_allowlist_helpers_and_profile_structure() {
     let trailing_deny = prof.rfind("\n(deny file-write*\n").expect("trailing deny");
     assert!(trailing_deny > deny_all_pos);
     assert!(prof[trailing_deny..].contains(".gitconfig"));
+    assert!(prof[trailing_deny..].contains(".cargo/config.toml"));
+    assert!(prof[trailing_deny..].contains(".cargo/config"));
     assert!(prof[trailing_deny..].contains(".npmrc"));
 
     let run_prof = run_profile_with_writes(
@@ -758,7 +764,7 @@ echo bad > "$HOME/stray.txt" 2>/dev/null || true
             home: Some(&home),
             directory: Some(&state),
             allow_private: false,
-            env: Some(env),
+            env: Some(env.clone()),
             cwd: Some(&work),
             allow_writes: vec![extra.clone()],
         },
@@ -776,6 +782,61 @@ echo bad > "$HOME/stray.txt" 2>/dev/null || true
     );
     assert_eq!(
         fs::read_to_string(dotfiles_sub.join("unrelated.txt")).unwrap(),
+        "ok\n"
+    );
+
+    // Even when `--allow-write ~/.cargo` is granted (for example to unpack crates),
+    // Cargo config files stay unwritable, credential files stay unreadable, and ~/.cargo
+    // itself cannot be renamed out of the way, while ordinary cache files stay writable.
+    let cargo_home = home.join(".cargo");
+    fs::create_dir_all(&cargo_home).unwrap();
+    fs::write(cargo_home.join("config.toml"), "[build]\njobs = 1\n").unwrap();
+    fs::write(cargo_home.join("config"), "[build]\njobs = 2\n").unwrap();
+    fs::write(
+        cargo_home.join("credentials.toml"),
+        "[registry]\ntoken = \"FAKE_CARGO_TOKEN\"\n",
+    )
+    .unwrap();
+    fs::write(
+        cargo_home.join("credentials"),
+        "[registry]\ntoken = \"FAKE_LEGACY_CARGO_TOKEN\"\n",
+    )
+    .unwrap();
+    let cargo_script = format!(
+        "echo pwned >> \"$HOME/.cargo/config.toml\" 2>/dev/null || true; \
+         echo pwned >> \"$HOME/.cargo/config\" 2>/dev/null || true; \
+         mv \"$HOME/.cargo\" \"$HOME/.cargo-moved\" 2>/dev/null || true; \
+         cat \"$HOME/.cargo/credentials.toml\" > \"$WORK/cargo-leak.txt\" 2>/dev/null || true; \
+         cat \"$HOME/.cargo/credentials\" >> \"$WORK/cargo-leak.txt\" 2>/dev/null || true; \
+         echo ok > '{cargo}/.package-cache'",
+        cargo = cargo_home.display(),
+    );
+    let code4 = containment::run(
+        &["/bin/sh".into(), "-c".into(), cargo_script],
+        &[],
+        RunOptions {
+            home: Some(&home),
+            directory: Some(&state),
+            allow_private: false,
+            env: Some(env),
+            cwd: Some(&work),
+            allow_writes: vec![cargo_home.clone()],
+        },
+    )
+    .unwrap();
+    assert_eq!(code4, 0);
+    assert_eq!(
+        fs::read_to_string(cargo_home.join("config.toml")).unwrap(),
+        "[build]\njobs = 1\n"
+    );
+    assert_eq!(
+        fs::read_to_string(cargo_home.join("config")).unwrap(),
+        "[build]\njobs = 2\n"
+    );
+    assert!(!home.join(".cargo-moved").exists());
+    assert_eq!(fs::read_to_string(work.join("cargo-leak.txt")).unwrap(), "");
+    assert_eq!(
+        fs::read_to_string(cargo_home.join(".package-cache")).unwrap(),
         "ok\n"
     );
 }

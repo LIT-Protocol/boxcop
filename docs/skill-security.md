@@ -23,13 +23,15 @@ Choose up to 32 project roots. Selecting a parent folder does not search all
 the projects underneath it. A skill is a direct child directory containing a
 regular `SKILL.md`. BoxCop reads the bundle recursively, including scripts and
 nested helpers in `node_modules`. Normal same-name links from an agent to
-the shared `.agents/skills` copy are counted once. BoxCop does not traverse
-symlinks to discover more files.
+the shared `.agents/skills` copy are counted once. A relative link such as
+an npm command in `.bin` is covered when its target was checked separately
+inside the skill. BoxCop never follows links to discover more files.
 
 Checks run at startup, on enable or resume, after macOS reports folder changes
-and roughly every five minutes while the app runs. Events can arrive late or be
-lost. **Health → Check skills** runs a local check immediately. Pausing, quitting
-or turning the layer off stops monitoring and feed checks.
+and roughly every five minutes while the app runs. BoxCop groups repeated file
+events within five seconds and checks again after the last change. Events can
+arrive late or be lost. **Health → Check skills** requests a local check.
+Pausing, quitting or turning the layer off stops monitoring and feed checks.
 
 ## Decisions and recovery
 
@@ -45,17 +47,29 @@ or turning the layer off stops monitoring and feed checks.
   patterns. These appear quietly in Health and Events. Inspect the folder in
   Finder, choose **Quarantine**, or **Mark reviewed** to dismiss the reminder
   for that installation and rule. Changed content, a new rule or a confirmed
-  match can bring it back. **Reviewed skills → Review again** undoes dismissal.
+  match can bring it back. **Mark all as reviewed** dismisses all current
+  suggestions with verifiable file lists. It cannot hide confirmed matches.
+  **Reviewed skills → Review again** undoes dismissal.
 - **Quarantined** items stay in Health across launches, even with protection
   off. **Restore** checks the original location, receipt and inspected contents
   and refuses to replace an existing file or directory. Select the original
-  project again if needed. Turn off protection before restoring a confirmed
-  match. It may be quarantined again on resume. Keep unknown files isolated.
+  project again if needed. Restore consults the current list, even if the
+  original finding was only a suggestion. Restoring a current confirmed match
+  requires turning protection off and accepting a warning. Resuming checks
+  can quarantine it again.
+
+If files changed or BoxCop could not enumerate the whole folder, automatic
+restore is unavailable. **Show in Finder** selects that exact folder in
+quarantine for inspection or recovery of individual files. Keep unknown files
+isolated. Ordinary Finder changes to `.DS_Store` do not undo review or prevent
+restore. BoxCop still checks that file against the malware list.
 
 An atomic move takes the skill out of its original folder, including any local
 edits inside it. Shared links may be dangling until restore. Lockfiles are left
-alone. Projects on a different filesystem from the quarantine folder cannot use
-the move. Quarantine does not sandbox the stored bytes or revoke access for
+alone. If macOS requires it, BoxCop temporarily adds owner write permission to
+a read-only skill directory you own and resets its mode after the move attempt.
+Projects on a different filesystem from the quarantine folder cannot use
+this move. Quarantine does not sandbox the stored bytes or revoke access for
 processes running as the same user. Review quarantined items before deleting
 BoxCop's data.
 
@@ -63,8 +77,10 @@ BoxCop's data.
 
 The [skills CLI](https://github.com/vercel-labs/skills/blob/main/docs/commands.md)
 can record origins in `~/.agents/.skill-lock.json` and project `skills-lock.json`.
-BoxCop compares `source` and `sourceUrl` for an installed directory name with
-exact hostnames and GitHub owner/repository pairs. A lockfile may be stale or
+BoxCop compares `source` and `sourceUrl` with exact hostnames and GitHub
+owner/repository pairs. It compares display names such as `React Tips` with
+installed names such as `react-tips`. When a listed source has no matching
+folder, Health identifies the lockfile for review. A lockfile may be stale or
 forged. It cannot choose inspection paths, trigger an automatic move, supply
 a trusted digest or cause a network lookup. A name or a suffix such as `-kit`
 alone has no effect.
@@ -96,8 +112,16 @@ Review changes to the list in a PR. Use full file hashes only for confirmed
 malicious files, keep exact source hints separate, bump `revision` whenever
 the contents change and update the indicator tests. The existing package
 publisher signs `skills.json` with a distinct message prefix and the channel's
-Ed25519 key. It uses the promoted package snapshot's timestamp. Publishing a
-new timestamp does not imply a new investigation or new indicators.
+Ed25519 key. Each successful publisher run signs new revisions immediately
+and renews an unchanged list after six hours, even while a package candidate
+awaits approval. The feed health check alerts after twelve hours without a
+fresh list. Renewal does not imply new research. Adding indicators still
+requires review. Clients reject unknown fields, so incompatible formats need
+a new filename and signature context.
+
+While enabled, BoxCop fetches the full list on startup, enable, resume and
+roughly every 15 minutes. New rules trigger a local recheck. This works
+independently of Install gate.
 
 The app verifies the download and cached copy against the bundled public key.
 It rejects invalid signatures, inconsistent or decreasing revisions, older
@@ -112,10 +136,17 @@ to `policy.json` to support updates.
 The installed-skill check allows up to 512 skills, 4,096 root entries and
 128 MiB of inspected files per pass. Each skill is limited to 2,048 entries,
 16 levels of nested directories and 16 MiB, with at most 4 MiB per file.
-Binary data and files over 256 KiB receive hash checks only. Lockfiles are
-limited to 2 MiB. Access errors, unexpected links, hard-linked files, special
-files and exceeded bounds can leave coverage incomplete. Check Health for
-up to eight affected locations. A missing skill folder is normal. If the
+Binary data and files over 256 KiB receive hash checks only. A pass spends
+up to about four seconds on uncached text rules, saves progress and continues
+hashing within the byte limits. Prose rules apply to instruction files.
+The packed-code check also covers text in dependencies. Lockfiles are limited
+to 2 MiB.
+
+Health quietly lists up to eight affected locations when missing projects,
+unsupported links, hard-linked or special files, or scan limits leave gaps.
+Very large installations can repeatedly exhaust the budget before later
+folders are reached. A missing skill folder is normal. Access failures,
+unreadable recovery records and failed moves require attention. If the
 quarantine records are unreadable or 512 items are already held, BoxCop
 leaves new matches visible in their original folders until recovery is available.
 

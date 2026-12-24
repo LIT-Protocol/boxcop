@@ -37,8 +37,8 @@ final class ProtectionStatusTests: XCTestCase {
 
     func testOptionalSkillChecksPreserveTheDefaultAndSurfaceIncompleteCoverage() {
         let baseline = layers([.on, .on, .on, .off, .off, .off]).filter { $0.id != .agentChecks }
-        let off = LayerRules.skillProtection(engineAvailable: true, wanted: false, checked: false, incomplete: false)
-        let incomplete = LayerRules.skillProtection(engineAvailable: true, wanted: true, checked: true, incomplete: true)
+        let off = LayerRules.skillProtection(engineAvailable: true, wanted: false, checked: false, needsAttention: false)
+        let incomplete = LayerRules.skillProtection(engineAvailable: true, wanted: true, checked: true, needsAttention: true)
         XCTAssertEqual(ProtectionSummary(layers: baseline + [off], paused: false).overall, .protected)
         XCTAssertEqual(ProtectionSummary(layers: baseline + [incomplete], paused: false).overall, .partlyProtected)
     }

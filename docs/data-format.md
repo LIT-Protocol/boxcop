@@ -14,7 +14,7 @@ event format the app shows, and the files BoxCop writes.
 | `--host-agent-hook claude\|codex\|cursor` | Evaluates one agent action from standard input and prints the agent's allow or deny response. |
 | `--host-agent-integrations auto\|install\|status\|remove` | Manages BoxCop's entries in agent settings. |
 | `--package-setup status\|disable` | Reports or removes package routing without the app. |
-| `--skill-protection ACTION --data-dir DIR [ID] [--project PATH]...` | One-shot skill checks and quarantine management. See [Skill protection](skill-security.md). |
+| `--skill-protection ACTION --data-dir DIR [ID] [--allow-confirmed] [--project PATH]...` | One-shot skill checks and quarantine management. See [Skill protection](skill-security.md). |
 | `--software-inventory [--cache] [--root PATH]` | Scans installed software and prints the inventory. |
 | `--software-remediation prepare\|apply` | Prepares or applies a guided update. |
 | `--contain [--allow-host HOST[:PORT]]... [--allow-write DIR]... -- COMMAND` | Runs one command contained. |
@@ -44,10 +44,21 @@ answering, which is only true while the app's engine is running.
 
 The skill actions `scan`, `protect` and `quarantine` return
 `boxcop.skill-protection.v1` JSON with coverage, feed revision and time,
-current findings and recovery records. Only `protect` automatically moves
-confirmed matches. `quarantine` takes a current finding ID and checks the
+current findings and recovery records. `incomplete` includes expected gaps.
+`needs_attention` indicates an actionable failure. `deferred` counts text
+checks postponed to another pass and `unmatched_locks` names lockfiles with
+listed sources that could not be associated with an installed or held skill.
+An `unlisted` finding has an incomplete file list and cannot be restored
+automatically. Only `protect` automatically moves confirmed matches.
+`quarantine` takes a current finding ID and checks the
 files again. `held` lists recovery records. `restore` takes a receipt ID and
-requires the original project to be in scope. Only `refresh` downloads data,
+requires the original project to be in scope. A successful restore returns
+`{"restored":true}`. Refusals for changed or unverifiable files and current
+malware matches exit nonzero with `restored: false` and a `reason` of `changed`
+or `confirmed`. Only `restore` accepts `--allow-confirmed` after the ID. The
+app sends it only after a malware warning with protection off. It cannot
+override file verification or replace a destination. Other errors exit
+nonzero without a result. Only `refresh` downloads data,
 takes no ID or project arguments and returns whether the rules changed.
 The app merges skill events from these reports with its other Events rows.
 

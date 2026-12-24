@@ -9,6 +9,7 @@ struct SkillFinding: Decodable, Identifiable, Equatable {
     let rule: String
     let reason: String
     let confirmed: Bool
+    var unlisted = false
     var observedAt: TimeInterval
     var name: String { URL(fileURLWithPath: path).lastPathComponent }
     var reviewKey: String { rule + ":" + id }
@@ -31,8 +32,11 @@ struct SkillReport: Decodable {
     let checkedAt: TimeInterval
     let checked: Int
     let incomplete: Bool
+    var needsAttention = false
     let incompletePaths: [String]
+    var unmatchedLocks: [String] = []
     let hashOnly: Int
+    var deferred = 0
     let feedRevision: Int
     let feedPublishedAt: TimeInterval
     let stale: Bool
@@ -42,13 +46,14 @@ struct SkillReport: Decodable {
 
 @MainActor final class SkillProtection: ObservableObject {
     nonisolated static let checkedKey = "boxcop.skills.checked"
-    nonisolated static let incompleteKey = "boxcop.skills.incomplete"
+    nonisolated static let attentionKey = "boxcop.skills.needsAttention"
     private static let projectsKey = "boxcop.skills.projects"
     private static let notifiedKey = "boxcop.skills.notified"
     private static let reviewedKey = "boxcop.skills.reviewed"
     private let defaults: UserDefaults
     private(set) var enabled = false
     @Published private(set) var projects: [String]
+    @Published private(set) var skippedProjects = false
     @Published private var reviewedKeys: [String]
     @Published var report: SkillReport?
     @Published private(set) var held: [HeldSkill] = []
@@ -56,6 +61,7 @@ struct SkillReport: Decodable {
     @Published private(set) var failed = false
     @Published private(set) var updateFailed = false
     @Published private(set) var actionError: String?
+    private var confirmedOnRestore = Set<String>()
     @Published private(set) var watchFailed = false
     var onConfirmed: ((_ held: Int, _ installed: Int) -> Void)?
 
@@ -69,17 +75,22 @@ struct SkillReport: Decodable {
 
     init(defaults: UserDefaults, home: String = FileManager.default.homeDirectoryForCurrentUser.path,
          directory: URL = EngineTools.dataDirectory,
-         run: @escaping ([String]) async -> Data? = { await EngineTools.runCancellable($0, timeout: 30) }) {
+         run: @escaping ([String]) async -> Data? = {
+             // A refused restore returns a structured reason with a nonzero exit.
+             await EngineTools.runCancellable($0, timeout: 30, requireSuccess: $0.dropFirst().first != "restore")
+         }) {
         self.defaults = defaults
         self.home = home
         self.directory = directory
         self.run = run
-        projects = Array((defaults.stringArray(forKey: Self.projectsKey) ?? []).prefix(32))
+        let selection = Self.selection(defaults.stringArray(forKey: Self.projectsKey) ?? [], home: home)
+        projects = selection.paths
+        skippedProjects = selection.skipped
         reviewedKeys = Array((defaults.stringArray(forKey: Self.reviewedKey) ?? []).suffix(512))
     }
 
     private func isReviewed(_ item: SkillFinding) -> Bool {
-        !item.confirmed && reviewedKeys.contains(item.reviewKey)
+        !item.confirmed && !item.unlisted && reviewedKeys.contains(item.reviewKey)
     }
     var findings: [SkillFinding] { report?.findings.filter { !isReviewed($0) } ?? [] }
     var reviewed: [SkillFinding] { report?.findings.filter(isReviewed) ?? [] }
@@ -87,20 +98,30 @@ struct SkillReport: Decodable {
     /// Acknowledgment removes a reminder for this exact installation and rule.
     /// It never changes engine decisions or hides a confirmed match.
     func markReviewed(_ item: SkillFinding, reviewed: Bool) {
-        guard !item.confirmed, report?.findings.contains(item) == true else { return }
+        guard !item.confirmed, !item.unlisted, report?.findings.contains(item) == true else { return }
         var keys = reviewedKeys.filter { $0 != item.reviewKey }
         if reviewed { keys.append(item.reviewKey) }
         reviewedKeys = Array(keys.suffix(512))
         defaults.set(reviewedKeys, forKey: Self.reviewedKey)
     }
 
+    var reviewable: [SkillFinding] { findings.filter { !$0.confirmed && !$0.unlisted } }
+
+    func markAllReviewed() {
+        reviewedKeys = Array((reviewedKeys + reviewable.map(\.reviewKey)).suffix(512))
+        defaults.set(reviewedKeys, forKey: Self.reviewedKey)
+    }
+
     var events: [FeedEvent] { findings.map { $0.event() } + held.map { $0.item.event(heldID: $0.id) } }
     var quarantineURL: URL { directory.appendingPathComponent("skill-protection/quarantine") }
-    var incomplete: Bool { report?.incomplete == true || watchFailed }
+    var needsAttention: Bool { report?.needsAttention == true || watchFailed || findings.contains(where: \.confirmed) }
 
     private func arguments(_ action: String, id: String? = nil) -> [String] {
         var args = ["--skill-protection", action, "--data-dir", directory.path]
         if let id { args.append(id) }
+        if action == "restore", !enabled, let entry = held.first(where: { $0.id == id }), warnsOnRestore(entry) {
+            args.append("--allow-confirmed")
+        }
         if action != "refresh" && action != "held" {
             args += projects.flatMap { ["--project", $0] }
         }
@@ -115,10 +136,11 @@ struct SkillReport: Decodable {
         updateFeed()
     }
 
-    func stop() {
+    func stop(reloadHeld: Bool = true) {
         enabled = false
         watcher = nil
-        operation?.cancel()
+        let stopping = operation
+        stopping?.cancel()
         refresh?.cancel()
         refresh = nil
         operation = nil
@@ -130,11 +152,43 @@ struct SkillReport: Decodable {
         watchFailed = false
         actionError = nil
         defaults.removeObject(forKey: Self.checkedKey)
+        guard reloadHeld else { return }
+        // A move may already have committed when Pause cancelled its report.
+        // Wait for the child to release scan.lock before reading the receipts.
+        guard let stopping else { loadHeld(); return }
+        busy = true
+        operation = Task { [weak self] in
+            await stopping.value
+            guard let self, !Task.isCancelled else { return }
+            busy = false
+            operation = nil
+            pending = false
+            if enabled { check() } else { loadHeld() }
+        }
+    }
+
+    // Keep a malformed or obsolete preference from invalidating every scan,
+    // including checks of the home folder. Match the engine's path bounds.
+    private static func selection(_ paths: [String], home: String) -> (paths: [String], skipped: Bool) {
+        var seen = Set<String>()
+        var accepted: [String] = []
+        var skipped = false
+        for path in paths where path != home && seen.insert(path).inserted {
+            let parts = path.split(separator: "/")
+            guard accepted.count < 32, path.hasPrefix("/"), path.utf8.count <= 1024,
+                  parts.contains(where: { $0 != "." }), !parts.contains(".."),
+                  !path.unicodeScalars.contains(where: {
+                      $0.properties.generalCategory == .control || (0x202a...0x202e).contains($0.value) || (0x2066...0x2069).contains($0.value)
+                  }) else { skipped = true; continue }
+            accepted.append(path)
+        }
+        return (accepted, skipped)
     }
 
     func setProjects(_ paths: [String]) {
-        var seen = Set<String>()
-        projects = Array(paths.filter { $0.hasPrefix("/") && $0 != "/" && $0 != home && seen.insert($0).inserted }.prefix(32))
+        let selection = Self.selection(paths, home: home)
+        projects = selection.paths
+        skippedProjects = selection.skipped
         defaults.set(projects, forKey: Self.projectsKey)
         if enabled { watch(); check() }
     }
@@ -179,17 +233,22 @@ struct SkillReport: Decodable {
     }
 
     func quarantine(_ item: SkillFinding) {
-        guard enabled, !busy, findings.contains(item) else { return }
+        guard enabled, !busy, !item.unlisted || item.confirmed, findings.contains(item) else { return }
         perform("quarantine", id: item.id)
     }
 
     func restore(_ entry: HeldSkill) {
-        guard !busy, held.contains(where: { $0.id == entry.id }) else { return }
-        guard !entry.item.confirmed || !enabled else {
-            actionError = "Turn off Skill protection before restoring confirmed malware. It will be checked again when protection resumes."
-            return
-        }
+        guard !busy, !entry.item.unlisted, held.contains(entry) else { return }
         perform("restore", id: entry.id)
+    }
+
+    func warnsOnRestore(_ entry: HeldSkill) -> Bool {
+        entry.item.confirmed || confirmedOnRestore.contains(entry.id)
+    }
+
+    private struct Restore: Decodable {
+        let restored: Bool
+        let reason: String?
     }
 
     private struct Recovery: Decodable {
@@ -211,12 +270,21 @@ struct SkillReport: Decodable {
             decoder.keyDecodingStrategy = .convertFromSnakeCase
             busy = false
             operation = nil
-            if action == "restore" {
-                if data == nil {
-                    actionError = "Could not restore this skill. Check that the original project is selected, its skill folder exists and the destination is free."
-                } else {
+            if action == "restore", let id {
+                let result = data.flatMap { try? decoder.decode(Restore.self, from: $0) }
+                if result?.restored == true {
                     held.removeAll { $0.id == id }
+                    confirmedOnRestore.remove(id)
                     pending = true
+                } else if result?.reason == "changed" {
+                    actionError = "The files changed or could not be verified. BoxCop kept the skill isolated. Use Show in Finder to inspect individual files."
+                } else if result?.reason == "confirmed" {
+                    confirmedOnRestore.insert(id)
+                    actionError = enabled
+                        ? "The current list confirms malware in this skill. Turn off Skill protection before restoring it."
+                        : "The current list confirms malware in this skill. Choose Restore again only if you accept the risk."
+                } else {
+                    actionError = "Could not restore this skill. Check that the project is selected and the original destination is free."
                 }
             } else if action == "held" {
                 if let recovery = data.flatMap({ try? decoder.decode(Recovery.self, from: $0) }) {
@@ -247,7 +315,7 @@ struct SkillReport: Decodable {
         report = updated
         held = result.quarantined
         defaults.set(result.checkedAt, forKey: Self.checkedKey)
-        defaults.set(incomplete, forKey: Self.incompleteKey)
+        defaults.set(needsAttention, forKey: Self.attentionKey)
         let prior = Set(defaults.stringArray(forKey: Self.notifiedKey) ?? [])
         let active = Set(findings.filter(\.confirmed).map(\.id))
         let moved = Set(held.filter { $0.item.confirmed }.map(\.id))

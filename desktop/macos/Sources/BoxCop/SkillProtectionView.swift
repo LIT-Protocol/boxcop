@@ -17,6 +17,10 @@ struct SkillProtectionDetails: View {
                     .disabled(skills.projects.count >= 32 || skills.busy)
                 if skills.projects.count >= 32 { Text("32 project limit reached.").font(.caption) }
             }
+            if skills.skippedProjects {
+                Text("Some projects were skipped. Choose up to 32 folders with supported paths.")
+                    .font(.caption).foregroundStyle(Palette.amber)
+            }
             ForEach(skills.projects, id: \.self) { project in
                 HStack {
                     Image(systemName: "folder").foregroundStyle(Palette.quiet)
@@ -64,7 +68,10 @@ struct SkillHealthView: View {
                 Text("Checked \(report.checked) skill\(report.checked == 1 ? "" : "s") on \(stamp(report.checkedAt)). " + feedDescription(report))
                     .foregroundStyle(Palette.quiet)
                 if report.incomplete {
-                    Text("Coverage is incomplete. Check access, links, scan limits and any skills BoxCop could not move.").foregroundStyle(Palette.amber)
+                    Text(report.needsAttention
+                         ? "Some locations could not be read or a skill could not be moved. Review the affected locations."
+                         : "Some locations were unavailable, linked outside the checked folders or beyond the scan limits.")
+                        .foregroundStyle(report.needsAttention ? Palette.amber : Palette.quiet)
                     if !report.incompletePaths.isEmpty {
                         DisclosureGroup("Show affected locations (up to 8)") {
                             ForEach(report.incompletePaths, id: \.self) { path in
@@ -74,6 +81,19 @@ struct SkillHealthView: View {
                         }
                     }
                 }
+                if report.deferred > 0 {
+                    Text("BoxCop will continue text checks on the next pass. Files with pending checks were still checked for known malware.")
+                        .foregroundStyle(Palette.quiet)
+                }
+                if !report.unmatchedLocks.isEmpty {
+                    DisclosureGroup("Reported sources without a matching installed skill") {
+                        ForEach(report.unmatchedLocks, id: \.self) { lock in
+                            Text(verbatim: lock).font(.system(size: 11, design: .monospaced))
+                                .frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
+                        }
+                    }
+                    .foregroundStyle(Palette.quiet)
+                }
                 if report.hashOnly > 0 {
                     Text("Checked \(report.hashOnly) binary or large file\(report.hashOnly == 1 ? "" : "s") against known malware hashes only.").foregroundStyle(Palette.quiet)
                 }
@@ -82,6 +102,11 @@ struct SkillHealthView: View {
             if skills.failed { Text("The latest check failed. Check skills again to refresh these results.").foregroundStyle(Palette.amber) }
             if skills.updateFailed { Text("The signed list could not be refreshed. BoxCop will retry automatically.").foregroundStyle(Palette.amber) }
             if let message = skills.actionError { Text(message).foregroundStyle(Palette.amber) }
+            if skills.reviewable.count > 1 {
+                Button("Mark all as reviewed (\(skills.reviewable.count))") { skills.markAllReviewed() }
+                    .buttonStyle(.quiet).disabled(skills.busy)
+                    .help("Dismiss these review reminders until the skill or matching rule changes. Confirmed matches stay visible.")
+            }
             if !skills.findings.isEmpty || !skills.held.isEmpty {
                 RowGroup {
                     ForEach(skills.findings) { finding in
@@ -112,11 +137,19 @@ struct SkillHealthView: View {
         .font(.system(size: 12))
         .fixedSize(horizontal: false, vertical: true)
         .alert(item: $restore) { entry in
-            Alert(title: Text("Restore this skill?"),
-                  message: Text("Restoring \(entry.item.name) makes its instructions and scripts available to agents again. An existing installation will never be overwritten."),
+            Alert(title: Text(skills.warnsOnRestore(entry) ? "Restore a skill flagged as malware?" : "Restore this skill?"),
+                  message: Text(restoreMessage(entry)),
                   primaryButton: .destructive(Text("Restore")) { skills.restore(entry) },
                   secondaryButton: .cancel())
         }
+    }
+
+    private func restoreMessage(_ entry: HeldSkill) -> String {
+        let warning = skills.warnsOnRestore(entry)
+            ? (active ? "BoxCop will refuse to restore it if the current list still confirms malware. "
+                      : "This may expose your Mac to malware. Resuming checks may quarantine it again. ")
+            : ""
+        return warning + "Restoring \(entry.item.name) makes its instructions and scripts available to agents again. An existing installation will never be overwritten."
     }
 
     private func stamp(_ seconds: TimeInterval) -> String {
@@ -138,25 +171,37 @@ struct SkillHealthView: View {
                 Text(verbatim: item.reason)
                 Text(verbatim: item.path).font(.system(size: 11, design: .monospaced))
                     .foregroundStyle(Palette.quiet).textSelection(.enabled)
-                if entry == nil && !item.confirmed {
+                if item.unlisted {
+                    Text(entry == nil ? "BoxCop could not list every file. Inspect this folder in Finder."
+                                      : "BoxCop could not list every file and cannot verify this folder for restore. Keep the skill isolated.")
+                        .foregroundStyle(Palette.amber)
+                } else if entry == nil && !item.confirmed {
                     Button("Mark reviewed") { skills.markReviewed(item, reviewed: true) }.buttonStyle(.link)
                         .help("Dismiss this reminder until the skill or matching rule changes. Confirmed malware is always checked.")
                 }
-                if entry != nil && item.confirmed && active {
-                    Text("Turn off Skill protection before restoring confirmed malware. Resuming checks may quarantine it again.").foregroundStyle(Palette.quiet)
+                if let entry, !item.unlisted && skills.warnsOnRestore(entry) && active {
+                    Text("Restore checks the latest list. Confirmed malware stays isolated while protection is on.").foregroundStyle(Palette.quiet)
                 }
             }
             Spacer()
             if let entry {
-                Button("Restore…") { restore = entry }.buttonStyle(.quiet)
-                    .disabled(skills.busy || (item.confirmed && active))
+                VStack(alignment: .trailing) {
+                    if !item.unlisted {
+                        Button("Restore…") { restore = entry }.buttonStyle(.quiet).disabled(skills.busy)
+                    }
+                    Button("Show in Finder") {
+                        NSWorkspace.shared.activateFileViewerSelecting([skills.quarantineURL.appendingPathComponent(entry.id)])
+                    }.buttonStyle(.quiet)
+                }
             } else {
                 Button("Show in Finder") {
                     NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: item.path)])
                 }.buttonStyle(.quiet)
-                Button("Quarantine") { skills.quarantine(item) }.buttonStyle(.quiet)
-                    .disabled(skills.busy || !active)
-                    .help("Move this skill into private storage. Restore it from Health.")
+                if !item.unlisted || item.confirmed {
+                    Button("Quarantine") { skills.quarantine(item) }.buttonStyle(.quiet)
+                        .disabled(skills.busy || !active)
+                        .help("Move this skill into private storage.")
+                }
             }
         }
         .padding(12)

@@ -6,11 +6,10 @@ mod quarantine;
 use crate::desktop::private_directory_fd;
 use crate::fs_util::{
     atomic_write, flock_exclusive, fstatat_nofollow, home_dir, open_lock_file, open_root,
-    posix_normpath,
 };
 use crate::json_util::parse_strict_json;
 use crate::skill_feed::{self, digest_valid, Indicators, Snapshot};
-use crate::skill_security::skill_policies;
+use crate::skill_security::review_policies;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -18,6 +17,7 @@ use std::collections::BTreeSet;
 use std::io;
 use std::os::fd::OwnedFd;
 use std::path::{Component, Path, PathBuf};
+use std::sync::LazyLock;
 
 const MAX_ROWS: usize = 512;
 const MAX_PROJECTS: usize = 32;
@@ -27,7 +27,7 @@ const ROOTS: [&str; 4] = [
     ".codex/skills",
     ".cursor/skills",
 ];
-const CACHE: &str = "text-checks-v1.json";
+const CACHE: &str = "text-checks-v2.json";
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -37,6 +37,8 @@ struct Finding {
     rule: String,
     reason: String,
     confirmed: bool,
+    #[serde(default)]
+    unlisted: bool,
     observed_at: i64,
 }
 
@@ -46,8 +48,11 @@ struct Report {
     checked_at: i64,
     checked: usize,
     incomplete: bool,
+    needs_attention: bool,
     incomplete_paths: BTreeSet<PathBuf>,
+    unmatched_locks: Vec<PathBuf>,
     hash_only: usize,
+    deferred: usize,
     feed_revision: u64,
     feed_published_at: i64,
     stale: bool,
@@ -63,6 +68,16 @@ impl Report {
         if self.incomplete_paths.len() < 8 && valid_path(path) {
             self.incomplete_paths.insert(path.to_owned());
         }
+    }
+
+    fn access_error(&mut self, path: &Path, error: &io::Error) {
+        self.gap(path);
+        // Absent projects and unsupported layouts are informational. An
+        // unexpected I/O or permission error needs the user's attention.
+        self.needs_attention |= !matches!(
+            error.kind(),
+            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory | io::ErrorKind::InvalidData
+        ) && error.raw_os_error() != Some(nix::libc::ELOOP);
     }
 }
 
@@ -83,6 +98,22 @@ fn roots(scopes: &[PathBuf]) -> Vec<PathBuf> {
         .iter()
         .flat_map(|s| ROOTS.map(|r| s.join(r)))
         .collect()
+}
+
+// The skills CLI records a display name in the lock but sanitizes it for
+// installation (vercel-labs/skills, src/skills/sanitize.ts). Use this only
+// for comparison with discovered names, never as a filesystem path.
+fn lock_name(name: &str) -> String {
+    static SEPARATOR: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new("[^a-z0-9._]+").unwrap());
+    let lower = name.to_lowercase();
+    let sanitized = SEPARATOR.replace_all(&lower, "-");
+    let trimmed = sanitized.trim_matches(['.', '-']);
+    if trimmed.bytes().any(|c| c.is_ascii_alphanumeric()) {
+        trimmed[..trimmed.len().min(255)].to_owned()
+    } else {
+        lower
+    }
 }
 
 // Treat lock metadata as a hint only. In particular, ignore paths, commands
@@ -112,7 +143,7 @@ fn reported_sources(
                     .is_some_and(|value| rules.matches_source(value))
             })
         })
-        .map(|(name, _)| name.clone())
+        .map(|(name, _)| lock_name(name))
         .collect())
 }
 
@@ -125,12 +156,10 @@ fn shared_link(dir: &OwnedFd, root: &Path, name: &str, scope: &Path) -> bool {
     let Ok(target) = target.to_str() else {
         return false;
     };
-    let full = root.join(target);
     let shared = scope.join(ROOTS[0]);
     root != shared
-        && full
-            .to_str()
-            .is_some_and(|p| Path::new(&posix_normpath(p)) == shared.join(name))
+        && (Path::new(target) == shared.join(name)
+            || Path::new(target) == Path::new("../../.agents/skills").join(name))
 }
 
 fn evidence(bundle: &bundle::Bundle, reported: bool) -> Option<(String, String)> {
@@ -143,7 +172,7 @@ fn evidence(bundle: &bundle::Bundle, reported: bool) -> Option<(String, String)>
     if reported {
         return Some(("skill-reported-source".into(), "The lockfile names a source linked to malicious skills. Check the installed copy before use.".into()));
     }
-    skill_policies()
+    review_policies()
         .into_iter()
         .rev()
         .find(|p| bundle.rules.contains(&p.id))
@@ -167,7 +196,6 @@ fn scan(
     let cached = bundle::read_file(state_fd, CACHE, 2 << 20).ok();
     let cache = cached
         .as_ref()
-        .filter(|_| !matches!(action, Action::Quarantine(_)))
         .and_then(|data| serde_json::from_slice(data).ok())
         .unwrap_or_default();
     let mut scanner = bundle::Scanner::new(&feed.rules, cache);
@@ -178,8 +206,11 @@ fn scan(
         checked_at: Utc::now().timestamp(),
         checked: 0,
         incomplete: vault_incomplete,
+        needs_attention: vault_incomplete,
         incomplete_paths: BTreeSet::new(),
+        unmatched_locks: Vec::new(),
         hash_only: 0,
+        deferred: 0,
         feed_revision: feed.rules.revision,
         feed_published_at: feed.issued_at,
         stale: feed.stale(),
@@ -192,30 +223,40 @@ fn scan(
     let mut manual_done = false;
     let mut remaining = 4096;
     'scopes: for (index, scope) in scopes.iter().enumerate() {
-        if open_root(scope).is_err() {
-            report.gap(scope);
+        if let Err(err) = open_root(scope) {
+            report.access_error(scope, &err);
             continue;
         }
+        let lock_path = scope.join(if index == 0 {
+            ".agents/.skill-lock.json"
+        } else {
+            "skills-lock.json"
+        });
         let reported = match reported_sources(scope, index == 0, &feed.rules) {
             Ok(names) => names,
             Err(err) => {
                 if err.kind() != io::ErrorKind::NotFound {
-                    report.gap(&scope.join(if index == 0 {
-                        ".agents/.skill-lock.json"
-                    } else {
-                        "skills-lock.json"
-                    }));
+                    report.access_error(&lock_path, &err);
                 }
                 BTreeSet::new()
             }
         };
+        let mut unmatched = reported.clone();
         for subdir in ROOTS {
             let root = scope.join(subdir);
+            for held in &report.quarantined {
+                let path = &held.item.path;
+                if path.parent() == Some(&root) {
+                    if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
+                        unmatched.remove(&lock_name(name));
+                    }
+                }
+            }
             let dir = match open_root(&root) {
                 Ok(fd) => fd,
                 Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-                Err(_) => {
-                    report.gap(&root);
+                Err(err) => {
+                    report.access_error(&root, &err);
                     continue;
                 }
             };
@@ -234,9 +275,12 @@ fn scan(
                     report.gap(&root);
                     continue;
                 }
-                let Ok(info) = fstatat_nofollow(&dir, &name) else {
-                    report.gap(&path);
-                    continue;
+                let info = match fstatat_nofollow(&dir, &name) {
+                    Ok(info) => info,
+                    Err(err) => {
+                        report.access_error(&path, &err);
+                        continue;
+                    }
                 };
                 if info.is_symlink() {
                     if !shared_link(&dir, &root, &name, scope) {
@@ -250,8 +294,8 @@ fn scan(
                 let bundle = match scanner.inspect(&dir, &path, &name) {
                     Ok(bundle) => bundle,
                     Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-                    Err(_) => {
-                        report.gap(&path);
+                    Err(err) => {
+                        report.access_error(&path, &err);
                         continue;
                     }
                 };
@@ -259,7 +303,25 @@ fn scan(
                 if bundle.incomplete {
                     report.gap(&path);
                 }
-                let Some((rule, reason)) = evidence(&bundle, reported.contains(&name)) else {
+                report.needs_attention |= bundle.access_error;
+                let key = lock_name(&name);
+                unmatched.remove(&key);
+                // A manual action must not depend on cached evidence or the
+                // remaining text budget of unrelated skills. Recheck just the
+                // selected bundle uncached before deciding if it is flagged.
+                let bundle = if matches!(action, Action::Quarantine(id) if bundle.id() == id) {
+                    let mut selected = bundle::Scanner::new(&feed.rules, Default::default());
+                    let fresh = selected
+                        .inspect(&dir, &path, &name)
+                        .map_err(|_| "Skill could not be verified")?;
+                    if fresh.identity != bundle.identity || fresh.id() != bundle.id() {
+                        return Err("Skill changed during verification".into());
+                    }
+                    fresh
+                } else {
+                    bundle
+                };
+                let Some((rule, reason)) = evidence(&bundle, reported.contains(&key)) else {
                     continue;
                 };
                 let item = Finding {
@@ -268,6 +330,7 @@ fn scan(
                     rule,
                     reason,
                     confirmed: bundle.confirmed,
+                    unlisted: bundle.unlisted,
                     observed_at: report.checked_at,
                 };
                 let should_hold = match action {
@@ -278,24 +341,35 @@ fn scan(
                 if should_hold {
                     // Never move an item we could not display for recovery.
                     if !vault_incomplete && report.quarantined.len() < MAX_ROWS {
-                        if let Ok(held) =
-                            quarantine::hold(vault, &dir, &name, &item, &bundle, &feed.rules)
-                        {
+                        if let Ok(held) = quarantine::hold(
+                            vault,
+                            &dir,
+                            &name,
+                            &item,
+                            &bundle,
+                            &feed.rules,
+                            matches!(action, Action::Protect),
+                        ) {
                             report.quarantined.push(held);
                             manual_done = true;
                             continue;
                         }
                     }
                     report.gap(&item.path);
+                    report.needs_attention = true;
                 }
                 report.findings.push(item);
             }
+        }
+        if !unmatched.is_empty() {
+            report.unmatched_locks.push(lock_path);
         }
     }
     if matches!(action, Action::Quarantine(_)) && !manual_done {
         return Err("Skill changed, could not be moved, or is no longer flagged".into());
     }
     report.hash_only = scanner.hash_only;
+    report.deferred = scanner.deferred;
     report
         .quarantined
         .sort_by_key(|h| std::cmp::Reverse(h.item.observed_at));
@@ -319,6 +393,10 @@ fn run(args: &[String]) -> Result<Value, String> {
     let (id, opts) = match rest {
         [id, opts @ ..] if digest_valid(id) => (Some(id.as_str()), opts),
         _ => (None, rest),
+    };
+    let (allow_confirmed, opts) = match opts {
+        [flag, rest @ ..] if action == "restore" && flag == "--allow-confirmed" => (true, rest),
+        _ => (false, opts),
     };
     let mut scopes = vec![home_dir()];
     if !valid_path(&scopes[0]) || opts.len() > MAX_PROJECTS * 2 {
@@ -360,9 +438,19 @@ fn run(args: &[String]) -> Result<Value, String> {
             return Ok(json!({"quarantined":items,"incomplete":incomplete}));
         }
         ("restore", Some(id)) => {
-            quarantine::restore(&vault, id, &roots(&scopes), &snapshot.rules)
-                .map_err(|e| e.to_string())?;
-            return Ok(json!({"restored":true}));
+            use quarantine::RestoreError;
+            return match quarantine::restore(
+                &vault,
+                id,
+                &roots(&scopes),
+                &snapshot.rules,
+                allow_confirmed,
+            ) {
+                Ok(()) => Ok(json!({"restored":true})),
+                Err(RestoreError::Changed) => Ok(json!({"restored":false, "reason":"changed"})),
+                Err(RestoreError::Confirmed) => Ok(json!({"restored":false, "reason":"confirmed"})),
+                Err(RestoreError::Io(err)) => Err(err.to_string()),
+            };
         }
         _ => return Err("Invalid operation".into()),
     };
@@ -376,7 +464,7 @@ pub fn main(args: &[String]) -> i32 {
     match run(args) {
         Ok(result) => {
             println!("{result}");
-            0
+            i32::from(result.get("restored") == Some(&Value::Bool(false)))
         }
         Err(_) => {
             eprintln!("Skill protection could not complete this operation.");

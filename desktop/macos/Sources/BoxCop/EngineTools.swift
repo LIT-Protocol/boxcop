@@ -71,12 +71,12 @@ enum EngineTools {
         }
     }
 
-    static func runCancellable(_ arguments: [String], timeout: TimeInterval) async -> Data? {
+    static func runCancellable(_ arguments: [String], timeout: TimeInterval, requireSuccess: Bool = true) async -> Data? {
         let cancellation = Cancellation()
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
                 DispatchQueue.global(qos: .utility).async {
-                    continuation.resume(returning: run(arguments, timeout: timeout, cancellation: cancellation))
+                    continuation.resume(returning: run(arguments, timeout: timeout, requireSuccess: requireSuccess, cancellation: cancellation))
                 }
             }
         } onCancel: {

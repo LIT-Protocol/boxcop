@@ -37,7 +37,7 @@ enum StatusCommand {
                                        journalAvailable: snapshot?.journalError == nil),
             LayerRules.skillProtection(engineAvailable: engine, wanted: wants(.skillProtection),
                                        checked: appRunning && (0...900).contains(sinceCheck),
-                                       incomplete: defaults.bool(forKey: SkillProtection.incompleteKey), paused: defaults.bool(forKey: "boxcop.paused")),
+                                       needsAttention: defaults.bool(forKey: SkillProtection.attentionKey), paused: defaults.bool(forKey: "boxcop.paused")),
             LayerRules.machineHealth(engineAvailable: engine, wanted: wants(.machineHealth),
                                      hasReport: FileManager.default.fileExists(atPath: SoftwareInventory.cacheURL.path))
         ]

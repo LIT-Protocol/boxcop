@@ -192,14 +192,14 @@ public enum LayerRules {
         return .init(.agentChecks, .on, "Checking actions in \(list(connected)).")
     }
 
-    public static func skillProtection(engineAvailable: Bool, wanted: Bool, checked: Bool, incomplete: Bool,
+    public static func skillProtection(engineAvailable: Bool, wanted: Bool, checked: Bool, needsAttention: Bool,
                                        checking: Bool = false, paused: Bool = false) -> LayerStatus {
         guard engineAvailable else { return .init(.skillProtection, .unavailable, engineMissing) }
         if paused { return .init(.skillProtection, .off, "Paused. Resume to check installed skills.") }
         guard wanted else { return .init(.skillProtection, .off, "Turn on Skill protection to check installed skills while BoxCop is open.") }
         if !checked && checking { return .init(.skillProtection, .working, "Checking installed skills.") }
         guard checked else { return .init(.skillProtection, .needsSetup, "Open BoxCop and check skills again.") }
-        if incomplete { return .init(.skillProtection, .needsSetup, "Some skills could not be fully checked. Review coverage in Health.") }
+        if needsAttention { return .init(.skillProtection, .needsSetup, "Skill protection needs attention. Review coverage in Health.") }
         return .init(.skillProtection, .on, "Watching skill folders for changes. A new skill can run before the check finishes.")
     }
 

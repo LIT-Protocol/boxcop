@@ -179,7 +179,7 @@ struct NeedsYouItem: Identifiable {
                                    routed: scriptStatus?.routed ?? false, listening: scriptStatus?.active ?? false),
             network.setupStatus(outbound),
             LayerRules.skillProtection(engineAvailable: capabilities.engine, wanted: wants(.skillProtection),
-                                       checked: skills.report != nil && !skills.failed, incomplete: skills.incomplete,
+                                       checked: skills.report != nil && !skills.failed, needsAttention: skills.needsAttention,
                                        checking: skills.busy, paused: paused),
             LayerRules.machineHealth(engineAvailable: capabilities.engine, wanted: wants(.machineHealth), hasReport: inventory != nil, findings: activeFindings.count)
         ]
@@ -237,7 +237,9 @@ struct NeedsYouItem: Identifiable {
             case .agentChecks where agentsLoaded:
                 items.append(.init(id: "hooks", icon: "terminal", text: layer.detail.replacingOccurrences(of: " Choose Fix.", with: "").replacingOccurrences(of: " Choose Fix to connect.", with: ""), button: "Repair", action: .repairHooks))
             case .skillProtection:
-                items.append(.init(id: "skill-coverage", icon: layer.id.icon, text: layer.detail, button: "Open Health", action: .openHealth))
+                let confirmed = skills.findings.contains(where: \.confirmed)
+                let message = confirmed ? "A confirmed malicious skill is still installed. Review it before using your agent." : layer.detail
+                items.append(.init(id: "skill-coverage", icon: layer.id.icon, text: message, button: "Open Health", action: .openHealth))
             case .outboundControl where network.busy:
                 continue
             case .outboundControl, .installGate, .containment:
@@ -245,10 +247,6 @@ struct NeedsYouItem: Identifiable {
                 items.append(.init(id: layer.id.rawValue, icon: "wrench.and.screwdriver", text: "\(layer.id.name): \(layer.detail)", button: "Fix", action: .fix(layer.id)))
             default: break
             }
-        }
-        if !skills.findings.isEmpty {
-            let count = skills.findings.count
-            items.append(.init(id: "skills", icon: LayerID.skillProtection.icon, text: "\(count) installed skill\(count == 1 ? "" : "s") to review.", button: "Open Health", action: .openHealth))
         }
         let findings = activeFindings.count
         if wants(.machineHealth), findings > 0 {
@@ -322,7 +320,7 @@ struct NeedsYouItem: Identifiable {
 
     func stopAndWait() async {
         timer?.cancel()
-        skills.stop()
+        skills.stop(reloadHeld: false)
         settingsHelper.stop()
         epoch &+= 1
         let engine = client
@@ -458,7 +456,7 @@ struct NeedsYouItem: Identifiable {
         case .agentChecks:
             changeHooks(on ? .install : .remove)
         case .skillProtection:
-            if on, !paused, capabilities.engine { skills.start() } else { skills.stop(); skills.loadHeld() }
+            if on, !paused, capabilities.engine { skills.start() } else { skills.stop() }
         case .machineHealth:
             if on { Task { await refreshInventory() } }
         case .smartTriage:

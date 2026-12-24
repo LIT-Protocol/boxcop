@@ -65,6 +65,88 @@ final class SkillProtectionTests: XCTestCase {
         XCTAssertEqual(reopened.findings, [item])
     }
 
+    @MainActor func testBulkReviewLeavesConfirmedAndUnverifiableFindingsVisible() throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let skills = SkillProtection(defaults: defaults)
+        var partial = finding("partial")
+        partial.unlisted = true
+        let known = finding("known", confirmed: true)
+        let items = [finding("one"), partial, known, finding("two")]
+        skills.apply(report(items, []))
+        skills.markAllReviewed()
+        XCTAssertEqual(skills.reviewed, [finding("one"), finding("two")])
+        XCTAssertEqual(skills.findings, [partial, known])
+        XCTAssertTrue(skills.needsAttention)
+        let reopened = SkillProtection(defaults: defaults)
+        reopened.apply(report(items, []))
+        XCTAssertEqual(reopened.findings, [partial, known])
+    }
+
+    @MainActor func testPauseWaitsForCancelledMoveBeforeReloadingRecoveryRecords() async throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+        let directory = home.appendingPathComponent("data")
+        try FileManager.default.createDirectory(at: directory.appendingPathComponent("skill-protection/quarantine"), withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: home) }
+        var suspended: CheckedContinuation<Data?, Never>?
+        var reads = 0
+        let skills = SkillProtection(defaults: defaults, home: home.path, directory: directory) { args in
+            switch args[1] {
+            case "protect": return await withCheckedContinuation { suspended = $0 }
+            case "held":
+                reads += 1
+                return Data(#"{"incomplete":false,"quarantined":[{"id":"receipt","item":{"id":"skill","path":"/fixture","rule":"fixture","reason":"fixture","confirmed":true,"unlisted":false,"observed_at":123}}]}"#.utf8)
+            default: return nil
+            }
+        }
+        skills.start()
+        for _ in 0..<100 where suspended == nil { try await Task.sleep(for: .milliseconds(10)) }
+        let protecting = try XCTUnwrap(suspended)
+        skills.stop()
+        await Task.yield()
+        XCTAssertTrue(skills.busy)
+        XCTAssertEqual(reads, 0)
+        protecting.resume(returning: nil)
+        for _ in 0..<100 where skills.busy { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(reads, 1)
+        XCTAssertEqual(skills.held.map(\.id), ["receipt"])
+        XCTAssertNil(skills.report)
+        XCTAssertNil(skills.actionError)
+        XCTAssertFalse(skills.failed)
+    }
+
+    @MainActor func testRestoreRequiresAnExplicitWarningForNewlyConfirmedFilesAndChecksTheResult() async throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let entry = HeldSkill(id: "receipt", item: finding("manual"))
+        let answers = [#"{"restored":false,"reason":"confirmed"}"#, #"{"restored":false,"reason":"changed"}"#,
+                       "{}", #"{"restored":true}"#]
+        var calls = [[String]]()
+        let skills = SkillProtection(defaults: defaults) { args in
+            calls.append(args)
+            return Data(answers[calls.count - 1].utf8)
+        }
+        skills.apply(report([], [entry]))
+        for index in answers.indices {
+            skills.restore(entry)
+            for _ in 0..<100 where skills.busy { try await Task.sleep(for: .milliseconds(10)) }
+            XCTAssertEqual(calls.last?.contains("--allow-confirmed"), index > 0)
+            if index < 3 {
+                XCTAssertTrue(skills.warnsOnRestore(entry))
+                XCTAssertEqual(skills.held, [entry])
+                XCTAssertNotNil(skills.actionError)
+                if index == 1 { XCTAssertTrue(skills.actionError?.contains("Show in Finder") == true) }
+            }
+        }
+        XCTAssertTrue(skills.held.isEmpty)
+        XCTAssertNil(skills.actionError)
+    }
+
     @MainActor func testDisabledAndPausedAreQuietAndOnlyScheduledRefreshUsesTheNetwork() async throws {
         let suite = UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
@@ -73,13 +155,15 @@ final class SkillProtectionTests: XCTestCase {
         try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: home) }
         let project = home.appendingPathComponent("project").path
-        let response = Data(#"{"schema":"boxcop.skill-protection.v1","checked_at":100,"checked":1,"incomplete":false,"incomplete_paths":[],"hash_only":0,"feed_revision":1,"feed_published_at":0,"stale":true,"findings":[],"quarantined":[]}"#.utf8)
+        let response = Data(#"{"schema":"boxcop.skill-protection.v1","checked_at":100,"checked":1,"incomplete":false,"needs_attention":false,"incomplete_paths":[],"unmatched_locks":[],"hash_only":0,"deferred":0,"feed_revision":1,"feed_published_at":0,"stale":true,"findings":[],"quarantined":[]}"#.utf8)
         var calls = [[String]]()
         let skills = SkillProtection(defaults: defaults, home: home.path, directory: home.appendingPathComponent("data")) { args in
             calls.append(args)
             return args[1] == "refresh" ? nil : response
         }
-        skills.setProjects([home.path, project, "/", project, "relative"])
+        skills.setProjects([home.path, project, "/", project, "relative", "/bad\nproject", "/../project",
+                            "/invalid\u{202e}", "/long/" + String(repeating: "é", count: 512)])
+        XCTAssertTrue(skills.skippedProjects)
         XCTAssertEqual(skills.projects, [project])
         skills.check()
         skills.updateFeed()
@@ -92,6 +176,7 @@ final class SkillProtectionTests: XCTestCase {
         XCTAssertEqual(calls.filter { $0[1] == "refresh" }.count, 1)
         XCTAssertTrue(calls.filter { $0[1] == "refresh" }.allSatisfy { !$0.contains(project) })
         XCTAssertTrue(calls.contains { $0[1] == "protect" && $0.contains(project) })
+        XCTAssertTrue(calls.filter { $0[1] == "protect" }.allSatisfy { $0.suffix(2) == ["--project", project] && $0.count == 6 })
         skills.check()
         skills.check()
         for _ in 0..<100 where skills.busy { try await Task.sleep(for: .milliseconds(10)) }
@@ -115,13 +200,33 @@ final class SkillProtectionTests: XCTestCase {
         let model = try Fixtures.model(.protected)
         XCTAssertEqual(model.layer(.skillProtection).state, .on)
         model.skills.apply(report([finding("example")], [], incomplete: true))
-        XCTAssertEqual(model.layer(.skillProtection).state, .needsSetup)
-        XCTAssertTrue(model.needsYou.contains { $0.id == "skills" })
+        XCTAssertEqual(model.layer(.skillProtection).state, .on)
+        XCTAssertFalse(model.needsYou.contains { $0.id.hasPrefix("skill") })
         XCTAssertTrue(model.events.contains { $0.layer == .skillProtection })
+        var failedMove = report([finding("failed", confirmed: true)], [], incomplete: true)
+        failedMove.needsAttention = true
+        model.skills.apply(failedMove)
+        XCTAssertEqual(model.layer(.skillProtection).state, .needsSetup)
+        XCTAssertTrue(model.needsYou.contains { $0.id == "skill-coverage" && $0.text.contains("still installed") })
         model.paused = true
         XCTAssertEqual(model.layer(.skillProtection).state, .off)
-        XCTAssertEqual(LayerRules.skillProtection(engineAvailable: false, wanted: true, checked: true, incomplete: false).state, .unavailable)
-        XCTAssertEqual(LayerRules.skillProtection(engineAvailable: true, wanted: true, checked: false, incomplete: false).state, .needsSetup)
+        XCTAssertEqual(LayerRules.skillProtection(engineAvailable: false, wanted: true, checked: true, needsAttention: false).state, .unavailable)
+        XCTAssertEqual(LayerRules.skillProtection(engineAvailable: true, wanted: true, checked: false, needsAttention: false).state, .needsSetup)
+    }
+
+    @MainActor func testContinuousWritesCoalesceButTheFinalChangeIsChecked() async {
+        let trailing = expectation(description: "one trailing check")
+        var checks = 0
+        let handler = SkillWatcher.Handler(interval: 0.1) {
+            checks += 1
+            if checks > 1 { trailing.fulfill() }
+        }
+        handler.receive()
+        XCTAssertEqual(checks, 1)
+        for _ in 0..<100 { handler.receive() }
+        XCTAssertEqual(checks, 1)
+        await fulfillment(of: [trailing], timeout: 3)
+        withExtendedLifetime(handler) { XCTAssertEqual(checks, 2) }
     }
 
     @MainActor func testFileEventsReachNestedHelpersInWatchedFolders() async throws {

@@ -8,7 +8,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{self, Read};
 use std::os::fd::{AsFd, OwnedFd};
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, Instant};
 
 const FILE_LIMIT: usize = 4 << 20;
 const BUNDLE_LIMIT: usize = 16 << 20;
@@ -68,20 +69,54 @@ pub(super) fn names(fd: impl AsFd, remaining: &mut usize, incomplete: &mut bool)
 
 pub(super) type Cache = BTreeMap<String, BTreeSet<String>>;
 
+/// Recognize relative links such as node_modules/.bin/tool -> ../tool/bin.js
+/// only if their target was independently inspected. Never open a link, or
+/// collapse a path component that might itself be a link.
+fn relative_target(dir: &OwnedFd, parent: &Path, name: &str) -> Option<PathBuf> {
+    let link = rustix::fs::readlinkat(dir, name, Vec::new()).ok()?;
+    let mut path = parent.to_owned();
+    let mut descending = false;
+    for part in Path::new(link.to_str().ok()?).components() {
+        match part {
+            Component::ParentDir if !descending && path.pop() => {}
+            Component::CurDir => {}
+            Component::Normal(part) => {
+                descending = true;
+                path.push(part);
+            }
+            _ => return None,
+        }
+    }
+    Some(path)
+}
+
 pub(super) struct Scanner<'a> {
     pub rules: &'a Indicators,
+    previous: Cache,
     pub cache: Cache,
     pub remaining: usize,
     pub hash_only: usize,
+    pub deferred: usize,
+    pub text_budget: Option<Duration>,
 }
 
 impl<'a> Scanner<'a> {
     pub fn new(rules: &'a Indicators, cache: Cache) -> Self {
         Self {
             rules,
-            cache,
+            previous: cache,
+            cache: Cache::new(),
             remaining: 128 << 20,
             hash_only: 0,
+            deferred: 0,
+            text_budget: Some(Duration::from_secs(4)),
+        }
+    }
+
+    pub fn verify(rules: &'a Indicators) -> Self {
+        Self {
+            text_budget: None,
+            ..Self::new(rules, Cache::new())
         }
     }
 
@@ -97,6 +132,10 @@ impl<'a> Scanner<'a> {
             identity,
             confirmed: false,
             incomplete: false,
+            unlisted: false,
+            access_error: false,
+            files: BTreeSet::new(),
+            aliases: Vec::new(),
             rules: BTreeSet::new(),
             digest: Sha256::new(),
             entries: ENTRY_LIMIT,
@@ -106,50 +145,85 @@ impl<'a> Scanner<'a> {
         bundle.digest.update([0]);
         bundle.digest.update(identity.dev.to_be_bytes());
         bundle.digest.update(identity.ino.to_be_bytes());
-        self.walk(&mut bundle, &root, 0);
+        self.walk(&mut bundle, &root, Path::new(""), 0);
+        bundle.incomplete |=
+            bundle.unlisted || bundle.aliases.iter().any(|p| !bundle.files.contains(p));
         if !bundle.unchanged(&root) {
             return Err(io::ErrorKind::InvalidData.into());
         }
         Ok(bundle)
     }
 
-    fn walk(&mut self, bundle: &mut Bundle, dir: &OwnedFd, depth: usize) {
+    fn walk(&mut self, bundle: &mut Bundle, dir: &OwnedFd, parent: &Path, depth: usize) {
         if depth > 16 {
-            bundle.incomplete = true;
+            bundle.unlisted = true;
             return;
         }
         let before = fstat_fd(dir);
-        for name in names(dir, &mut bundle.entries, &mut bundle.incomplete) {
+        for name in names(dir, &mut bundle.entries, &mut bundle.unlisted) {
             let Ok(stat) = fstatat_nofollow(dir, &name) else {
-                bundle.incomplete = true;
+                bundle.unlisted = true;
                 continue;
             };
-            bundle.digest.update(name.as_bytes());
-            bundle.digest.update([0]);
+            let relative = parent.join(&name);
             if stat.is_dir() {
+                bundle.record_name(&name);
                 match directory(dir, &name) {
                     Ok(child) => {
                         bundle.digest.update(b"d");
-                        self.walk(bundle, &child, depth + 1);
+                        self.walk(bundle, &child, &relative, depth + 1);
                         bundle.digest.update(b"/");
                     }
-                    Err(_) => bundle.incomplete = true,
+                    Err(_) => {
+                        bundle.unlisted = true;
+                        bundle.access_error = true;
+                    }
                 }
                 continue;
             }
             let limit = FILE_LIMIT.min(bundle.bytes).min(self.remaining);
             let Ok(bytes) = read_file(dir, &name, limit) else {
-                bundle.incomplete = true;
+                // Skipped files cannot match the feed. Bind their no-follow
+                // metadata to the action ID so a replacement or edit still
+                // invalidates a pending decision, without opening the target.
+                bundle.record_name(&name);
+                bundle.digest.update(b"s");
+                bundle.digest.update(stat.dev.to_be_bytes());
+                bundle.digest.update(stat.ino.to_be_bytes());
+                bundle.digest.update(stat.mode.to_be_bytes());
+                bundle.digest.update(stat.size.to_be_bytes());
+                bundle.digest.update(stat.mtime_ns.to_be_bytes());
+                bundle.digest.update(stat.ctime_ns.to_be_bytes());
+                if let Some(target) = stat
+                    .is_symlink()
+                    .then(|| relative_target(dir, parent, &name))
+                    .flatten()
+                {
+                    bundle.aliases.push(target);
+                } else {
+                    bundle.incomplete = true;
+                    bundle.access_error |=
+                        stat.is_reg() && stat.nlink == 1 && stat.size as u64 <= limit as u64;
+                }
                 continue;
             };
             bundle.bytes -= bytes.len();
             self.remaining -= bytes.len();
+            bundle.files.insert(relative.clone());
             let hash = Sha256::digest(&bytes);
+            let key = hex::encode(hash);
+            let confirmed = self.rules.sha256.contains(&key);
+            // Finder creates and updates this file during ordinary review.
+            // Check its bytes first so renaming a known file cannot hide it.
+            if name == ".DS_Store" && !confirmed {
+                continue;
+            }
+            bundle.record_name(&name);
             bundle.digest.update(b"f");
             bundle.digest.update(hash);
-            let key = hex::encode(hash);
-            if self.rules.sha256.contains(&key) {
-                bundle.confirmed = true;
+            bundle.confirmed |= confirmed;
+            if self.text_budget.is_none() {
+                continue;
             }
             let text = std::str::from_utf8(&bytes)
                 .ok()
@@ -158,21 +232,45 @@ impl<'a> Scanner<'a> {
                 self.hash_only += 1;
                 continue;
             };
-            if let Some(hits) = self.cache.get(&key) {
-                bundle.rules.extend(hits.iter().cloned());
-            } else {
-                let hits: BTreeSet<_> = skill_security::findings(text)
-                    .into_iter()
-                    .map(|p| p.id)
-                    .collect();
-                bundle.rules.extend(hits.iter().cloned());
-                if self.cache.len() < 8192 {
-                    self.cache.insert(key, hits);
-                }
-            }
+            self.review_text(bundle, &relative, &key, text);
         }
         if before.is_err() || before.ok() != fstat_fd(dir).ok() {
-            bundle.incomplete = true;
+            bundle.unlisted = true;
+        }
+    }
+
+    fn review_text(&mut self, bundle: &mut Bundle, relative: &Path, hash: &str, text: &str) {
+        let kind = skill_security::TextKind::installed(relative);
+        let key = format!("{kind:?}:{hash}");
+        if let Some(hits) = self.cache.get(&key) {
+            bundle.rules.extend(hits.iter().cloned());
+            return;
+        }
+        let hits = match self.previous.remove(&key) {
+            Some(hits) => hits,
+            None => {
+                let Some(remaining) = &mut self.text_budget else {
+                    return;
+                };
+                if remaining.is_zero() {
+                    self.deferred += 1;
+                    bundle.incomplete = true;
+                    return;
+                }
+                let start = Instant::now();
+                let hits = skill_security::review_findings(text, Some(kind))
+                    .into_iter()
+                    .map(|policy| policy.id)
+                    .collect();
+                *remaining = remaining.saturating_sub(start.elapsed());
+                hits
+            }
+        };
+        bundle.rules.extend(hits.iter().cloned());
+        // Rebuild from the current working set so removed files cannot fill
+        // the cache forever. Rechecks and restore need only file hashes.
+        if self.cache.len() < 8192 {
+            self.cache.insert(key, hits);
         }
     }
 }
@@ -181,13 +279,23 @@ pub(super) struct Bundle {
     pub identity: FileStat,
     pub confirmed: bool,
     pub incomplete: bool,
+    // A tree we could not enumerate cannot be verified for automatic recovery.
+    pub unlisted: bool,
+    pub access_error: bool,
     pub rules: BTreeSet<String>,
     digest: Sha256,
+    files: BTreeSet<PathBuf>,
+    aliases: Vec<PathBuf>,
     entries: usize,
     bytes: usize,
 }
 
 impl Bundle {
+    fn record_name(&mut self, name: &str) {
+        self.digest.update(name.as_bytes());
+        self.digest.update([0]);
+    }
+
     pub fn unchanged(&self, fd: impl AsFd) -> bool {
         fstat_fd(fd).is_ok_and(|info| info == self.identity)
     }

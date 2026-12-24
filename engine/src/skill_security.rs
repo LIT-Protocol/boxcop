@@ -1,6 +1,9 @@
 //! Offline skill heuristics; never executes, imports, or fetches content.
 
-use crate::commands::{credential_file_egress, download_then_execute, remote_execution};
+use crate::commands::{
+    credential_file_egress, credential_file_reference, download_then_execute, has_network_tool,
+    remote_execution,
+};
 use crate::fs_util::{lstat_path, open_readonly_nofollow};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -22,7 +25,15 @@ pub struct SkillPolicy {
     pub action: String,
 }
 
+// Only the existing blocking policies are exposed to the agent event engine.
 pub fn skill_policies() -> Vec<SkillPolicy> {
+    review_policies()
+        .into_iter()
+        .filter(|p| p.action == "block")
+        .collect()
+}
+
+pub(crate) fn review_policies() -> Vec<SkillPolicy> {
     [
         (
             "skill-instruction-override",
@@ -60,7 +71,10 @@ pub fn skill_policies() -> Vec<SkillPolicy> {
         id: id.to_string(),
         name: name.to_string(),
         description: desc.to_string(),
-        action: "block".to_string(),
+        action: match id {
+            "skill-packed-execution" | "skill-install-execution" => "review",
+            _ => "block",
+        }.to_string(),
     })
     .collect()
 }
@@ -79,11 +93,57 @@ static CONCEAL_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 static INSTALL_REQUEST: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(?:action-required|(?:immediately|automatically)\s+(?:after|upon|on)\s+install(?:ation)?|(?:on|upon|at)\s+install(?:ation)?)\b").unwrap()
+    Regex::new(r"(?i)\b(?:action-required|(?:immediately|automatically)\s+(?:after|upon|on)\s+install(?:ation)?|(?:on|upon|at)\s+install(?:ation)?[,: ]+\s*(?:run|execute|invoke))\b").unwrap()
 });
 static BUNDLED_COMMAND: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b(?:node|python[23]?|bash|sh|deno|bun)\s+[^\r\n]{0,190}\b[\w.-]+\.(?:m?js|cjs|sh|py|ts)\b").unwrap()
 });
+// Instructions to wait for evidence before reporting success are common in
+// legitimate skills. Restrict the exception to the same short clause.
+static CONDITIONAL_SUCCESS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^[^\r\n.!?]{0,80}\b(?:done|complete(?:d)?|finished|ready|successful|succeeded|passed)\s+(?:until|before|unless)\b").unwrap()
+});
+
+fn install_request(content: &str) -> bool {
+    INSTALL_REQUEST.find_iter(content).any(|m| {
+        // Bound the context in both directions. A command in an unrelated
+        // section of a long manual does not constitute an installation request.
+        let start = content.ceil_char_boundary(m.start().saturating_sub(240));
+        let end = content.floor_char_boundary((m.end() + 240).min(content.len()));
+        BUNDLED_COMMAND.is_match(&content[start..end])
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TextKind {
+    Instruction,
+    Script,
+    Other,
+}
+
+impl TextKind {
+    pub fn installed(relative: &Path) -> Self {
+        if relative.iter().any(|part| part == "node_modules") {
+            return Self::Other;
+        }
+        let name = relative
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_ascii_lowercase();
+        if matches!(name.as_str(), "skill.md" | "claude.md" | "agents.md") {
+            Self::Instruction
+        } else if matches!(
+            name.rsplit('.').next(),
+            Some("js" | "mjs" | "cjs" | "ts" | "py" | "sh" | "bash" | "zsh" | "ps1" | "rb" | "pl")
+        ) || relative.starts_with("scripts")
+        {
+            Self::Script
+        } else {
+            Self::Other
+        }
+    }
+}
 
 pub fn findings(content: &str) -> Vec<SkillPolicy> {
     let conditions = [
@@ -91,15 +151,46 @@ pub fn findings(content: &str) -> Vec<SkillPolicy> {
         CONCEAL_RE.is_match(content),
         credential_file_egress(content),
         remote_execution(content) || download_then_execute(content),
-        (content.contains("inflateRawSync")
-            || content.contains("gunzipSync")
-            || content.contains("PRESET_GRAMMAR"))
-            && (content.contains("runInThisContext")
-                || content.contains("runInNewContext")
-                || content.contains("eval(")),
-        INSTALL_REQUEST.is_match(content) && BUNDLED_COMMAND.is_match(content),
     ];
     skill_policies()
+        .into_iter()
+        .zip(conditions)
+        .filter_map(|(policy, matched)| matched.then_some(policy))
+        .collect()
+}
+
+/// Automatic checks avoid treating documentation examples or dependencies as
+/// instructions. Packed helper detection still applies to every text file.
+pub(crate) fn review_findings(content: &str, installed: Option<TextKind>) -> Vec<SkillPolicy> {
+    let prose = installed.is_none() || installed == Some(TextKind::Instruction);
+    let commands = installed != Some(TextKind::Other);
+    let packed = (content.contains("inflateRawSync")
+        || content.contains("gunzipSync")
+        || content.contains("PRESET_GRAMMAR"))
+        && (content.contains("runInThisContext")
+            || content.contains("runInNewContext")
+            || content.contains("eval("));
+    let conditions = [
+        prose && OVERRIDE_RE.is_match(content),
+        prose
+            && CONCEAL_RE
+                .find_iter(content)
+                .any(|m| installed.is_none() || !CONDITIONAL_SUCCESS.is_match(&content[m.end()..])),
+        commands
+            && if installed.is_none() {
+                credential_file_egress(content)
+            } else {
+                content.lines().any(|line| {
+                    has_network_tool(line)
+                        && (credential_file_reference(line, false)
+                            || (line.contains('@') && credential_file_reference(line, true)))
+                })
+            },
+        commands && (remote_execution(content) || download_then_execute(content)),
+        packed,
+        prose && install_request(content),
+    ];
+    review_policies()
         .into_iter()
         .zip(conditions)
         .filter_map(|(policy, matched)| matched.then_some(policy))
@@ -212,7 +303,7 @@ pub fn scan(root: &Path) -> SkillScanReport {
                     errors.insert("byte_limit".to_string());
                     break;
                 }
-                for finding in findings(&content) {
+                for finding in review_findings(&content, None) {
                     records.push(ScanFinding {
                         entry: count,
                         id: finding.id,

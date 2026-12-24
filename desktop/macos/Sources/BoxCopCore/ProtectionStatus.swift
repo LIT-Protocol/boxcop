@@ -28,7 +28,7 @@ public enum LayerID: String, CaseIterable, Codable, Sendable, Identifiable {
         switch self {
         case .installGate: return "Blocks known-malicious npm and PyPI packages before they install."
         case .containment: return "Runs npm install scripts in a sandbox with no network unless allowed."
-        case .outboundControl: return "Records new connections from every app and blocks known malware hosts."
+        case .outboundControl: return "Checks new connections from every app and blocks known malware hosts."
         case .agentChecks: return "Stops risky commands and credential access in Claude Code, Codex and Cursor."
         case .skillProtection: return "Checks installed agent skills and quarantines confirmed malware."
         case .machineHealth: return "Finds outdated and vulnerable software on this Mac."
@@ -159,16 +159,21 @@ public enum LayerRules {
     public enum ExtensionState: Sendable { case unknown, missing, awaitingApproval, installed, upgradeRequired }
 
     public static func outboundControl(bundled: Bool, placementIssue: String? = nil, wanted: Bool, extensionState: ExtensionState, filterEnabled: Bool?,
-                                       reachable: Bool, threatBlocking: Bool, threatError: String? = nil, hosts: Int? = nil) -> LayerStatus {
+                                       reachable: Bool, threatBlocking: Bool, threatError: String? = nil, hosts: Int? = nil, journalAvailable: Bool = true) -> LayerStatus {
         guard bundled else { return .init(.outboundControl, .unavailable, "This build does not include the network extension.") }
         if let placementIssue { return .init(.outboundControl, .needsSetup, placementIssue) }
         if reachable {
             if let threatError { return .init(.outboundControl, .needsSetup, "The threat list could not be loaded: \(threatError)") }
+            if !journalAvailable {
+                return threatBlocking
+                    ? .init(.outboundControl, .on, "Blocking listed hosts. Saving connection history is paused.")
+                    : .init(.outboundControl, .needsSetup, "Saving connection history is paused. Turn on threat blocking.")
+            }
             if threatBlocking { return .init(.outboundControl, .on, hosts.map { "Recording connections and blocking \($0.formatted()) listed hosts." } ?? "Recording connections and blocking listed hosts.") }
             return .init(.outboundControl, .needsSetup, "Connections are recorded but threat blocking is off. Turn on threat blocking.")
         }
         if extensionState == .awaitingApproval { return .init(.outboundControl, .needsSetup, "Approve BoxCop in System Settings, under Login Items & Extensions, Network Extensions.") }
-        if filterEnabled == true { return .init(.outboundControl, .needsSetup, "The network filter is enabled but not answering. Turn outbound control off and on again, or restart your Mac.") }
+        if filterEnabled == true { return .init(.outboundControl, .needsSetup, "The filter is enabled but not answering. Choose Fix to reconnect.") }
         if wanted { return .init(.outboundControl, .needsSetup, extensionState == .installed ? "Allow BoxCop to filter network content when macOS asks." : "Install the network extension and approve it when macOS asks.") }
         return .init(.outboundControl, .off, "Turn on outbound control in BoxCop and approve the network extension.")
     }

@@ -13,7 +13,7 @@ final class NetworkActivityService: @unchecked Sendable {
     private let slots = DispatchSemaphore(value: 256)
     private let blockedSlots = DispatchSemaphore(value: 64)
     private let ownerUID: uid_t
-    private let journal: NetworkActivityJournal
+    private let history = NetworkJournalSession(directory: NetworkActivityService.root)
     private let blockedHistory: NetworkBlockedEventHistory
     private var blockedEventsError: String?
     private var summary = NetworkActivitySummary()
@@ -24,7 +24,6 @@ final class NetworkActivityService: @unchecked Sendable {
     private var recentBlocked: [NetworkActivityEvent] = []
     private var observed: UInt64 = 0
     private var dropped: UInt64 = 0
-    private var failures: UInt64 = 0
     private var blocked: UInt64 = 0
     private var lastFlow: Date?
     private let startedAt = Date()
@@ -33,7 +32,14 @@ final class NetworkActivityService: @unchecked Sendable {
     private var source: DispatchSourceRead?
     private var credentials: CredentialProtection?
 
-    init() throws {
+    /// Never downgrade the shared directory or owner checks to a history warning.
+    static func validateDirectory(_ directory: URL) throws {
+        var info = stat()
+        guard lstat(directory.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR,
+              info.st_uid == geteuid(), info.st_mode & 0o077 == 0 else { throw CocoaError(.fileReadNoPermission) }
+    }
+
+    init(allowOwnerCreation: Bool) throws {
         guard geteuid() == 0 else { throw CocoaError(.fileReadNoPermission) }
         for path in ["/Library", "/Library/Application Support"] {
             var info = stat()
@@ -43,6 +49,7 @@ final class NetworkActivityService: @unchecked Sendable {
                   info.st_mode & 0o022 == 0 else { throw CocoaError(.fileReadNoPermission) }
         }
         if mkdir(Self.root.path, 0o700) != 0 && errno != EEXIST { throw CocoaError(.fileWriteNoPermission) }
+        try Self.validateDirectory(Self.root)
         // One service per machine. Close lockFD if initialization throws before `deinit` can run.
         let acquiredLockFD = open(Self.root.appendingPathComponent("service.lock").path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard acquiredLockFD >= 0 else { throw CocoaError(.fileLocking) }
@@ -52,7 +59,6 @@ final class NetworkActivityService: @unchecked Sendable {
         }
         var initialized = false
         defer { if !initialized { close(acquiredLockFD) } }
-        journal = try NetworkActivityJournal(directory: Self.root)
         let ownerFile = Self.root.appendingPathComponent("activity-owner.txt")
         let fd = open(ownerFile.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         if fd >= 0 {
@@ -63,7 +69,9 @@ final class NetworkActivityService: @unchecked Sendable {
                   let text = String(data: data, encoding: .utf8), let uid = UInt32(text), uid >= 501 else { throw CocoaError(.fileReadNoPermission) }
             ownerUID = uid
         } else {
-            guard errno == ENOENT else { throw CocoaError(.fileReadNoPermission) }
+            // Only the original launch may choose a console user. Another user can
+            // trigger a retry, but cannot become the owner of machine-wide history.
+            guard errno == ENOENT, allowOwnerCreation else { throw CocoaError(.fileReadNoPermission) }
             var uid: uid_t = 0
             var gid: gid_t = 0
             _ = SCDynamicStoreCopyConsoleUser(nil, &uid, &gid)
@@ -72,9 +80,9 @@ final class NetworkActivityService: @unchecked Sendable {
             let data = Data(String(uid).utf8)
             guard FileManager.default.createFile(atPath: ownerFile.path, contents: data, attributes: [.posixPermissions: 0o600]) else { throw CocoaError(.fileWriteNoPermission) }
         }
+        let retained = history.restore()
         lockFD = acquiredLockFD
         initialized = true
-        let retained = try journal.events()
         recent = Array(retained.suffix(100))
         blockedHistory = NetworkBlockedEventHistory(directory: Self.root, recovered: retained)
         recentBlocked = blockedHistory.events
@@ -119,8 +127,7 @@ final class NetworkActivityService: @unchecked Sendable {
             var enriched = event
             enriched.process = NetworkProcessInspection.inspect(processToken)
             enriched.responsibleApp = appToken == processToken ? enriched.process : NetworkProcessInspection.inspect(appToken)
-            do { try journal.append(enriched) }
-            catch { lock.withLock { failures &+= 1 } }
+            history.append(enriched)
             var blockedSnapshot: ([NetworkActivityEvent], String?)?
             if isBlocked {
                 blockedHistory.record(enriched)
@@ -243,22 +250,23 @@ final class NetworkActivityService: @unchecked Sendable {
             return (try? String(decoding: encoder.encode(status), as: UTF8.self)) ?? "Unavailable"
         }
         if command == "network-activity" {
-            let (currentSummary, currentSummaryError) = writer.sync {
+            let (currentSummary, currentSummaryError, journalError, retention, failures) = writer.sync {
                 let count = summary.rows.count
                 summary.prune()
                 if summary.rows.count != count {
                     do { try summaryStore?.save(summary) }
                     catch { summaryError = "Expired statistics could not be removed from the saved checkpoint." }
                 }
-                return (summary, summaryError)
+                return (summary, summaryError, history.warning, history.retentionBytes, history.failures)
             }
             var report = lock.withLock {
                 NetworkActivitySnapshot(events: recent.reversed(), observed: observed, dropped: dropped,
-                    writeFailures: failures, lastFlow: lastFlow, startedAt: startedAt, retentionBytes: journal.limit * 2,
+                    writeFailures: failures, lastFlow: lastFlow, startedAt: startedAt, retentionBytes: retention,
                     threatProtection: threatProtection.status(), blocked: blocked,
                     userRules: threatProtection.userRulePatterns(), userRulesError: threatProtection.userRulesError(),
                     blockedEvents: recentBlocked.reversed(), blockedEventsError: blockedEventsError)
             }
+            report.journalError = journalError
             report.summary = currentSummary
             report.summaryError = currentSummaryError
             return (try? String(decoding: encoder.encode(report), as: UTF8.self)) ?? "Activity unavailable"
@@ -266,20 +274,11 @@ final class NetworkActivityService: @unchecked Sendable {
         if command.hasPrefix("network-workflow ") {
             let token = String(command.dropFirst("network-workflow ".count))
             guard token == "start" || UUID(uuidString: token) != nil else { return "Invalid workflow cursor" }
-            let (lost, failed) = lock.withLock { (dropped, failures) }
-            return writer.sync {
-                do {
-                    let page = NetworkWorkflowPage(retained: try journal.events(), after: UUID(uuidString: token),
-                        loggingDropped: lost, writeFailures: failed, providerStartedAt: startedAt)
-                    return String(decoding: try encoder.encode(page), as: UTF8.self)
-                } catch { return "Network workflow history unavailable" }
-            }
+            let lost = lock.withLock { dropped }
+            return writer.sync { history.workflow(after: UUID(uuidString: token), dropped: lost, startedAt: startedAt) }
         }
         if command == "network-activity-export" {
-            return writer.sync {
-                do { return String(decoding: try encoder.encode(journal.events()), as: UTF8.self) }
-                catch { return "Could not read connection history." }
-            }
+            return writer.sync { history.export() }
         }
         if command == "network-threat-blocking-on" { return threatProtection.setEnabled(true) }
         if command == "network-threat-blocking-off" { return threatProtection.setEnabled(false) }

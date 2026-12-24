@@ -196,7 +196,6 @@ private struct OutboundDetails: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {
-            if !network.provisioningStatus.isEmpty && !network.setupReady { Text(network.provisioningStatus).font(.system(size: 12)).foregroundStyle(Palette.amber) }
             if let snapshot = network.snapshot {
                 if let threat = snapshot.threatProtection {
                     HStack(spacing: 10) {
@@ -253,7 +252,7 @@ private struct OutboundDetails: View {
                 HStack {
                     SectionTitle("Connections by app today")
                     Spacer()
-                    Button("Export history") { network.exportHistory() }.buttonStyle(.quiet).disabled(network.busy)
+                    Button("Export history") { network.exportHistory() }.buttonStyle(.quiet).disabled(network.busy || snapshot.journalError != nil)
                 }
                 if rows.isEmpty {
                     Text("No connections recorded yet today.").font(.system(size: 12)).foregroundStyle(Palette.quiet)
@@ -276,7 +275,9 @@ private struct OutboundDetails: View {
                         .buttonStyle(.plain).font(.system(size: 11.5, weight: .medium)).foregroundStyle(Palette.accent)
                     if showAll { NetworkSummaryView(summary: snapshot.summary, error: snapshot.summaryError) }
                 }
-                if snapshot.dropped > 0 || snapshot.writeFailures > 0 {
+                if let journalError = snapshot.journalError {
+                    Text(journalError).font(.system(size: 11.5)).foregroundStyle(Palette.amber).fixedSize(horizontal: false, vertical: true)
+                } else if snapshot.dropped > 0 || snapshot.writeFailures > 0 {
                     Text("Some history is missing: \(snapshot.dropped) records were dropped and \(snapshot.writeFailures) could not be saved since the extension started.")
                         .font(.system(size: 11.5)).foregroundStyle(Palette.amber)
                 }

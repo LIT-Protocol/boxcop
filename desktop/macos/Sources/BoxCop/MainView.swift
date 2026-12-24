@@ -128,11 +128,11 @@ struct OverviewView: View {
                                 if index > 0 { RowDivider() }
                                 HStack(spacing: 10) {
                                     Image(systemName: item.icon).font(.system(size: 12)).foregroundStyle(Palette.amber).frame(width: 18)
-                                    Text(item.text).font(.system(size: 12.5)).lineLimit(1).truncationMode(.middle)
+                                    Text(item.text).font(.system(size: 12.5)).fixedSize(horizontal: false, vertical: true)
                                     Spacer(minLength: 8)
                                     Button(item.button) { model.perform(item.action) }.buttonStyle(.primary)
                                 }
-                                .padding(.horizontal, 12).frame(height: 36)
+                                .padding(.horizontal, 12).padding(.vertical, 6).frame(minHeight: 36)
                             }
                         }
                     }
@@ -193,13 +193,17 @@ struct OverviewView: View {
     }
 
     private func layerRow(_ layer: LayerStatus) -> some View {
+        let historyPaused = layer.id == .outboundControl && model.network.snapshot?.journalError != nil
+        let showDetail = layer.state != .off && (layer.state != .on || historyPaused)
         let busy = model.busyLayers.contains(layer.id) || (layer.id == .outboundControl && model.network.busy)
         return HStack(spacing: 11) {
             Image(systemName: layer.id.icon).font(.system(size: 14)).foregroundStyle(layer.state == .on ? Palette.accent : Palette.quiet).frame(width: 22)
             VStack(alignment: .leading, spacing: 1) {
                 Text(layer.id.name).font(.system(size: 13, weight: .semibold))
-                Text(layer.state == .on || layer.state == .off ? layer.id.summary : layer.detail)
-                    .font(.system(size: 11.5)).foregroundStyle(Palette.quiet).lineLimit(1)
+                Text(showDetail ? layer.detail : layer.id.summary)
+                    .font(.system(size: 11.5)).foregroundStyle(Palette.quiet)
+                    .lineLimit(layer.id == .outboundControl && showDetail ? nil : 1)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             Spacer(minLength: 8)
             StatePill(state: layer.state)
@@ -211,7 +215,7 @@ struct OverviewView: View {
             .disabled(busy)
             .frame(width: 68, alignment: .trailing)
         }
-        .padding(.horizontal, 12).frame(height: 44)
+        .padding(.horizontal, 12).padding(.vertical, 5).frame(minHeight: 44)
         .help(layer.detail)
     }
 }

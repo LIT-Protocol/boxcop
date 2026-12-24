@@ -166,6 +166,10 @@ struct NeedsYouItem: Identifiable {
         case .missing: extensionState = .missing
         default: extensionState = network.setupPhase == .extensionApproval ? .awaitingApproval : .unknown
         }
+        let outbound = LayerRules.outboundControl(bundled: capabilities.networkExtension, placementIssue: capabilities.networkPlacementIssue,
+                                                   wanted: wants(.outboundControl), extensionState: extensionState, filterEnabled: network.filterEnabled,
+                                                   reachable: network.setupReady, threatBlocking: threat?.enabled ?? false, threatError: threat?.error, hosts: threat?.domainCount,
+                                                   journalAvailable: network.snapshot?.journalError == nil)
         let all = [
             LayerRules.installGate(engineAvailable: capabilities.engine, engineRunning: running, wanted: wants(.installGate),
                                    configured: packageStatus?.configured, routed: packageStatus?.routed ?? false, listening: packageStatus?.active ?? false,
@@ -173,9 +177,7 @@ struct NeedsYouItem: Identifiable {
                                    busy: packageStatus?.busy == true, summary: packageStatus?.summary),
             LayerRules.containment(engineAvailable: capabilities.engine, engineRunning: running, wanted: wants(.containment),
                                    routed: scriptStatus?.routed ?? false, listening: scriptStatus?.active ?? false),
-            LayerRules.outboundControl(bundled: capabilities.networkExtension, placementIssue: capabilities.networkPlacementIssue,
-                                       wanted: wants(.outboundControl), extensionState: extensionState, filterEnabled: network.filterEnabled,
-                                       reachable: network.setupReady, threatBlocking: threat?.enabled ?? false, threatError: threat?.error, hosts: threat?.domainCount),
+            network.setupStatus(outbound),
             LayerRules.skillProtection(engineAvailable: capabilities.engine, wanted: wants(.skillProtection),
                                        checked: skills.report != nil && !skills.failed, incomplete: skills.incomplete,
                                        checking: skills.busy, paused: paused),
@@ -230,12 +232,14 @@ struct NeedsYouItem: Identifiable {
         }
         for layer in layers where layer.state == .needsSetup {
             switch layer.id {
-            case .outboundControl where network.extensionState == .awaitingApproval || network.setupPhase == .extensionApproval:
+            case .outboundControl where network.needsExtensionApproval:
                 items.append(.init(id: "network", icon: "network", text: "macOS is waiting for you to approve the network extension.", button: "Open Settings", action: .openNetworkSettings))
             case .agentChecks where agentsLoaded:
                 items.append(.init(id: "hooks", icon: "terminal", text: layer.detail.replacingOccurrences(of: " Choose Fix.", with: "").replacingOccurrences(of: " Choose Fix to connect.", with: ""), button: "Repair", action: .repairHooks))
             case .skillProtection:
                 items.append(.init(id: "skill-coverage", icon: layer.id.icon, text: layer.detail, button: "Open Health", action: .openHealth))
+            case .outboundControl where network.busy:
+                continue
             case .outboundControl, .installGate, .containment:
                 guard !busyLayers.contains(layer.id), engineState != .starting else { continue }
                 items.append(.init(id: layer.id.rawValue, icon: "wrench.and.screwdriver", text: "\(layer.id.name): \(layer.detail)", button: "Fix", action: .fix(layer.id)))
@@ -472,7 +476,7 @@ struct NeedsYouItem: Identifiable {
             if engineState == .running { Task { await reconcile() } } else { restartEngine() }
         case .outboundControl:
             setWanted(.outboundControl, true)
-            if network.extensionState == .awaitingApproval { network.provisioning.openApprovalSettings() }
+            if network.needsExtensionApproval { network.provisioning.openApprovalSettings() }
             else if network.setupReady { network.setThreatBlocking(true) }
             else { network.enable() }
         case .agentChecks: setWanted(.agentChecks, true); changeHooks(.install)

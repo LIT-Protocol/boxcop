@@ -65,6 +65,8 @@ public struct NetworkActivityEvent: Codable, Identifiable, Sendable {
 }
 /// Commands on the extension's control socket.
 public enum NetworkControlCommand {
+    /// Payload-free wakeup only. No settings or data travel over Darwin notifications.
+    public static let retryServiceNotification = "local.boxcop.network.retry-service"
     /// Commands that change a protection. The peer's user id is not enough for these: the
     /// software BoxCop restrains runs as that same user. Only the signed app may send them.
     public static func requiresSignedController(_ command: String) -> Bool {
@@ -77,6 +79,7 @@ public enum NetworkControlCommand {
 public struct NetworkActivitySnapshot: Codable, Sendable {
     public var summary: NetworkActivitySummary?
     public var summaryError: String?
+    public var journalError: String?
     public let mode: String
     public let events: [NetworkActivityEvent]
     public let observed: UInt64

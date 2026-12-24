@@ -47,9 +47,9 @@ fn receipt(vault: &OwnedFd, id: &str) -> io::Result<Held> {
     Ok(held)
 }
 
-/// Moving a directory across parents on macOS may require owner write
-/// permission on the directory itself. Retry only for our own read-only
-/// directory, pin the inode, and restore its mode even on a failed rename.
+/// Moving a directory across parents can require write permission on the
+/// directory itself to update its parent link. Retry only for our own
+/// read-only directory, pin the inode, and restore its mode even on failure.
 fn move_verified(
     from: &OwnedFd,
     name: &str,
@@ -62,7 +62,6 @@ fn move_verified(
     }
     let rename = || renameat_with(from, name, to, dest, RenameFlags::NOREPLACE);
     let result = rename();
-    #[cfg(target_os = "macos")]
     if matches!(
         result,
         Err(rustix::io::Errno::ACCESS | rustix::io::Errno::PERM)

@@ -66,8 +66,8 @@ restore. BoxCop still checks that file against the malware list.
 
 An atomic move takes the skill out of its original folder, including any local
 edits inside it. Shared links may be dangling until restore. Lockfiles are left
-alone. If macOS requires it, BoxCop temporarily adds owner write permission to
-a read-only skill directory you own and resets its mode after the move attempt.
+alone. If the move requires it, BoxCop temporarily adds owner write permission
+to a read-only skill directory you own and resets its mode after the move attempt.
 Projects on a different filesystem from the quarantine folder cannot use
 this move. Quarantine does not sandbox the stored bytes or revoke access for
 processes running as the same user. Review quarantined items before deleting

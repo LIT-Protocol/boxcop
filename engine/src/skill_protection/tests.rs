@@ -386,6 +386,12 @@ fn readonly_owned_directory_retains_mode_on_move_and_on_restore_collision() {
     lab.confirm(b"inert fixture");
     fs::set_permissions(&skill, fs::Permissions::from_mode(0o555)).unwrap();
     let report = lab.scan(Action::Protect).unwrap();
+    assert_eq!(
+        report.quarantined.len(),
+        1,
+        "{}",
+        serde_json::to_string(&report).unwrap()
+    );
     let id = &report.quarantined[0].id;
     let held = lab.state.join("quarantine").join(id);
     let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;

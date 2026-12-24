@@ -27,7 +27,8 @@ enum StatusCommand {
             LayerRules.containment(engineAvailable: engine, engineRunning: running, wanted: wants(.containment),
                                    routed: protection?.scripts.routed ?? false, listening: protection?.scripts.listening ?? false),
             LayerRules.outboundControl(bundled: bundled || snapshot != nil, wanted: wants(.outboundControl), extensionState: .unknown, filterEnabled: nil,
-                                       reachable: snapshot != nil, threatBlocking: threat?.enabled ?? false, threatError: threat?.error, hosts: threat?.domainCount),
+                                       reachable: snapshot != nil, threatBlocking: threat?.enabled ?? false, threatError: threat?.error, hosts: threat?.domainCount,
+                                       journalAvailable: snapshot?.journalError == nil),
             LayerRules.machineHealth(engineAvailable: engine, wanted: wants(.machineHealth),
                                      hasReport: FileManager.default.fileExists(atPath: SoftwareInventory.cacheURL.path))
         ]

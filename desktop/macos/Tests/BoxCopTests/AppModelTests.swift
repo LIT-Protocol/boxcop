@@ -20,6 +20,110 @@ final class AppModelTests: XCTestCase {
         XCTAssertNotNil(menu.dot)
     }
 
+    @MainActor func testOutboundRepairRetriesServiceWithoutReconfiguringEnabledFilter() async throws {
+        let model = try Fixtures.model(.protected)
+        let network = model.network
+        let reply = try XCTUnwrap(network.snapshot)
+        network.snapshot = nil
+        XCTAssertTrue(model.needsYou.contains { $0.id == LayerID.outboundControl.rawValue })
+        var wakes = 0
+        var polls = 0
+        await network.connect(configure: { XCTFail("The installed filter is already enabled"); return false },
+                              wake: { wakes += 1 }, check: {
+            polls += 1
+            XCTAssertEqual(model.layer(.outboundControl).state, .working)
+            XCTAssertFalse(model.needsYou.contains { $0.id == LayerID.outboundControl.rawValue })
+            XCTAssertEqual(model.summary.overall, .partlyProtected)
+            if polls == 3 { network.snapshot = reply }
+        }, delay: .zero)
+        XCTAssertEqual(wakes, polls)
+        XCTAssertEqual(polls, 3)
+        XCTAssertEqual(model.layer(.outboundControl).state, .on)
+        XCTAssertEqual(network.setupPhase, .idle)
+    }
+
+    @MainActor func testOutboundVerificationJoinsPeriodicRefresh() async throws {
+        let network = try Fixtures.model(.protected).network
+        let reply = network.snapshot
+        network.snapshot = nil
+        let reading = expectation(description: "periodic status read started")
+        var resume: CheckedContinuation<Void, Never>?
+        let tick = Task {
+            await network.refresh {
+                await withCheckedContinuation {
+                    resume = $0
+                    reading.fulfill()
+                }
+                network.snapshot = reply
+            }
+        }
+        await fulfillment(of: [reading], timeout: 5)
+        var checks = 0
+        await network.connect(configure: { XCTFail("Already enabled"); return false }, wake: {}, check: {
+            checks += 1
+            resume?.resume()
+            resume = nil
+            await network.refresh { XCTFail("Started a second status read") }
+            XCTAssertTrue(network.setupReady)
+        }, delay: .zero)
+        await tick.value
+        XCTAssertEqual(checks, 1)
+        XCTAssertEqual(network.setupPhase, .idle)
+    }
+
+    @MainActor func testOutboundSetupDoesNotClaimSuccessAfterSavingPreferences() async throws {
+        let model = try Fixtures.model(.protected)
+        let network = model.network
+        let reply = network.snapshot
+        network.snapshot = nil
+        network.filterEnabled = false
+        var polls = 0
+        await network.connect(configure: { network.filterEnabled = true; return true },
+                              wake: { XCTAssertTrue(network.filterEnabled) },
+                              check: { polls += 1 }, delay: .zero)
+        XCTAssertGreaterThan(polls, 1)
+        XCTAssertEqual(model.layer(.outboundControl).state, .needsSetup)
+        XCTAssertTrue(model.needsYou.contains { $0.text.contains("Restart your Mac") })
+        network.snapshot = reply
+        XCTAssertEqual(model.layer(.outboundControl).state, .on)
+        XCTAssertTrue(model.needsYou.isEmpty)
+    }
+
+    @MainActor func testOutboundRepairPreservesMacOSApprovalAndFailureDetails() async throws {
+        let model = try Fixtures.model(.protected)
+        let network = model.network
+        network.extensionState = .upgradeRequired
+        network.snapshot = nil
+        await network.connect(configure: {
+            network.setupPhase = .failed("macOS requires a restart to finish this change.")
+            return false
+        }, wake: { XCTFail("Activation failed") }, check: {})
+        XCTAssertTrue(model.needsYou.contains { $0.text.contains("macOS requires a restart") })
+        network.extensionState = .awaitingApproval
+        XCTAssertEqual(model.needsYou.first?.button, "Open Settings")
+    }
+
+    @MainActor func testCompletedUpgradeOffersReconnectInsteadOfRepeatingApproval() throws {
+        let model = try Fixtures.model(.partly)
+        let network = model.network
+        XCTAssertEqual(network.setupPhase, .extensionApproval)
+        XCTAssertEqual(model.needsYou.first?.button, "Open Settings")
+        network.extensionState = .installed
+        network.filterEnabled = true
+        XCTAssertFalse(network.setupReady)
+        XCTAssertEqual(model.needsYou.first?.button, "Fix")
+        XCTAssertTrue(model.needsYou.first?.text.contains("reconnect") == true)
+    }
+
+    @MainActor func testUnavailableJournalDoesNotClaimRecordingOrDisableBlocking() throws {
+        let model = try Fixtures.model(.protected)
+        model.network.snapshot?.journalError = "Cannot open the journal."
+        let layer = model.layer(.outboundControl)
+        XCTAssertEqual(layer.state, .on)
+        XCTAssertTrue(layer.detail.contains("Saving connection history is paused"))
+        XCTAssertTrue(model.needsYou.isEmpty)
+    }
+
     @MainActor func testPackageSetupOffersRepairOnlyAfterTheWorkerFinishes() throws {
         let model = try Fixtures.model(.protected)
         for busy in [true, false] {

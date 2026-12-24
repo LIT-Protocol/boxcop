@@ -24,6 +24,15 @@ extension version, the filter settings and the observation service, and reports
 the layer as "Needs setup", with the missing step, when any of them is missing.
 In a limited-development build the layer is "Unavailable".
 
+If the local control service fails to start during an upgrade, the extension
+retries after one second, doubling the delay up to one minute. Only the initial
+launch can choose a history owner. Retries require the saved owner.
+
+If the filter is enabled but the app cannot reach it, choose **Fix**. BoxCop
+asks the installed extension to retry sooner and checks for a live response.
+This keeps the filter enabled. If the extension still does not answer, restart
+the Mac and reopen BoxCop.
+
 A hostname match is evaluated synchronously from an immutable in-memory list,
 independently of process inspection and log writes. Unknown process identity, a
 full logging queue or an unwritable journal cannot bypass a domain block or cause
@@ -164,6 +173,15 @@ reports the error under Protections without counting it against raw
 connection-journal write failures. On startup, any blocked flows still present
 in the retained connection journal and missing from `blocked-connections.jsonl` are merged back in. This is a bounded local history,
 not a tamper-proof audit trail or a guarantee of crash durability.
+
+If the raw connection journal cannot be opened or replayed, the extension
+continues serving controls and recent events without appending to that journal.
+Protections shows a warning and disables export. If the Keychain is unavailable,
+the writer retries when a connection arrives after one minute. Once access
+returns, it reports the gap and resumes recording. Unreadable records stay in
+place for recovery. The separate blocked-event history and daily summaries can
+still be saved. Directory ownership, permissions
+and the configuring user are always checked before the control service starts.
 
 Under Protections, outbound control lists today's connections by app, with the
 number of hosts and attempts for each. Blocked attempts appear in Events with the

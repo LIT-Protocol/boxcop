@@ -5,7 +5,7 @@ import SystemExtensions
 import NetworkExtension
 
 /// Where a network setup request stands with macOS.
-enum NetworkSetupPhase: Equatable { case idle, extensionApproval, filterApproval, declined, failed(String) }
+enum NetworkSetupPhase: Equatable { case idle, activating, extensionApproval, filterApproval, verifying, declined, failed(String) }
 
 /// macOS owns installation/approval. No sudo scripts or SIP changes on customer Macs.
 @MainActor final class ProtectionProvisioning: NSObject, OSSystemExtensionRequestDelegate {
@@ -24,7 +24,10 @@ enum NetworkSetupPhase: Equatable { case idle, extensionApproval, filterApproval
     }
     func activate(_ identifier: String) async -> Bool {
         if let setupIssue { update(setupIssue); return false }
-        guard continuation == nil else { return false }
+        guard continuation == nil else {
+            update("A system extension request is already in progress. Wait for it to finish and try again.")
+            return false
+        }
         return await withCheckedContinuation { continuation in
             self.continuation = continuation
             let request = OSSystemExtensionRequest.activationRequest(forExtensionWithIdentifier: identifier, queue: .main)
@@ -33,7 +36,8 @@ enum NetworkSetupPhase: Equatable { case idle, extensionApproval, filterApproval
         }
     }
     func enableNetworkFilter() async -> Bool {
-        phaseChanged(.idle)
+        phaseChanged(.activating)
+        update("Activating the network extension…")
         activationFailure = nil
         guard await activate(NetworkFilterControl.identifier) else { phaseChanged(activationFailure.map { .failed($0) } ?? .declined); return false }
         // macOS starts the observer only after enabling its configuration.
@@ -52,7 +56,7 @@ enum NetworkSetupPhase: Equatable { case idle, extensionApproval, filterApproval
             manager.localizedDescription = "BoxCop outbound control"
             manager.isEnabled = true
             try await manager.saveToPreferences()
-            update("Outbound control is on for all apps.")
+            update("")
             phaseChanged(.idle)
             return true
         } catch {

@@ -276,8 +276,7 @@ private struct OutboundDetails: View {
                 }
                 if let journalError = snapshot.journalError {
                     Text(journalError).font(.system(size: 11.5)).foregroundStyle(Palette.amber).fixedSize(horizontal: false, vertical: true)
-                }
-                if snapshot.dropped > 0 || snapshot.writeFailures > 0 {
+                } else if snapshot.dropped > 0 || snapshot.writeFailures > 0 {
                     Text("Some history is missing: \(snapshot.dropped) records were dropped and \(snapshot.writeFailures) could not be saved since the extension started.")
                         .font(.system(size: 11.5)).foregroundStyle(Palette.amber)
                 }

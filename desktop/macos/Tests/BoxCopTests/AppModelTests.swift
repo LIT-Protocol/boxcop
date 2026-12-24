@@ -36,9 +36,38 @@ final class AppModelTests: XCTestCase {
             XCTAssertEqual(model.summary.overall, .partlyProtected)
             if polls == 3 { network.snapshot = reply }
         }, delay: .zero)
-        XCTAssertEqual(wakes, 1)
+        XCTAssertEqual(wakes, polls)
         XCTAssertEqual(polls, 3)
         XCTAssertEqual(model.layer(.outboundControl).state, .on)
+        XCTAssertEqual(network.setupPhase, .idle)
+    }
+
+    @MainActor func testOutboundVerificationJoinsPeriodicRefresh() async throws {
+        let network = try Fixtures.model(.protected).network
+        let reply = network.snapshot
+        network.snapshot = nil
+        let reading = expectation(description: "periodic status read started")
+        var resume: CheckedContinuation<Void, Never>?
+        let tick = Task {
+            await network.refresh {
+                await withCheckedContinuation {
+                    resume = $0
+                    reading.fulfill()
+                }
+                network.snapshot = reply
+            }
+        }
+        await fulfillment(of: [reading], timeout: 5)
+        var checks = 0
+        await network.connect(configure: { XCTFail("Already enabled"); return false }, wake: {}, check: {
+            checks += 1
+            resume?.resume()
+            resume = nil
+            await network.refresh { XCTFail("Started a second status read") }
+            XCTAssertTrue(network.setupReady)
+        }, delay: .zero)
+        await tick.value
+        XCTAssertEqual(checks, 1)
         XCTAssertEqual(network.setupPhase, .idle)
     }
 

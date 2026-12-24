@@ -43,7 +43,7 @@ import UniformTypeIdentifiers
     }
 
     private let inspection = NetworkExtensionInspection()
-    private var refreshing = false
+    private var refreshTask: Task<Void, Never>?
     let provisioning = ProtectionProvisioning()
     init() {
         provisioning.update = { [weak self] in self?.provisioningStatus = $0 }
@@ -55,20 +55,30 @@ import UniformTypeIdentifiers
         guard provisioning.available, !busy else { return }
         busy = true
         defer { busy = false }
-        if await inspection.inspect() == .upgradeRequired {
-            let activated = await provisioning.activate(NetworkFilterControl.identifier)
-            setupPhase = activated ? .idle : .failed(provisioningStatus)
+        guard await inspection.inspect() == .upgradeRequired else {
+            await refresh()
+            return
         }
+        setupPhase = .activating
+        let activated = await provisioning.activate(NetworkFilterControl.identifier)
+        setupPhase = activated ? .verifying : .failed(provisioningStatus)
         await refresh()
+        if activated {
+            if filterEnabled && !setupReady { wakeService() }
+            setupPhase = .idle
+        }
     }
+
+    private func wakeService() {
+        notify_post(NetworkControlCommand.retryServiceNotification)
+    }
+
     func enable() {
         guard !busy else { return }
         busy = true
         Task {
             defer { busy = false }
-            await connect(configure: provisioning.enableNetworkFilter,
-                          wake: { notify_post(NetworkControlCommand.retryServiceNotification) },
-                          check: refresh)
+            await connect(configure: provisioning.enableNetworkFilter, wake: wakeService, check: refresh)
         }
     }
 
@@ -85,12 +95,12 @@ import UniformTypeIdentifiers
             }
         }
         setupPhase = .verifying
-        wake()
         let deadline = ContinuousClock.now + .seconds(5)
         for attempt in 0...10 {
             if attempt > 0 {
                 do { try await Task.sleep(for: delay) } catch { setupPhase = .idle; return }
             }
+            wake()
             await check()
             if setupReady { setupPhase = .idle; return }
             if ContinuousClock.now >= deadline { break }
@@ -191,9 +201,21 @@ import UniformTypeIdentifiers
     }
 
     func refresh() async {
-        guard !refreshing else { return }
-        refreshing = true
-        defer { refreshing = false }
+        await refresh(using: readStatus)
+    }
+
+    // A verification poll that overlaps the periodic refresh needs its result.
+    func refresh(using read: @escaping @MainActor () async -> Void) async {
+        if let refreshTask { return await refreshTask.value }
+        let task = Task {
+            defer { refreshTask = nil }
+            await read()
+        }
+        refreshTask = task
+        await task.value
+    }
+
+    private func readStatus() async {
         if provisioning.available { extensionState = await inspection.inspect() }
         let credentialReply = await NetworkServiceClient.send("credential-protection-status")
         credentials = credentialReply?.data(using: .utf8).flatMap { try? JSONDecoder().decode(CredentialProtectionStatus.self, from: $0) }

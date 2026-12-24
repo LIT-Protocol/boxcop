@@ -45,10 +45,14 @@ let networkBootSessionID: String? = {
 // without waiting for disk, Keychain, or the previous extension to release its lock.
 final class ActivityServiceStartup<Service> {
     private let notification: String
-    private let launch: () throws -> Service
+    private let launch: (_ firstAttempt: Bool) throws -> Service
+    private let schedule: (DispatchTime, DispatchWorkItem) -> Void
 
-    init(notification: String, launch: @escaping () throws -> Service) {
+    init(notification: String,
+         schedule: @escaping (DispatchTime, DispatchWorkItem) -> Void = { DispatchQueue.main.asyncAfter(deadline: $0, execute: $1) },
+         launch: @escaping (_ firstAttempt: Bool) throws -> Service) {
         self.notification = notification
+        self.schedule = schedule
         self.launch = launch
     }
 
@@ -57,35 +61,42 @@ final class ActivityServiceStartup<Service> {
     var current: Service? { lock.withLock { service } }
     private var retryToken: Int32?
     private var nextAttempt = DispatchTime.now()
-    private var didScheduleAutomaticRetry = false
-    private var retryPending = false
+    private var backoff = 0
+    private var pending: (deadline: DispatchTime, work: DispatchWorkItem)?
     private let logger = Logger(subsystem: "local.sentinel.endpoint.network-filter", category: "activity")
 
-    private func scheduleRetry() {
-        guard !retryPending, current == nil else { return }
-        retryPending = true
-        DispatchQueue.main.asyncAfter(deadline: nextAttempt) { [self] in
-            retryPending = false
-            start()
+    // A wakeup can bring a delayed retry forward, but never postpone or duplicate it.
+    private func scheduleRetry(at deadline: DispatchTime) {
+        guard current == nil else { return }
+        if let pending, pending.deadline <= deadline { return }
+        pending?.work.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            self?.pending = nil
+            self?.start()
         }
+        pending = (deadline, work)
+        schedule(deadline, work)
     }
 
     func start() {
-        guard current == nil, !retryPending else { return }
+        guard current == nil, pending == nil else { return }
         // Anyone can post a wakeup. Rate-limit retries and run the same ownership,
         // lock and peer checks as at launch. Never touch a running service.
         do {
-            let candidate = try launch()
+            let candidate = try launch(backoff == 0)
             lock.withLock { service = candidate }
             if let retryToken { notify_cancel(retryToken) }
         } catch {
             let failure = error as NSError
             logger.error("Control service startup failed (\(failure.domain, privacy: .public) \(failure.code)).")
-            nextAttempt = .now() + .seconds(1)
+            let now = DispatchTime.now()
+            nextAttempt = now + .seconds(1)
+            backoff = min(60, max(1, backoff * 2))
             if retryToken == nil {
                 var token: Int32 = -1
                 let status = notify_register_dispatch(notification, &token, .main) { [weak self] _ in
-                    self?.scheduleRetry()
+                    guard let self else { return }
+                    scheduleRetry(at: nextAttempt)
                 }
                 if status == NOTIFY_STATUS_OK {
                     retryToken = token
@@ -93,16 +104,13 @@ final class ActivityServiceStartup<Service> {
                     logger.error("Could not register for control service retries (\(status)).")
                 }
             }
-            // Retry once even if notification registration also failed during startup.
-            guard !didScheduleAutomaticRetry else { return }
-            didScheduleAutomaticRetry = true
-            scheduleRetry()
+            scheduleRetry(at: now + .seconds(backoff))
         }
     }
 }
 
-let activityService = ActivityServiceStartup(notification: NetworkControlCommand.retryServiceNotification) {
-    let candidate = try NetworkActivityService()
+let activityService = ActivityServiceStartup(notification: NetworkControlCommand.retryServiceNotification) { firstAttempt in
+    let candidate = try NetworkActivityService(allowOwnerCreation: firstAttempt)
     try candidate.start()
     return candidate
 }

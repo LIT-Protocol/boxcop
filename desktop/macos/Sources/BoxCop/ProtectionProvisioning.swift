@@ -24,7 +24,10 @@ enum NetworkSetupPhase: Equatable { case idle, activating, extensionApproval, fi
     }
     func activate(_ identifier: String) async -> Bool {
         if let setupIssue { update(setupIssue); return false }
-        guard continuation == nil else { return false }
+        guard continuation == nil else {
+            update("A system extension request is already in progress. Wait for it to finish and try again.")
+            return false
+        }
         return await withCheckedContinuation { continuation in
             self.continuation = continuation
             let request = OSSystemExtensionRequest.activationRequest(forExtensionWithIdentifier: identifier, queue: .main)

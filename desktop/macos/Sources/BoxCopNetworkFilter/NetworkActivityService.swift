@@ -1,7 +1,6 @@
 import Foundation
 import Darwin
 import SystemConfiguration
-import os
 import BoxCopCore
 
 /// Machine-wide extension control and journal service. Flow callbacks never wait for this queue.
@@ -14,7 +13,7 @@ final class NetworkActivityService: @unchecked Sendable {
     private let slots = DispatchSemaphore(value: 256)
     private let blockedSlots = DispatchSemaphore(value: 64)
     private let ownerUID: uid_t
-    private let journal: NetworkActivityJournal?
+    private let history = NetworkJournalSession(directory: NetworkActivityService.root)
     private let blockedHistory: NetworkBlockedEventHistory
     private var blockedEventsError: String?
     private var summary = NetworkActivitySummary()
@@ -25,7 +24,6 @@ final class NetworkActivityService: @unchecked Sendable {
     private var recentBlocked: [NetworkActivityEvent] = []
     private var observed: UInt64 = 0
     private var dropped: UInt64 = 0
-    private var failures: UInt64 = 0
     private var blocked: UInt64 = 0
     private var lastFlow: Date?
     private let startedAt = Date()
@@ -41,20 +39,7 @@ final class NetworkActivityService: @unchecked Sendable {
               info.st_uid == geteuid(), info.st_mode & 0o077 == 0 else { throw CocoaError(.fileReadNoPermission) }
     }
 
-    /// Do not append to a journal that could not be authenticated and replayed.
-    static func restoreHistory(in directory: URL, encryption: JournalEncryption? = nil) -> (NetworkActivityJournal?, [NetworkActivityEvent]) {
-        do {
-            let journal = try NetworkActivityJournal(directory: directory, encryption: encryption)
-            return (journal, try journal.events())
-        } catch {
-            let failure = error as NSError
-            Logger(subsystem: "local.sentinel.endpoint.network-filter", category: "activity")
-                .error("Connection history unavailable (\(failure.domain, privacy: .public) \(failure.code)).")
-            return (nil, [])
-        }
-    }
-
-    init() throws {
+    init(allowOwnerCreation: Bool) throws {
         guard geteuid() == 0 else { throw CocoaError(.fileReadNoPermission) }
         for path in ["/Library", "/Library/Application Support"] {
             var info = stat()
@@ -84,7 +69,9 @@ final class NetworkActivityService: @unchecked Sendable {
                   let text = String(data: data, encoding: .utf8), let uid = UInt32(text), uid >= 501 else { throw CocoaError(.fileReadNoPermission) }
             ownerUID = uid
         } else {
-            guard errno == ENOENT else { throw CocoaError(.fileReadNoPermission) }
+            // Only the original launch may choose a console user. Another user can
+            // trigger a retry, but cannot become the owner of machine-wide history.
+            guard errno == ENOENT, allowOwnerCreation else { throw CocoaError(.fileReadNoPermission) }
             var uid: uid_t = 0
             var gid: gid_t = 0
             _ = SCDynamicStoreCopyConsoleUser(nil, &uid, &gid)
@@ -93,8 +80,7 @@ final class NetworkActivityService: @unchecked Sendable {
             let data = Data(String(uid).utf8)
             guard FileManager.default.createFile(atPath: ownerFile.path, contents: data, attributes: [.posixPermissions: 0o600]) else { throw CocoaError(.fileWriteNoPermission) }
         }
-        let (restored, retained) = Self.restoreHistory(in: Self.root)
-        journal = restored
+        let retained = history.restore()
         lockFD = acquiredLockFD
         initialized = true
         recent = Array(retained.suffix(100))
@@ -141,7 +127,7 @@ final class NetworkActivityService: @unchecked Sendable {
             var enriched = event
             enriched.process = NetworkProcessInspection.inspect(processToken)
             enriched.responsibleApp = appToken == processToken ? enriched.process : NetworkProcessInspection.inspect(appToken)
-            if (try? journal?.append(enriched)) == nil { lock.withLock { failures &+= 1 } }
+            history.append(enriched)
             var blockedSnapshot: ([NetworkActivityEvent], String?)?
             if isBlocked {
                 blockedHistory.record(enriched)
@@ -264,48 +250,35 @@ final class NetworkActivityService: @unchecked Sendable {
             return (try? String(decoding: encoder.encode(status), as: UTF8.self)) ?? "Unavailable"
         }
         if command == "network-activity" {
-            let (currentSummary, currentSummaryError) = writer.sync {
+            let (currentSummary, currentSummaryError, journalError, retention, failures) = writer.sync {
                 let count = summary.rows.count
                 summary.prune()
                 if summary.rows.count != count {
                     do { try summaryStore?.save(summary) }
                     catch { summaryError = "Expired statistics could not be removed from the saved checkpoint." }
                 }
-                return (summary, summaryError)
+                return (summary, summaryError, history.warning, history.retentionBytes, history.failures)
             }
             var report = lock.withLock {
                 NetworkActivitySnapshot(events: recent.reversed(), observed: observed, dropped: dropped,
-                    writeFailures: failures, lastFlow: lastFlow, startedAt: startedAt, retentionBytes: (journal?.limit ?? 0) * 2,
+                    writeFailures: failures, lastFlow: lastFlow, startedAt: startedAt, retentionBytes: retention,
                     threatProtection: threatProtection.status(), blocked: blocked,
                     userRules: threatProtection.userRulePatterns(), userRulesError: threatProtection.userRulesError(),
                     blockedEvents: recentBlocked.reversed(), blockedEventsError: blockedEventsError)
             }
-            if journal == nil {
-                report.journalError = "BoxCop couldn’t open the connection journal. Recording and export of full connection history are paused. Restart your Mac to retry."
-            }
+            report.journalError = journalError
             report.summary = currentSummary
             report.summaryError = currentSummaryError
             return (try? String(decoding: encoder.encode(report), as: UTF8.self)) ?? "Activity unavailable"
         }
         if command.hasPrefix("network-workflow ") {
-            guard let journal else { return "Network workflow history unavailable" }
             let token = String(command.dropFirst("network-workflow ".count))
             guard token == "start" || UUID(uuidString: token) != nil else { return "Invalid workflow cursor" }
-            let (lost, failed) = lock.withLock { (dropped, failures) }
-            return writer.sync {
-                do {
-                    let page = NetworkWorkflowPage(retained: try journal.events(), after: UUID(uuidString: token),
-                        loggingDropped: lost, writeFailures: failed, providerStartedAt: startedAt)
-                    return String(decoding: try encoder.encode(page), as: UTF8.self)
-                } catch { return "Network workflow history unavailable" }
-            }
+            let lost = lock.withLock { dropped }
+            return writer.sync { history.workflow(after: UUID(uuidString: token), dropped: lost, startedAt: startedAt) }
         }
         if command == "network-activity-export" {
-            guard let journal else { return "Could not read connection history." }
-            return writer.sync {
-                do { return String(decoding: try encoder.encode(journal.events()), as: UTF8.self) }
-                catch { return "Could not read connection history." }
-            }
+            return writer.sync { history.export() }
         }
         if command == "network-threat-blocking-on" { return threatProtection.setEnabled(true) }
         if command == "network-threat-blocking-off" { return threatProtection.setEnabled(false) }

@@ -128,11 +128,11 @@ struct OverviewView: View {
                                 if index > 0 { RowDivider() }
                                 HStack(spacing: 10) {
                                     Image(systemName: item.icon).font(.system(size: 12)).foregroundStyle(Palette.amber).frame(width: 18)
-                                    Text(item.text).font(.system(size: 12.5)).lineLimit(1).truncationMode(.middle)
+                                    Text(item.text).font(.system(size: 12.5)).fixedSize(horizontal: false, vertical: true)
                                     Spacer(minLength: 8)
                                     Button(item.button) { model.perform(item.action) }.buttonStyle(.primary)
                                 }
-                                .padding(.horizontal, 12).frame(height: 36)
+                                .padding(.horizontal, 12).padding(.vertical, 6).frame(minHeight: 36)
                             }
                         }
                     }

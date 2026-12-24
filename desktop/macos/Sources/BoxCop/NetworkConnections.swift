@@ -2,6 +2,7 @@
 import AppKit
 import BoxCopCore
 import NetworkExtension
+import notify
 import UniformTypeIdentifiers
 
 /// Layer 3 state and actions: the system extension, the content filter, threat blocking and history.
@@ -25,6 +26,18 @@ import UniformTypeIdentifiers
     @Published var setupPhase = NetworkSetupPhase.idle
     /// The extension is installed, the filter is on and the extension answers.
     var setupReady: Bool { snapshot?.mode == "observe_all" && (filterEnabled || !provisioning.available) }
+    func setupStatus(_ layer: LayerStatus) -> LayerStatus {
+        guard layer.state == .needsSetup, !setupReady, extensionState != .awaitingApproval else { return layer }
+        switch setupPhase {
+        case .activating: return .init(.outboundControl, .working, "Activating the network extension…")
+        case .filterApproval: return .init(.outboundControl, .working, "Allow BoxCop to filter network content when macOS asks.")
+        case .verifying: return .init(.outboundControl, .working, "Connecting to the network filter…")
+        case let .failed(reason): return .init(.outboundControl, .needsSetup, reason)
+        case .declined where !provisioningStatus.isEmpty: return .init(.outboundControl, .needsSetup, provisioningStatus)
+        default: return layer
+        }
+    }
+
     private let inspection = NetworkExtensionInspection()
     private var refreshing = false
     let provisioning = ProtectionProvisioning()
@@ -43,15 +56,44 @@ import UniformTypeIdentifiers
         }
         await refresh()
     }
-    /// Installs the extension if needed, then enables the filter. macOS asks for each approval.
     func enable() {
         guard !busy else { return }
         busy = true
         Task {
-            _ = await provisioning.enableNetworkFilter()
-            await refresh()
-            busy = false
+            defer { busy = false }
+            await connect(configure: provisioning.enableNetworkFilter,
+                          wake: { notify_post(NetworkControlCommand.retryServiceNotification) },
+                          check: refresh)
         }
+    }
+
+    /// Saving an enabled configuration does not restart the extension's control service.
+    /// Ask a running extension to retry startup without interrupting its flow verdicts.
+    func connect(configure: () async -> Bool, wake: () -> Void, check: () async -> Void,
+                 delay: Duration = .milliseconds(500)) async {
+        result = ""
+        provisioningStatus = ""
+        if !filterEnabled || extensionState != .installed {
+            guard await configure() else {
+                await check()
+                return
+            }
+        }
+        setupPhase = .verifying
+        wake()
+        let deadline = ContinuousClock.now + .seconds(5)
+        for attempt in 0...10 {
+            if attempt > 0 {
+                do { try await Task.sleep(for: delay) } catch { setupPhase = .idle; return }
+            }
+            await check()
+            if setupReady { setupPhase = .idle; return }
+            if ContinuousClock.now >= deadline { break }
+        }
+        provisioningStatus = filterEnabled
+            ? "The filter still isn’t answering. Restart your Mac, then reopen BoxCop."
+            : "The filter is off. Allow BoxCop in System Settings → Network → Filters."
+        setupPhase = .failed(provisioningStatus)
     }
 
     func setCredentialProtection(_ enabled: Bool) {
@@ -162,6 +204,10 @@ import UniformTypeIdentifiers
             try await manager.loadFromPreferences()
             filterEnabled = manager.providerConfiguration?.filterDataProviderBundleIdentifier == NetworkFilterControl.identifier && manager.isEnabled
         } catch { filterEnabled = false }
+        if setupReady, case .failed = setupPhase {
+            setupPhase = .idle
+            provisioningStatus = ""
+        }
     }
 
     func exportHistory() {
@@ -195,7 +241,7 @@ import UniformTypeIdentifiers
                 try await manager.loadFromPreferences()
                 guard manager.providerConfiguration?.filterDataProviderBundleIdentifier == NetworkFilterControl.identifier else { return }
                 manager.isEnabled = false; try await manager.saveToPreferences()
-                provisioningStatus = ""; result = ""
+                setupPhase = .idle; provisioningStatus = ""; result = ""
             } catch { result = "Could not turn off outbound control. Turn off BoxCop under Network, Filters in System Settings." }
             await refresh()
         }

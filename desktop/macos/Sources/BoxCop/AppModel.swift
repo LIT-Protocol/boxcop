@@ -160,6 +160,9 @@ struct NeedsYouItem: Identifiable {
         case .missing: extensionState = .missing
         default: extensionState = network.setupPhase == .extensionApproval ? .awaitingApproval : .unknown
         }
+        let outbound = LayerRules.outboundControl(bundled: capabilities.networkExtension, placementIssue: capabilities.networkPlacementIssue,
+                                                   wanted: wants(.outboundControl), extensionState: extensionState, filterEnabled: network.filterEnabled,
+                                                   reachable: network.setupReady, threatBlocking: threat?.enabled ?? false, threatError: threat?.error, hosts: threat?.domainCount)
         let all = [
             LayerRules.installGate(engineAvailable: capabilities.engine, engineRunning: running, wanted: wants(.installGate),
                                    configured: packageStatus?.configured, routed: packageStatus?.routed ?? false, listening: packageStatus?.active ?? false,
@@ -167,9 +170,7 @@ struct NeedsYouItem: Identifiable {
                                    busy: packageStatus?.busy == true, summary: packageStatus?.summary),
             LayerRules.containment(engineAvailable: capabilities.engine, engineRunning: running, wanted: wants(.containment),
                                    routed: scriptStatus?.routed ?? false, listening: scriptStatus?.active ?? false),
-            LayerRules.outboundControl(bundled: capabilities.networkExtension, placementIssue: capabilities.networkPlacementIssue,
-                                       wanted: wants(.outboundControl), extensionState: extensionState, filterEnabled: network.filterEnabled,
-                                       reachable: network.setupReady, threatBlocking: threat?.enabled ?? false, threatError: threat?.error, hosts: threat?.domainCount),
+            network.setupStatus(outbound),
             LayerRules.machineHealth(engineAvailable: capabilities.engine, wanted: wants(.machineHealth), hasReport: inventory != nil, findings: activeFindings.count)
         ]
         guard paused else { return all }
@@ -224,6 +225,8 @@ struct NeedsYouItem: Identifiable {
                 items.append(.init(id: "network", icon: "network", text: "macOS is waiting for you to approve the network extension.", button: "Open Settings", action: .openNetworkSettings))
             case .agentChecks where agentsLoaded:
                 items.append(.init(id: "hooks", icon: "terminal", text: layer.detail.replacingOccurrences(of: " Choose Fix.", with: "").replacingOccurrences(of: " Choose Fix to connect.", with: ""), button: "Repair", action: .repairHooks))
+            case .outboundControl where network.busy:
+                continue
             case .outboundControl, .installGate, .containment:
                 guard !busyLayers.contains(layer.id), engineState != .starting else { continue }
                 items.append(.init(id: layer.id.rawValue, icon: "wrench.and.screwdriver", text: "\(layer.id.name): \(layer.detail)", button: "Fix", action: .fix(layer.id)))

@@ -1,6 +1,8 @@
 import Foundation
 import NetworkExtension
 import Network
+import notify
+import os
 import BoxCopCore
 
 @objc(BoxCopFilterDataProvider)
@@ -27,7 +29,7 @@ final class FilterDataProvider: NEFilterDataProvider {
             transport: socket?.socketProtocol == IPPROTO_TCP ? "tcp" : socket?.socketProtocol == IPPROTO_UDP ? "udp" : "other",
             socketFamily: socket?.socketFamily, socketType: socket?.socketType, socketProtocol: socket?.socketProtocol,
             flowType: socket == nil ? "non_socket" : "socket", threat: threat, bootSessionID: networkBootSessionID)
-        activityService?.observe(event, processToken: flow.sourceProcessAuditToken, appToken: flow.sourceAppAuditToken)
+        activityService.current?.observe(event, processToken: flow.sourceProcessAuditToken, appToken: flow.sourceAppAuditToken)
         // Match before payload transfer. Logging failures and unknown process identity cannot bypass this verdict.
         return threat == nil ? .allow() : .drop()
     }
@@ -39,14 +41,67 @@ let networkBootSessionID: String? = {
     guard sysctlbyname("kern.bootsessionuuid", &bytes, &size, nil, 0) == 0 else { return nil }
     return String(cString: bytes)
 }()
-var activityService: NetworkActivityService?
+// Only the main queue starts the service. Flow callbacks read the published instance
+// without waiting for disk, Keychain, or the previous extension to release its lock.
+final class ActivityServiceStartup<Service> {
+    private let notification: String
+    private let launch: () throws -> Service
+
+    init(notification: String, launch: @escaping () throws -> Service) {
+        self.notification = notification
+        self.launch = launch
+    }
+
+    private let lock = NSLock()
+    private var service: Service?
+    var current: Service? { lock.withLock { service } }
+    private var retryToken: Int32 = -1
+    private var nextAttempt = DispatchTime.now()
+    private var registered = false
+    private var retryPending = false
+    private let logger = Logger(subsystem: "local.sentinel.endpoint.network-filter", category: "activity")
+
+    private func scheduleRetry() {
+        guard !retryPending, current == nil else { return }
+        retryPending = true
+        DispatchQueue.main.asyncAfter(deadline: nextAttempt) { [self] in
+            retryPending = false
+            start()
+        }
+    }
+
+    func start() {
+        guard current == nil, !retryPending else { return }
+        // Anyone can post a wakeup. Rate-limit retries and run the same ownership,
+        // lock and peer checks as at launch. Never touch a running service.
+        nextAttempt = .now() + .seconds(1)
+        do {
+            let candidate = try launch()
+            lock.withLock { service = candidate }
+            if retryToken >= 0 { notify_cancel(retryToken) }
+        } catch {
+            let failure = error as NSError
+            logger.error("Control service startup failed (\(failure.domain, privacy: .public) \(failure.code)).")
+            guard !registered else { return }
+            registered = true
+            let status = notify_register_dispatch(notification, &retryToken, .main) { [weak self] _ in
+                self?.scheduleRetry()
+            }
+            if status != NOTIFY_STATUS_OK {
+                logger.error("Could not register for control service retries (\(status)).")
+            }
+            // An upgrade can overlap a previous instance's shutdown.
+            scheduleRetry()
+        }
+    }
+}
+
+let activityService = ActivityServiceStartup(notification: NetworkControlCommand.retryServiceNotification) {
+    let candidate = try NetworkActivityService()
+    try candidate.start()
+    return candidate
+}
 let threatProtection = NetworkThreatProtection()
 NEProvider.startSystemExtensionMode()
-do {
-    let service = try NetworkActivityService()
-    try service.start()
-    activityService = service
-} catch {
-    fputs("BoxCop network activity service unavailable; threat-host blocking remains independent.\n", stderr)
-}
+activityService.start()
 dispatchMain()

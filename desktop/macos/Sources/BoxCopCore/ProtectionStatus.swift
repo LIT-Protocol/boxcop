@@ -165,7 +165,7 @@ public enum LayerRules {
             return .init(.outboundControl, .needsSetup, "Connections are recorded but threat blocking is off. Turn on threat blocking.")
         }
         if extensionState == .awaitingApproval { return .init(.outboundControl, .needsSetup, "Approve BoxCop in System Settings, under Login Items & Extensions, Network Extensions.") }
-        if filterEnabled == true { return .init(.outboundControl, .needsSetup, "The network filter is enabled but not answering. Turn outbound control off and on again, or restart your Mac.") }
+        if filterEnabled == true { return .init(.outboundControl, .needsSetup, "The filter is enabled but not answering. Choose Fix to reconnect.") }
         if wanted { return .init(.outboundControl, .needsSetup, extensionState == .installed ? "Allow BoxCop to filter network content when macOS asks." : "Install the network extension and approve it when macOS asks.") }
         return .init(.outboundControl, .off, "Turn on outbound control in BoxCop and approve the network extension.")
     }

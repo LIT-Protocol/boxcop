@@ -18,7 +18,7 @@ targets.append(.target(name: "BoxCopEndpointSecurity", dependencies: ["BoxCopCor
 dependencies.append(.package(url: "https://github.com/sparkle-project/Sparkle", exact: "2.10.1"))
 products.append(.executable(name: "BoxCop", targets: ["BoxCop"]))
 targets.append(.executableTarget(name: "BoxCop", dependencies: ["BoxCopCore", .product(name: "Sparkle", package: "Sparkle")], linkerSettings: [.unsafeFlags(["-Xlinker", "-rpath", "-Xlinker", "@executable_path/../Frameworks"])]))
-targets.append(.testTarget(name: "BoxCopTests", dependencies: ["BoxCop", "BoxCopCore"]))
+targets.append(.testTarget(name: "BoxCopTests", dependencies: ["BoxCop", "BoxCopCore", "BoxCopNetworkFilter"]))
 products.append(.executable(name: "BoxCopNetworkFilter", targets: ["BoxCopNetworkFilter"]))
 targets.append(.executableTarget(name: "BoxCopNetworkFilter", dependencies: ["BoxCopCore", "BoxCopEndpointSecurity"], linkerSettings: [.linkedFramework("NetworkExtension")]))
 #endif

@@ -1,6 +1,8 @@
 //! Contain dependency install scripts: no network except an allowlisting local proxy.
 
-use crate::containment::{read_denials, WRITE_DENIED_FILES, WRITE_DENIED_FOLDERS};
+use crate::containment::{
+    read_denials, READ_DENIED_FILES, READ_DENIED_FOLDERS, WRITE_DENIED_FILES, WRITE_DENIED_FOLDERS,
+};
 use crate::event_log::EventLog;
 use crate::fs_util::{
     atomic_write, create_private_new, current_uid, flock_exclusive, flock_unlock,
@@ -24,6 +26,7 @@ use rustix::io::{fcntl_setfd, FdFlags};
 use serde_json::{json, Map, Value};
 use sha2::Sha256;
 use std::collections::{BTreeSet, VecDeque};
+use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Write};
@@ -312,7 +315,26 @@ fn registry_value(value: &str) -> bool {
 }
 
 /// How many `NPM_CONFIG_<n>` parameters the install-script profile takes.
-pub const NPM_CONFIG_PARAMS: usize = 12;
+pub const NPM_CONFIG_PARAMS: usize = 32;
+/// How many `CARGO_CRED_<n>` parameters the install-script profile takes.
+pub const CARGO_CRED_PARAMS: usize = 32;
+/// How many `CARGO_CFG_<n>` parameters the install-script profile takes.
+pub const CARGO_CFG_PARAMS: usize = 32;
+/// How many `CLONE_DENY_<n>` ancestor parameters the install-script profile takes.
+pub const CLONE_DENY_PARAMS: usize = 48;
+/// How many `PINNED_ANCESTOR_<n>` parameters the install-script profile takes.
+pub const PINNED_ANCESTOR_PARAMS: usize = 48;
+
+/// Resolve every candidate path (logical, physical parent entry, canonical target,
+/// deepest-ancestor resolution, and dangling symlink target) into `out` without duplicates.
+fn push_resolved_paths(out: &mut Vec<PathBuf>, path: PathBuf) {
+    for candidate in with_resolved(path.to_string_lossy().into_owned()) {
+        let candidate = PathBuf::from(candidate);
+        if !out.contains(&candidate) {
+            out.push(candidate);
+        }
+    }
+}
 
 /// The npm configuration files a contained process could read tokens from, other than
 /// `~/.npmrc` (always denied): the user and global configuration the environment names
@@ -321,7 +343,7 @@ pub const NPM_CONFIG_PARAMS: usize = 12;
 /// working folder and every folder above it. Each is listed under its own name and under
 /// the name of the file it resolves to, because the sandbox matches resolved paths.
 pub fn npm_config_files(
-    env: &[(std::ffi::OsString, std::ffi::OsString)],
+    env: &[(OsString, OsString)],
     cwd: Option<&Path>,
     walk_up: bool,
 ) -> Vec<PathBuf> {
@@ -355,16 +377,92 @@ pub fn npm_config_files(
         if !path.is_absolute() {
             continue;
         }
-        let resolved = fs::canonicalize(&path)
-            .ok()
-            .or_else(|| resolve_existing_or_ancestor(&path));
-        for candidate in std::iter::once(path).chain(resolved) {
-            if !files.contains(&candidate) {
-                files.push(candidate);
+        push_resolved_paths(&mut files, path);
+    }
+    files
+}
+
+/// Cargo credential and configuration files under an explicit `CARGO_HOME` environment
+/// variable (and optionally the default `$HOME/.cargo` so persistent profiles pick up
+/// symlinks created after enabling). Returns `(credential_files, config_files)`.
+pub fn cargo_home_files(
+    env: &[(OsString, OsString)],
+    cwd: Option<&Path>,
+    default_home: Option<&Path>,
+) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let mut homes: Vec<PathBuf> = Vec::new();
+    if let Some(home) = default_home {
+        homes.push(home.join(".cargo"));
+    }
+    for (name, value) in env {
+        if name == "CARGO_HOME" && !value.is_empty() {
+            let raw = PathBuf::from(value);
+            let abs = match cwd {
+                Some(cwd) if raw.is_relative() => cwd.join(raw),
+                _ => raw,
+            };
+            if abs.is_absolute() {
+                homes.push(abs.clone());
+                if let Some(normalized) = normalize_lexical(&abs) {
+                    if normalized != abs {
+                        homes.push(normalized);
+                    }
+                }
             }
         }
     }
-    files
+    let mut creds = Vec::new();
+    let mut cfgs = Vec::new();
+    for cargo_home in homes {
+        for name in ["credentials.toml", "credentials"] {
+            push_resolved_paths(&mut creds, cargo_home.join(name));
+        }
+        for name in ["config.toml", "config"] {
+            push_resolved_paths(&mut cfgs, cargo_home.join(name));
+        }
+    }
+    (creds, cfgs)
+}
+
+/// Every strict ancestor directory of `targets` (up to and including `/`).
+/// Used to deny `file-clone` on directories containing read-denied credentials so
+/// `clonefile(2)` cannot copy a parent folder to a new path outside literal read rules.
+pub fn collect_all_ancestors(targets: &[String]) -> BTreeSet<String> {
+    let mut ancestors = BTreeSet::new();
+    for target in targets {
+        let mut cur = Path::new(target).parent();
+        while let Some(parent) = cur {
+            let s = parent.to_string_lossy().into_owned();
+            if !s.is_empty() {
+                ancestors.insert(s);
+            }
+            cur = parent.parent();
+        }
+    }
+    ancestors
+}
+
+/// Ancestor directories inside `allowed_paths` that hold any denied target. Pinning
+/// them against `file-write-unlink` and `file-write-create` stops a contained process
+/// from renaming a directory inside a writable root (such as a dotfiles repo or linked
+/// Cargo home) to move a denied target out from under its literal deny rule.
+pub fn collect_pinned_ancestors(
+    allowed_paths: &[&Path],
+    denied_targets: &[String],
+) -> BTreeSet<String> {
+    let mut pinned = BTreeSet::new();
+    for target in denied_targets {
+        let mut cur = Path::new(target).parent();
+        while let Some(parent) = cur {
+            if allowed_paths.iter().any(|root| parent.starts_with(root)) {
+                pinned.insert(parent.to_string_lossy().into_owned());
+            } else {
+                break;
+            }
+            cur = parent.parent();
+        }
+    }
+    pinned
 }
 
 pub fn package_default_hosts(package: &str) -> &'static [&'static str] {
@@ -541,21 +639,138 @@ pub fn realpath_best_effort(path: &Path) -> String {
         .into_owned()
 }
 
-/// A protected path and, when it is a symlink or sits behind one, the path it resolves
-/// to. The sandbox matches rules against resolved paths, so a rule naming only the link
-/// (a dotfile kept in a dotfiles repository, for example) would not protect its target.
+fn normalize_lexical(path: &Path) -> Option<PathBuf> {
+    if !path.is_absolute() {
+        return None;
+    }
+    let mut parts: Vec<&OsStr> = Vec::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::RootDir => parts.clear(),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                parts.pop();
+            }
+            std::path::Component::Normal(p) => parts.push(p),
+            std::path::Component::Prefix(_) => return None,
+        }
+    }
+    let mut out = PathBuf::from("/");
+    for part in parts {
+        out.push(part);
+    }
+    Some(out)
+}
+
+/// A protected path and every physical path traversed on the way to its target —
+/// walking symlinks component-by-component with POSIX semantics (resolving symlinks
+/// before `..`, recording intermediate symlink entries even when the final target
+/// exists, resolving non-existent filenames beneath symlinked ancestors, and following
+/// dangling symlinks up to 32 hops).
 pub fn with_resolved(path: String) -> Vec<String> {
-    match fs::canonicalize(&path) {
-        Ok(real) => {
-            let real = real.to_string_lossy().into_owned();
-            if real == path {
-                vec![path]
-            } else {
-                vec![path, real]
+    let mut out = Vec::new();
+    let mut push_unique = |candidate: String| {
+        if !candidate.is_empty() && !out.contains(&candidate) {
+            out.push(candidate);
+        }
+    };
+    let input = Path::new(&path);
+    if !input.is_absolute() {
+        push_unique(path);
+        return out;
+    }
+    let has_parent_dir = input
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir));
+    if !has_parent_dir {
+        push_unique(path.clone());
+    }
+
+    let mut remaining: VecDeque<OsString> = VecDeque::new();
+    for comp in input.components() {
+        match comp {
+            std::path::Component::RootDir | std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => remaining.push_back(OsString::from("..")),
+            std::path::Component::Normal(p) => remaining.push_back(p.to_os_string()),
+            std::path::Component::Prefix(_) => return out,
+        }
+    }
+
+    let mut resolved = PathBuf::from("/");
+    let mut hops = 0usize;
+    while let Some(comp) = remaining.pop_front() {
+        if comp == "." {
+            continue;
+        }
+        if comp == ".." {
+            resolved.pop();
+            continue;
+        }
+        let candidate = resolved.join(&comp);
+        match fs::symlink_metadata(&candidate) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                // Record the path through this symlink entry (when the remaining suffix
+                // contains no `..`) so intermediate file links and symlinked parent
+                // directories stay protected even when the final target exists.
+                if !remaining.iter().any(|p| p == "..") {
+                    let mut through = candidate.clone();
+                    for part in &remaining {
+                        if part != "." {
+                            through.push(part);
+                        }
+                    }
+                    push_unique(through.to_string_lossy().into_owned());
+                }
+                if hops >= 32 {
+                    return out;
+                }
+                let Ok(target) = fs::read_link(&candidate) else {
+                    return out;
+                };
+                hops += 1;
+                let mut target_parts: Vec<OsString> = Vec::new();
+                let mut is_abs = false;
+                for tc in target.components() {
+                    match tc {
+                        std::path::Component::RootDir => is_abs = true,
+                        std::path::Component::CurDir => {}
+                        std::path::Component::ParentDir => {
+                            target_parts.push(OsString::from(".."));
+                        }
+                        std::path::Component::Normal(p) => target_parts.push(p.to_os_string()),
+                        std::path::Component::Prefix(_) => return out,
+                    }
+                }
+                if is_abs {
+                    resolved = PathBuf::from("/");
+                }
+                for part in target_parts.into_iter().rev() {
+                    remaining.push_front(part);
+                }
+            }
+            Ok(_) => {
+                resolved = candidate;
+            }
+            Err(_) => {
+                resolved = candidate;
+                while let Some(part) = remaining.pop_front() {
+                    if part == "." {
+                        continue;
+                    }
+                    if part == ".." {
+                        resolved.pop();
+                    } else {
+                        resolved.push(part);
+                    }
+                }
+                break;
             }
         }
-        Err(_) => vec![path],
     }
+    if resolved != Path::new("/") {
+        push_unique(resolved.to_string_lossy().into_owned());
+    }
+    out
 }
 
 pub const UNSAFE_WRITE_ROOTS: &[&str] = &[
@@ -974,32 +1189,79 @@ pub fn profile(home: &Path, directory: &Path, _port: u16, _registry_port: u16) -
         "(if (and (param \"CACHE_DIR\") (not (string=? (param \"CACHE_DIR\") \"\"))) (deny file-write* (subpath (string-append (param \"CACHE_DIR\") \"/_npx\"))))".to_string(),
     );
     // Defense-in-depth trailing deny: even if a misconfigured cache/temp path overlaps
-    // a sensitive location or symlinked dotfile, BoxCop state and persistence paths
-    // remain unwritable.
-    lines.push("(deny file-write*".to_string());
-    for name in WRITE_DENIED_FILES {
+    // a sensitive location or symlinked dotfile, BoxCop state, persistence paths and
+    // credential files remain unwritable (preventing both tampering and mv-to-read bypasses).
+    let mut denied_file_writes: BTreeSet<String> = BTreeSet::new();
+    let mut denied_folder_writes: BTreeSet<String> = BTreeSet::new();
+    for name in WRITE_DENIED_FILES.iter().chain(READ_DENIED_FILES.iter()) {
         for path in with_resolved(format!("{home_real}/{name}")) {
-            lines.push(format!("  (literal {})", sb_quote(&path)));
+            denied_file_writes.insert(path);
         }
     }
-    for name in WRITE_DENIED_FOLDERS {
+    for name in WRITE_DENIED_FOLDERS
+        .iter()
+        .chain(READ_DENIED_FOLDERS.iter())
+    {
         for path in with_resolved(format!("{home_real}/{name}")) {
-            lines.push(format!("  (subpath {})", sb_quote(&path)));
+            denied_folder_writes.insert(path);
         }
     }
     for folder in [dir_real, pkg_dir] {
         for path in with_resolved(folder) {
-            lines.push(format!("  (subpath {})", sb_quote(&path)));
+            denied_folder_writes.insert(path);
         }
     }
+    lines.push("(deny file-write*".to_string());
+    for path in &denied_file_writes {
+        lines.push(format!("  (literal {})", sb_quote(path)));
+    }
+    for path in &denied_folder_writes {
+        lines.push(format!("  (subpath {})", sb_quote(path)));
+    }
     lines.push(")".to_string());
-    // Credentials are unreadable. The engine supplies the other npm configuration
-    // files in use (see `npm_config_files`).
+    // Credentials are unreadable. The engine supplies invocation-time npm/Cargo
+    // configuration/credential paths and pinned writable ancestors (see `script_env_main`).
     lines.push(read_denials(&home_real));
     for index in 0..NPM_CONFIG_PARAMS {
         let param = format!("NPM_CONFIG_{index}");
         lines.push(format!(
             "(if (and (param \"{param}\") (not (string=? (param \"{param}\") \"\"))) (deny file-read* (literal (param \"{param}\"))))"
+        ));
+        lines.push(format!(
+            "(if (and (param \"{param}\") (not (string=? (param \"{param}\") \"\"))) (deny file-write* (literal (param \"{param}\"))))"
+        ));
+        lines.push(format!(
+            "(if (and (param \"{param}\") (not (string=? (param \"{param}\") \"\"))) (deny file-clone (literal (param \"{param}\"))))"
+        ));
+    }
+    for index in 0..CARGO_CRED_PARAMS {
+        let param = format!("CARGO_CRED_{index}");
+        lines.push(format!(
+            "(if (and (param \"{param}\") (not (string=? (param \"{param}\") \"\"))) (deny file-read* (literal (param \"{param}\"))))"
+        ));
+        lines.push(format!(
+            "(if (and (param \"{param}\") (not (string=? (param \"{param}\") \"\"))) (deny file-write* (literal (param \"{param}\"))))"
+        ));
+        lines.push(format!(
+            "(if (and (param \"{param}\") (not (string=? (param \"{param}\") \"\"))) (deny file-clone (literal (param \"{param}\"))))"
+        ));
+    }
+    for index in 0..CARGO_CFG_PARAMS {
+        let param = format!("CARGO_CFG_{index}");
+        lines.push(format!(
+            "(if (and (param \"{param}\") (not (string=? (param \"{param}\") \"\"))) (deny file-write* (literal (param \"{param}\"))))"
+        ));
+    }
+    for index in 0..CLONE_DENY_PARAMS {
+        let param = format!("CLONE_DENY_{index}");
+        lines.push(format!(
+            "(if (and (param \"{param}\") (not (string=? (param \"{param}\") \"\"))) (deny file-clone (literal (param \"{param}\"))))"
+        ));
+    }
+    for index in 0..PINNED_ANCESTOR_PARAMS {
+        let param = format!("PINNED_ANCESTOR_{index}");
+        lines.push(format!(
+            "(if (and (param \"{param}\") (not (string=? (param \"{param}\") \"\"))) (deny file-write-unlink file-write-create (literal (param \"{param}\"))))"
         ));
     }
     lines.push(String::new());

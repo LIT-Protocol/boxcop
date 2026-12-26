@@ -86,6 +86,9 @@ static CHMOD_EXEC: LazyLock<Regex> =
 pub static HOME_PREFIX: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^(?:~|\$HOME|\$\{HOME\}|/home/[^/]+|/Users/[^/]+|/root)(?:/|$)").unwrap()
 });
+static CARGO_HOME_PREFIX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:\$CARGO_HOME|\$\{CARGO_HOME(?:(?::[-=?+]?|[-=?+])[^}]*)?\})/").unwrap()
+});
 static TOKEN_SPLIT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[\s|;&()<>]+").unwrap());
 
 static CREDENTIAL_FILES: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
@@ -98,9 +101,11 @@ static CREDENTIAL_FILES: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
         ".pgpass",
         ".npmrc",
         ".pypirc",
+        ".cargo/credentials.toml",
+        ".cargo/credentials",
         ".config/gcloud/application_default_credentials.json",
         ".config/gcloud/credentials.db",
-        ".azure/accessTokens.json",
+        ".azure/accesstokens.json",
         ".azure/msal_token_cache.json",
     ]
     .into_iter()
@@ -116,7 +121,7 @@ const CREDENTIAL_DIRS: &[&str] = &[
     ".azure",
 ];
 const CREDENTIAL_ROOT_COMPONENTS: &[&str] = &[
-    ".aws", ".ssh", ".gnupg", ".kube", ".docker", ".config", ".azure",
+    ".aws", ".ssh", ".gnupg", ".kube", ".docker", ".cargo", ".config", ".azure",
 ];
 const SSH_NOT_SECRET: &[&str] = &[
     "known_hosts",
@@ -364,14 +369,29 @@ pub fn download_then_execute(text: &str) -> bool {
     false
 }
 
+fn matches_credential_suffix(suffix: &str) -> bool {
+    if CREDENTIAL_FILES.contains(suffix)
+        || CREDENTIAL_DIRS.contains(&suffix)
+        || suffix.starts_with(".gnupg/")
+    {
+        return true;
+    }
+    if let Some((directory, fname)) = suffix.rsplit_once('/') {
+        return directory == ".ssh" && !SSH_NOT_SECRET.contains(&fname) && !fname.ends_with(".pub");
+    }
+    false
+}
+
 pub fn is_credential_path(token: &str, include_dotenv: bool) -> bool {
-    let path = if let Some((_, after)) = token.split_once("=@") {
+    let raw = if let Some((_, after)) = token.split_once("=@") {
         after
     } else if let Some(after) = token.strip_prefix('@') {
         after
     } else {
         token
     };
+    let unquoted = raw.replace(['"', '\''], "");
+    let path = unquoted.as_str();
     let name = path.trim_end_matches('/').rsplit('/').next().unwrap_or("");
     if include_dotenv
         && (name == ".env"
@@ -383,31 +403,35 @@ pub fn is_credential_path(token: &str, include_dotenv: bool) -> bool {
     if path.contains("://") {
         return false;
     }
+    if let Some(m) = CARGO_HOME_PREFIX.find(path) {
+        let sub = posix_normpath(&path[m.end()..])
+            .trim_matches('/')
+            .trim_end_matches('*')
+            .trim_end_matches('/')
+            .to_ascii_lowercase();
+        return matches!(sub.as_str(), "credentials.toml" | "credentials");
+    }
     let relative = if let Some(m) = HOME_PREFIX.find(path) {
         &path[m.end()..]
     } else {
         path
     };
-    let mut normalized = posix_normpath(relative)
+    let normalized = posix_normpath(relative)
         .trim_matches('/')
         .trim_end_matches('*')
         .trim_end_matches('/')
-        .to_string();
+        .to_ascii_lowercase();
+    if matches_credential_suffix(&normalized) {
+        return true;
+    }
     let components: Vec<&str> = normalized.split('/').collect();
     for (idx, comp) in components.iter().enumerate() {
         if CREDENTIAL_ROOT_COMPONENTS.contains(comp) || CREDENTIAL_FILES.contains(comp) {
-            normalized = components[idx..].join("/");
-            break;
+            let suffix = components[idx..].join("/");
+            if matches_credential_suffix(&suffix) {
+                return true;
+            }
         }
-    }
-    if CREDENTIAL_FILES.contains(normalized.as_str())
-        || CREDENTIAL_DIRS.contains(&normalized.as_str())
-        || normalized.starts_with(".gnupg/")
-    {
-        return true;
-    }
-    if let Some((directory, fname)) = normalized.rsplit_once('/') {
-        return directory == ".ssh" && !SSH_NOT_SECRET.contains(&fname) && !fname.ends_with(".pub");
     }
     false
 }

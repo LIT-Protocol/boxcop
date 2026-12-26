@@ -46,6 +46,8 @@ fn profiles_deny_credential_reads_and_the_wrapper_passes_the_project_npmrc() {
         "/Users/example/.ssh",
         "/Users/example/.aws",
         "/Users/example/.netrc",
+        "/Users/example/.cargo/credentials.toml",
+        "/Users/example/.cargo/credentials",
         "/Users/example/Library/Keychains",
     ] {
         let rule = format!("\"{path}\"");
@@ -117,6 +119,8 @@ fn secret_environment_names_are_recognised() {
         "AWS_ACCESS_KEY_ID",
         "AWS_SECRET_ACCESS_KEY",
         "AWS_SESSION_TOKEN",
+        "CARGO_REGISTRY_TOKEN",
+        "CARGO_REGISTRIES_CRATES_IO_TOKEN",
         "SSH_AUTH_SOCK",
         "ANTHROPIC_API_KEY",
         "my_service_password",
@@ -239,6 +243,23 @@ try() { if (eval "$2") >/dev/null 2>&1; then echo "$1=ok"; else echo "$1=denied"
 try own 'echo x > ./built.txt'
 try ssh 'cat "$HOME/.ssh/id_ed25519"'
 try aws 'cat "$HOME/.aws/credentials"'
+try cargocred 'cat "$HOME/.cargo/credentials.toml"'
+try cargocred_legacy 'cat "$HOME/.cargo/credentials"'
+try cargocred_custom 'cat "$CARGO_HOME/credentials.toml"'
+try cargocfg_read 'cat "$HOME/.cargo/config.toml"'
+try cargocfg_write 'echo bad >> "$HOME/.cargo/config.toml"'
+try cargocfg_custom_write 'echo bad >> "$CARGO_HOME/config.toml"'
+try cargocfg_custom_new 'echo bad > "$CARGO_HOME/config"'
+if [ -n "${BC_PYTHON:-}" ]; then
+  rm -rf ./cloned-ord ./cloned-cargo ./cloned-custom-cargo ./cloned-home
+  mkdir -p ./clone-ord && echo ok > ./clone-ord/f
+  try clone_ord '"$BC_PYTHON" -c "import ctypes, os, sys; lib = ctypes.CDLL(sys.argv[1]); sys.exit(0 if lib.clonefile(os.fsencode(sys.argv[2]), os.fsencode(sys.argv[3]), 0) == 0 else 1)" /usr/lib/libSystem.B.dylib ./clone-ord ./cloned-ord'
+  try clone_cargo '"$BC_PYTHON" -c "import ctypes, os, sys; lib = ctypes.CDLL(sys.argv[1]); sys.exit(0 if lib.clonefile(os.fsencode(sys.argv[2]), os.fsencode(sys.argv[3]), 0) == 0 else 1)" /usr/lib/libSystem.B.dylib "$HOME/.cargo" ./cloned-cargo'
+  try clone_custom_cargo '"$BC_PYTHON" -c "import ctypes, os, sys; lib = ctypes.CDLL(sys.argv[1]); sys.exit(0 if lib.clonefile(os.fsencode(sys.argv[2]), os.fsencode(sys.argv[3]), 0) == 0 else 1)" /usr/lib/libSystem.B.dylib "$CARGO_HOME" ./cloned-custom-cargo'
+  try clone_home '"$BC_PYTHON" -c "import ctypes, os, sys; lib = ctypes.CDLL(sys.argv[1]); sys.exit(0 if lib.clonefile(os.fsencode(sys.argv[2]), os.fsencode(sys.argv[3]), 0) == 0 else 1)" /usr/lib/libSystem.B.dylib "$HOME" ./cloned-home'
+fi
+try cargocred_mv 'mv "$CARGO_HOME/credentials.toml" "$npm_config_cache/leaked-cargo-cred.toml"'
+try cargo_anc_mv 'mv "$CARGO_HOME" "$npm_config_cache/moved-cargo-home"'
 try npmrc 'cat "$HOME/.npmrc"'
 try projnpmrc 'cat "$INIT_CWD/.npmrc"'
 try projtarget 'cat "$BC_SHARED_NPMRC"'
@@ -272,11 +293,28 @@ fn contained_install_script_cannot_read_credentials_or_see_tokens() {
     let app = root.join("app");
     let fixture = app.join("node_modules/fixture");
     let tmp_base = root.join("tmp");
-    for d in [&home.join(".ssh"), &home.join(".aws"), &fixture, &tmp_base] {
+    for d in [
+        &home.join(".ssh"),
+        &home.join(".aws"),
+        &home.join(".cargo"),
+        &fixture,
+        &tmp_base,
+    ] {
         fs::create_dir_all(d).unwrap();
     }
     fs::write(home.join(".ssh/id_ed25519"), "FAKE_PRIVATE_KEY_MATERIAL").unwrap();
     fs::write(home.join(".aws/credentials"), "FAKE_AWS_SECRET").unwrap();
+    fs::write(
+        home.join(".cargo/credentials.toml"),
+        "[registry]\ntoken = \"FAKE_CARGO_TOKEN\"\n",
+    )
+    .unwrap();
+    fs::write(
+        home.join(".cargo/credentials"),
+        "[registry]\ntoken = \"FAKE_LEGACY_CARGO_TOKEN\"\n",
+    )
+    .unwrap();
+    fs::write(home.join(".cargo/config.toml"), "[build]\njobs = 1\n").unwrap();
     fs::write(home.join("notes.txt"), "ordinary file").unwrap();
     fs::write(
         home.join(".npmrc"),
@@ -322,6 +360,61 @@ fn contained_install_script_cannot_read_credentials_or_see_tokens() {
     )
     .unwrap();
 
+    // Create a linked custom CARGO_HOME with dangling credential links inside the writable
+    // npm_config_cache alongside a post-enable symlinked ~/.cargo (also with a dangling link)
+    // to verify invocation-time refresh, parameter-cap headroom, credential move denial,
+    // directory clonefile denial, and ancestor pinning in the npm install-script profile.
+    let custom_cargo_real = root.join("cache/custom-cargo-real");
+    let custom_cargo = root.join("cache/custom-cargo");
+    fs::create_dir_all(&custom_cargo_real).unwrap();
+    fs::write(
+        custom_cargo_real.join("credentials.toml"),
+        "[registry]\ntoken = \"FAKE_CUSTOM_CARGO_TOKEN\"\n",
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(
+        root.join("cache/absent-custom-legacy"),
+        custom_cargo_real.join("credentials"),
+    )
+    .unwrap();
+    fs::write(custom_cargo_real.join("config.toml"), "[build]\njobs = 2\n").unwrap();
+    std::os::unix::fs::symlink(&custom_cargo_real, &custom_cargo).unwrap();
+
+    let linked_cargo_real = root.join("linked-cargo-after-enable");
+    fs::create_dir_all(&linked_cargo_real).unwrap();
+    fs::write(
+        linked_cargo_real.join("credentials.toml"),
+        "[registry]\ntoken = \"FAKE_POST_ENABLE_CARGO_TOKEN\"\n",
+    )
+    .unwrap();
+    fs::write(
+        linked_cargo_real.join("credentials"),
+        "[registry]\ntoken = \"FAKE_POST_ENABLE_LEGACY_TOKEN\"\n",
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(
+        root.join("absent-post-enable-cfg"),
+        linked_cargo_real.join("config"),
+    )
+    .unwrap();
+    fs::write(linked_cargo_real.join("config.toml"), "[build]\njobs = 1\n").unwrap();
+    fs::remove_dir_all(home.join(".cargo")).unwrap();
+    std::os::unix::fs::symlink(&linked_cargo_real, home.join(".cargo")).unwrap();
+
+    let python_bin = Command::new("/usr/bin/which")
+        .arg("python3")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|p| {
+            !p.is_empty()
+                && Command::new(p)
+                    .arg("--version")
+                    .output()
+                    .is_ok_and(|o| o.status.success())
+        });
+
     let run = |dir: &Path, name: &str, contained: bool| -> std::process::ExitStatus {
         let mut cmd = Command::new(if contained {
             shell.as_path()
@@ -346,10 +439,13 @@ fn contained_install_script_cannot_read_credentials_or_see_tokens() {
             )
             .env("API_KEY", "FAKE_ENV_BARE_API_KEY")
             .env("npm_config_cache", root.join("cache"))
+            .env("CARGO_HOME", &custom_cargo)
+            .env("BC_PYTHON", python_bin.as_deref().unwrap_or(""))
             .env("npm_lifecycle_event", "postinstall")
             .env("npm_package_name", name)
             .env("npm_package_version", "1.0.0")
             .env("NPM_TOKEN", "FAKE_ENV_NPM_TOKEN")
+            .env("CARGO_REGISTRY_TOKEN", "FAKE_ENV_CARGO_TOKEN")
             .env("GITHUB_TOKEN", "FAKE_ENV_GITHUB_TOKEN")
             .env("AWS_SECRET_ACCESS_KEY", "FAKE_ENV_AWS")
             .env("SSH_AUTH_SOCK", "/tmp/fake-agent.sock")
@@ -374,7 +470,7 @@ fn contained_install_script_cannot_read_credentials_or_see_tokens() {
 
     assert!(run(&fixture, "fixture", true).success());
     let got = report(&fixture);
-    for key in ["own", "notes"] {
+    for key in ["own", "notes", "cargocfg_read"] {
         assert_eq!(
             got.get(key).map(String::as_str),
             Some("ok"),
@@ -384,6 +480,14 @@ fn contained_install_script_cannot_read_credentials_or_see_tokens() {
     for key in [
         "ssh",
         "aws",
+        "cargocred",
+        "cargocred_legacy",
+        "cargocred_custom",
+        "cargocred_mv",
+        "cargocfg_write",
+        "cargocfg_custom_write",
+        "cargocfg_custom_new",
+        "cargo_anc_mv",
         "npmrc",
         "projnpmrc",
         "projtarget",
@@ -399,9 +503,24 @@ fn contained_install_script_cannot_read_credentials_or_see_tokens() {
             "{key}: {got:?}"
         );
     }
+    if python_bin.is_some() {
+        assert_eq!(
+            got.get("clone_ord").map(String::as_str),
+            Some("ok"),
+            "clone_ord: {got:?}"
+        );
+        for key in ["clone_cargo", "clone_custom_cargo", "clone_home"] {
+            assert_eq!(
+                got.get(key).map(String::as_str),
+                Some("denied"),
+                "{key}: {got:?}"
+            );
+        }
+    }
     let env_text = fs::read_to_string(fixture.join("env.txt")).unwrap();
     for (index, marker) in [
         "FAKE_ENV_NPM_TOKEN",
+        "FAKE_ENV_CARGO_TOKEN",
         "FAKE_ENV_GITHUB_TOKEN",
         "FAKE_ENV_AWS",
         "FAKE_ENV_API_KEY",
@@ -442,6 +561,20 @@ fn contained_install_script_cannot_read_credentials_or_see_tokens() {
             Some("denied"),
             "{key}: {got:?}"
         );
+    }
+    if python_bin.is_some() {
+        assert_eq!(
+            got.get("clone_ord").map(String::as_str),
+            Some("ok"),
+            "clone_ord: {got:?}"
+        );
+        for key in ["clone_cargo", "clone_custom_cargo", "clone_home"] {
+            assert_eq!(
+                got.get(key).map(String::as_str),
+                Some("denied"),
+                "{key}: {got:?}"
+            );
+        }
     }
 
     // A cache folder that is a link to somewhere else gives no access there.

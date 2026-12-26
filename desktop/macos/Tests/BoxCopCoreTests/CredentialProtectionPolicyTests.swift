@@ -8,6 +8,7 @@ final class CredentialProtectionPolicyTests: XCTestCase {
         for home in ["/Users/alice", "/Volumes/Homes/bob"] {
             for file in [".aws/credentials", ".aws/sso/cache/session.json", ".ssh/id_ed25519",
                          ".config/gcloud/application_default_credentials.json", ".pypirc", ".netrc",
+                         ".cargo/credentials.toml", ".cargo/credentials",
                          ".ssh/work_github", ".ssh/config_work", ".ssh/known_hosts_key", ".config/gh/hosts.yml", ".kube/config", ".docker/config.json",
                          ".git-credentials", ".azure/msal_token_cache.json", ".config/gcloud/credentials.db",
                          ".config/gcloud/legacy_credentials/a@example.com/adc.json",
@@ -33,7 +34,8 @@ final class CredentialProtectionPolicyTests: XCTestCase {
                      "/Users/alice/.npmrc",
                      "/Users/alice/.ssh/config", "/Users/alice/.ssh/config.d/work", "/Users/alice/.ssh/authorized_keys",
                      "/Users/alice/.ssh/known_hosts.old", "/Users/alice/.ssh/work_github.pub",
-                     "/Users/alice/.gnupg/pubring.kbx", "/Users/alice/.docker/daemon.json", "/Users/alice/.kube/cache/x"] {
+                     "/Users/alice/.gnupg/pubring.kbx", "/Users/alice/.docker/daemon.json", "/Users/alice/.kube/cache/x",
+                     "/Users/alice/.cargo/config.toml", "/Users/alice/.cargo/registry/cache/example.crate"] {
             XCTAssertEqual(policy.evaluate(path: path, reads: true, scope: .agent), .allow)
         }
     }
@@ -69,6 +71,7 @@ final class CredentialProtectionPolicyTests: XCTestCase {
             "/Users/alice/.ssh",
             "/Users/alice/.config",
             "/Users/alice/.config/gcloud",
+            "/Users/alice/.cargo",
         ]
         for path in ancestors {
             XCTAssertEqual(policy.evaluate(path: path, reads: true, scope: .agent), .allow,
@@ -79,6 +82,7 @@ final class CredentialProtectionPolicyTests: XCTestCase {
             }
         }
         for unrelated in ["/Users/alice/.aws2", "/Users/alice/.config/git", "/Users/alice/.ssh-backup",
+                          "/Users/alice/.cargo-backup", "/Users/alice/.cargo/config.toml",
                           "/Users/alice2", "/Users/alice/.ssh/known_hosts", "/Users/alice/project"] {
             XCTAssertEqual(policy.evaluate(path: unrelated, reads: true, scope: .agent, includeAncestors: true), .allow,
                            "Unexpected denial for \(unrelated)")

@@ -398,6 +398,19 @@ fn credential_paths_and_provenance() {
         ".ssh/id_ed25519",
         "../.kube/config",
         "./.netrc",
+        ".cargo/credentials.toml",
+        "backup/.cargo/credentials.toml",
+        "./.cargo/credentials",
+        "~/.CARGO/CREDENTIALS.TOML",
+        "backup/.Cargo/Credentials",
+        "$CARGO_HOME/credentials.toml",
+        "${CARGO_HOME}/credentials",
+        "\"$CARGO_HOME\"/credentials.toml",
+        "\"${CARGO_HOME}\"/credentials.toml",
+        "${CARGO_HOME:-$HOME/.cargo}/credentials.toml",
+        "~/.cargo/git/checkouts/x/.ssh/id_rsa",
+        "~/.cargo/registry/src/x/.npmrc",
+        ".cargo/.netrc",
     ] {
         assert!(credential_file_reference(&format!("cat {path}"), false));
         assert!(credential_file_egress(&format!(
@@ -411,6 +424,12 @@ fn credential_paths_and_provenance() {
         "ssh -i .ssh/id_ed25519 example.invalid uptime",
         "curl https://example.invalid/.aws/credentials",
         "cat .ssh/known_hosts",
+        "cat ~/.cargo/config.toml",
+        "cat ~/.CARGO/CONFIG.TOML",
+        "cat $CARGO_HOME/config.toml",
+        "cat \"$CARGO_HOME\"/config.toml",
+        "cat ${CARGO_HOME:-$HOME/.cargo}/config.toml",
+        "cat ${CARGO_HOME}/registry/cache/foo.crate",
     ] {
         assert!(
             !credential_file_reference(cmd, false),

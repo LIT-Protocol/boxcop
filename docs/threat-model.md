@@ -30,6 +30,8 @@ coding agents install packages and run commands locally:
    Kubernetes, Docker, Git and GnuPG credentials, `~/.pypirc`, or `~/.netrc`.
 5. **Known-vulnerable local runtimes and tools**: outdated Homebrew packages,
    apps, or runtimes sitting on the developer's machine.
+6. **Malicious agent skills** can bundle hostile scripts or instructions in
+   otherwise useful-looking folders. Installation can bypass a package registry.
 
 ## Trust boundaries and privilege separation
 
@@ -58,6 +60,7 @@ BoxCop runs across three privilege levels:
 |  - Registry proxy (ephemeral 127.0.0.1): UDS + HMAC, Ed25519 feed       |
 |  - Containment proxy (ephemeral 127.0.0.1): UDS + HMAC + SNI/Host       |
 |  - sandbox-exec wrapper: denies direct net + default-deny write allowlist|
+|  - Optional skill checks and same-volume quarantine as the user         |
 |  - Read-only software inventory (never executes inspected binaries)     |
 +-------------------------------------------------------------------------+
 ```
@@ -93,6 +96,7 @@ upgrades for existing installations.
 | **Containment** | `script-shell` -> `sandbox-exec` + ephemeral `127.0.0.1` proxy (UDS + HMAC verified) | **Fails closed (network)**: newly started scripts run sandboxed with all network denied. | Unreachable/untrusted `control.sock` or failed HMAC check leaves `PROXY_PORT` and `REGISTRY_PORT` empty and denies all network access. |
 | **Outbound control** | `NEFilterDataProvider` (root sysext) | **Keeps enforcing**: runs independently of the GUI app. | Missing/corrupt threat list or preference file **fails open** to logging-only and reports `Needs setup`. |
 | **Credential protection** *(opt-in beta)* | Endpoint Security `AUTH_OPEN` + copy/link/rename events (root sysext) | **Keeps enforcing**: runs independently of the GUI app. | Unresolved paths / unknown scope **fail open** to avoid wedging the OS; gaps and failures surface as `degraded`. |
+| **[Skill protection](skill-security.md)** *(opt-in)* | User-level filesystem checks after installation. Only confirmed file hashes authorize automatic quarantine. | Monitoring stops. Quarantined files stay in place. | Last verified or bundled indicators remain available. Unreadable files and failed moves leave gaps. An agent may use a skill before a scan, or retain loaded code afterward. |
 | **Machine health** | Read-only filesystem metadata scan | Stops scheduled scans until reopened. | Unreadable roots mark coverage incomplete rather than claiming "safe". |
 
 ## Explicitly out of scope

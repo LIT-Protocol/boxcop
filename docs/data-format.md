@@ -14,6 +14,7 @@ event format the app shows, and the files BoxCop writes.
 | `--host-agent-hook claude\|codex\|cursor` | Evaluates one agent action from standard input and prints the agent's allow or deny response. |
 | `--host-agent-integrations auto\|install\|status\|remove` | Manages BoxCop's entries in agent settings. |
 | `--package-setup status\|disable` | Reports or removes package routing without the app. |
+| `--skill-protection ACTION --data-dir DIR [ID] [--allow-confirmed] [--project PATH]...` | One-shot skill checks and quarantine management. See [Skill protection](skill-security.md). |
 | `--software-inventory [--cache] [--root PATH]` | Scans installed software and prints the inventory. |
 | `--software-remediation prepare\|apply` | Prepares or applies a guided update. |
 | `--contain [--allow-host HOST[:PORT]]... [--allow-write DIR]... -- COMMAND` | Runs one command contained. |
@@ -40,6 +41,29 @@ build runs it against the compiled engine before and after signing.
 `configured` means the build carries a malware feed channel. `routed` means the
 user's `~/.npmrc` points at BoxCop. `listening` means the local listener is
 answering, which is only true while the app's engine is running.
+
+The skill actions `scan`, `protect` and `quarantine` return
+`boxcop.skill-protection.v1` JSON with coverage, feed revision and time,
+current findings and recovery records. `incomplete` includes expected gaps.
+`needs_attention` indicates an actionable failure. `deferred` counts text
+checks postponed to another pass and `unmatched_locks` names lockfiles with
+listed sources that could not be associated with an installed or held skill.
+`checked` counts inspected skills independently of the 512 displayed findings.
+`omitted_findings` counts results beyond that display limit. Confirmed matches
+have priority. Display overflow alone does not set `incomplete`.
+An `unlisted` finding has an incomplete file list and cannot be restored
+automatically. Only `protect` automatically moves confirmed matches.
+`quarantine` takes a current finding ID and checks the
+files again. `held` lists recovery records. `restore` takes a receipt ID and
+requires the original project to be in scope. A successful restore returns
+`{"restored":true}`. Refusals for changed or unverifiable files and current
+malware matches exit nonzero with `restored: false` and a `reason` of `changed`
+or `confirmed`. Only `restore` accepts `--allow-confirmed` after the ID. The
+app sends it only after a malware warning with protection off. It cannot
+override file verification or replace a destination. Other errors exit
+nonzero without a result. Only `refresh` downloads data,
+takes no ID or project arguments and returns whether the rules changed.
+The app merges skill events from these reports with its other Events rows.
 
 ## The pipe protocol
 
@@ -137,12 +161,17 @@ Events never contain secrets or file content. The sources are:
 | Registry firewall blocks | `install_gate` | `package-protection/blocks.json` |
 | Refused connections from contained scripts and runs | `containment` | `script-protection/blocked-connections.json` |
 
+The app also shows skill findings under `skill_protection` using the current
+scan and quarantine receipts. These rows contain a local path, time and fixed
+reason. They disappear from Events when the underlying finding is dismissed,
+removed or restored.
+
 ## Files
 
-Everything the engine and app write is under
-`~/Library/Application Support/BoxCop/`. The directory is mode 0700 and files
-are 0600. The engine refuses to start with a data directory that is not private
-and owned by the user.
+The main data directory is `~/Library/Application Support/BoxCop/`. It is
+mode 0700 and private state files are 0600. Quarantined bundles retain their
+original modes inside a private directory. The engine requires a private data
+directory owned by the user.
 
 | Path | Contents | Holds command text or content? |
 | --- | --- | --- |
@@ -151,6 +180,7 @@ and owned by the user.
 | `agent-integrations.json`, `*.config-backup` | What BoxCop added to agent settings, and exact backups of the settings it edited | The backups are copies of your agent settings |
 | `package-protection/` | The verified malware list (`policy.json`), keys for local artifact links, `blocks.json`, the releases you have allowed (`exceptions.json`, at most 200) | Package names and versions |
 | `script-protection/` | The script wrapper, `exceptions.json`, `blocked-connections.json`, the `~/.npmrc` change receipt | Package names and hostnames |
+| `skill-protection/` | Verified `skills.json`, text-check cache, locks and `quarantine/` with receipts and moved skills | File digests, rule IDs, original paths and entire quarantined skill folders |
 | `software-inventory.json` | Latest inventory, schema `boxcop.software-inventory.v2` | Software names, versions and paths |
 | `software-remediation-results.json`, `software-console/` | Outcomes and console output of guided updates | Package manager output, with URL credentials redacted |
 | `models/workflow/` | The local model | No |
@@ -176,6 +206,7 @@ Logging is best effort: a failed log write never changes a block decision.
 | `boxcop.self-test.v1` | `engine/src/self_test.rs` |
 | `boxcop.protection-status.v1` | `engine/src/self_test.rs`, `BoxCopCore/ProtectionStatus.swift` |
 | `boxcop.status.v1` | `BoxCop --status --json`, `BoxCopCore/ProtectionStatus.swift` |
+| `boxcop.skill-protection.v1` | `engine/src/skill_protection/mod.rs`, `BoxCop/SkillProtection.swift` |
 | `boxcop.software-inventory.v2` | `engine/src/software_inventory.rs` |
 | `boxcop.workflow-context.v1` | `engine/src/workflow_context.rs`, `BoxCopCore/WorkflowContext.swift` |
 | `boxcop.package-channel.v1` | `engine/src/package_channel.rs`: the feed URL and key pinned in a build |

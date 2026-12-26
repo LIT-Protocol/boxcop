@@ -21,6 +21,7 @@ struct ProtectionsView: View {
         case .containment: ContainmentDetails(model: model)
         case .outboundControl: OutboundDetails(model: model, network: model.network)
         case .agentChecks: AgentDetails(model: model)
+        case .skillProtection: SkillProtectionDetails(model: model)
         case .machineHealth:
             Button("Open Health") { model.page = .health }.buttonStyle(.quiet)
         case .smartTriage: TriageDetails(model: model, layer: layer)
@@ -35,7 +36,7 @@ private struct LayerCard<Content: View>: View {
 
     private var busy: Bool { layer.state == .working || model.busyLayers.contains(layer.id) || (layer.id == .outboundControl && model.network.busy) }
     private var hasTest: Bool { [.installGate, .outboundControl, .agentChecks].contains(layer.id) }
-    private var pausedHere: Bool { model.paused && [.installGate, .containment, .outboundControl].contains(layer.id) }
+    private var pausedHere: Bool { model.paused && [.installGate, .containment, .outboundControl, .skillProtection].contains(layer.id) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {

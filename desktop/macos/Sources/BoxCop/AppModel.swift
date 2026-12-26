@@ -74,6 +74,7 @@ struct NeedsYouItem: Identifiable {
     /// The release the install gate's message is about, so the message shows next to that release's events.
     @Published var releaseChanged: PackageRelease?
     let network = NetworkConnectionsModel()
+    let skills: SkillProtection
 
     // Machine health
     @Published var inventory: SoftwareInventoryReport?
@@ -127,6 +128,7 @@ struct NeedsYouItem: Identifiable {
 
     init(defaults: UserDefaults = .standard, preview: Bool = false, capabilities: Capabilities? = nil) {
         self.defaults = defaults
+        skills = SkillProtection(defaults: defaults)
         self.preview = preview
         self.capabilities = capabilities ?? .current
         paused = defaults.bool(forKey: "boxcop.paused")
@@ -134,6 +136,10 @@ struct NeedsYouItem: Identifiable {
         notificationsEnabled = defaults.object(forKey: "boxcop.notifications") as? Bool ?? true
         ignoredFindings = IgnoredSoftwareFindings.load(from: defaults)
         findingFirstSeen = (defaults.dictionary(forKey: "boxcop.inventory.firstSeen") as? [String: Double] ?? [:]).mapValues(Date.init(timeIntervalSince1970:))
+        skills.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &observers)
+        skills.onConfirmed = { [weak self] held, installed in
+            Task { await self?.notifySkills(held: held, installed: installed) }
+        }
         // Republish layer 3 changes so views that read the model redraw.
         network.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &observers)
     }
@@ -172,6 +178,9 @@ struct NeedsYouItem: Identifiable {
             LayerRules.containment(engineAvailable: capabilities.engine, engineRunning: running, wanted: wants(.containment),
                                    routed: scriptStatus?.routed ?? false, listening: scriptStatus?.active ?? false),
             network.setupStatus(outbound),
+            LayerRules.skillProtection(engineAvailable: capabilities.engine, wanted: wants(.skillProtection),
+                                       checked: skills.report != nil && !skills.failed, needsAttention: skills.needsAttention,
+                                       checking: skills.busy, paused: paused),
             LayerRules.machineHealth(engineAvailable: capabilities.engine, wanted: wants(.machineHealth), hasReport: inventory != nil, findings: activeFindings.count)
         ]
         guard paused else { return all }
@@ -205,7 +214,8 @@ struct NeedsYouItem: Identifiable {
     }
     var events: [FeedEvent] {
         EventFeed.merge(security: securityEvents, network: network.blockedEvents,
-                        findings: wants(.machineHealth) ? findingItems : [], explanations: triageEnabled ? explanations : [:])
+                        findings: wants(.machineHealth) ? findingItems : [], skillEvents: skills.events,
+                        explanations: triageEnabled ? explanations : [:])
     }
     var credentialAttentionNeeded: Bool {
         (network.credentials?.enabled ?? network.credentialProtectionWanted) && network.credentials?.state != "active"
@@ -226,6 +236,10 @@ struct NeedsYouItem: Identifiable {
                 items.append(.init(id: "network", icon: "network", text: "macOS is waiting for you to approve the network extension.", button: "Open Settings", action: .openNetworkSettings))
             case .agentChecks where agentsLoaded:
                 items.append(.init(id: "hooks", icon: "terminal", text: layer.detail.replacingOccurrences(of: " Choose Fix.", with: "").replacingOccurrences(of: " Choose Fix to connect.", with: ""), button: "Repair", action: .repairHooks))
+            case .skillProtection:
+                let confirmed = skills.findings.contains(where: \.confirmed)
+                let message = confirmed ? "A confirmed malicious skill is still installed. Review it before using your agent." : layer.detail
+                items.append(.init(id: "skill-coverage", icon: layer.id.icon, text: message, button: "Open Health", action: .openHealth))
             case .outboundControl where network.busy:
                 continue
             case .outboundControl, .installGate, .containment:
@@ -272,7 +286,11 @@ struct NeedsYouItem: Identifiable {
                 }
             }
         }
-        if setupComplete { startEngine() }
+        if setupComplete {
+            startEngine()
+            if wants(.skillProtection), !paused, capabilities.engine { skills.start() }
+            else if capabilities.engine { skills.loadHeld() }
+        }
         Task { await network.upgradeInstalledExtension() }
         timer = Task { [weak self] in
             while !Task.isCancelled {
@@ -284,7 +302,7 @@ struct NeedsYouItem: Identifiable {
     }
 
     /// One timer drives every poll: engine status and events every 3 s, the network extension every 6 s,
-    /// and the software check every 300 s.
+    /// software and skill checks every 300 s, and the signed skill list every 900 s.
     private func tick() async {
         guard !ticking else { return }
         ticking = true; defer { ticking = false; tickCount += 1 }
@@ -294,11 +312,15 @@ struct NeedsYouItem: Identifiable {
             announceNetworkBlocks()
             updateSettingsHelper()
         }
+        // A periodic reconciliation covers missed changes, new roots and sleep.
+        if tickCount > 0, tickCount % 100 == 0 { skills.check() }
+        if tickCount > 0, tickCount % 300 == 0 { skills.updateFeed() }
         if tickCount % 100 == 0, setupComplete, wants(.machineHealth) { await refreshInventory() }
     }
 
     func stopAndWait() async {
         timer?.cancel()
+        skills.stop(reloadHeld: false)
         settingsHelper.stop()
         epoch &+= 1
         let engine = client
@@ -433,6 +455,8 @@ struct NeedsYouItem: Identifiable {
             if on { network.enable() } else { network.disable() }
         case .agentChecks:
             changeHooks(on ? .install : .remove)
+        case .skillProtection:
+            if on, !paused, capabilities.engine { skills.start() } else { skills.stop() }
         case .machineHealth:
             if on { Task { await refreshInventory() } }
         case .smartTriage:
@@ -454,6 +478,7 @@ struct NeedsYouItem: Identifiable {
             else if network.setupReady { network.setThreatBlocking(true) }
             else { network.enable() }
         case .agentChecks: setWanted(.agentChecks, true); changeHooks(.install)
+        case .skillProtection: skills.check()
         case .machineHealth: Task { await refreshInventory() }
         case .smartTriage: stopTriage()
         }
@@ -462,6 +487,7 @@ struct NeedsYouItem: Identifiable {
     func pause() {
         guard !paused else { return }
         paused = true; defaults.set(true, forKey: "boxcop.paused")
+        skills.stop()
         packageEnable?.cancel()
         if capabilities.triageRuntime { stopTriage() }
         Task {
@@ -483,6 +509,7 @@ struct NeedsYouItem: Identifiable {
     func resume() {
         guard paused else { return }
         paused = false; defaults.set(false, forKey: "boxcop.paused")
+        if wants(.skillProtection), capabilities.engine, !preview { skills.start() }
         Task {
             if engineState == .running { await reconcile() } else { startEngine() }
             if defaults.bool(forKey: "boxcop.paused.credentials") {
@@ -866,6 +893,19 @@ struct NeedsYouItem: Identifiable {
         defaults.set(Array(incomplete ? previous.union(current) : current), forKey: "boxcop.inventory.notified")
         return !current.isSubset(of: previous)
     }
+    private func notifySkills(held: Int, installed: Int) async {
+        guard !preview, skills.enabled, notificationsEnabled else { return }
+        let center = UNUserNotificationCenter.current()
+        let settings = await center.notificationSettings()
+        guard settings.authorizationStatus == .authorized || settings.authorizationStatus == .provisional else { return }
+        let content = UNMutableNotificationContent()
+        content.title = installed > 0 ? "Malicious skill still installed" : "\(held) malicious skill\(held == 1 ? "" : "s") quarantined"
+        content.body = installed > 0 ? "BoxCop could not move every confirmed match. Review skills in Health before using your agent."
+                                     : "Open Health for details. Restart affected agents to clear loaded instructions."
+        content.userInfo = ["page": Page.health.rawValue]
+        try? await center.add(UNNotificationRequest(identifier: "boxcop-skill-protection", content: content, trigger: nil))
+    }
+
     private func notifyFindings(_ report: SoftwareInventoryReport) async {
         guard recordFindingNotifications(incomplete: report.incomplete), notificationsEnabled else { return }
         let center = UNUserNotificationCenter.current()
@@ -912,7 +952,8 @@ struct NeedsYouItem: Identifiable {
     /// Takes BoxCop out of npm, pip, the agents and the network. Data and history stay.
     func removeIntegrations() {
         removalMessage = "Removing."
-        for layer in [LayerID.installGate, .containment, .outboundControl, .agentChecks] { setWanted(layer, false) }
+        skills.stop()
+        for layer in [LayerID.installGate, .containment, .outboundControl, .agentChecks, .skillProtection] { setWanted(layer, false) }
         packageEnable?.cancel()
         Task {
             var problems: [String] = []

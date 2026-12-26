@@ -439,7 +439,7 @@ fn check_database_files(directory_fd: impl AsFd) -> Result<(), String> {
     Ok(())
 }
 
-pub fn private_store(raw_path: &str, timeout_secs: u64) -> Result<Store, String> {
+pub(crate) fn private_directory_fd(raw_path: &str) -> Result<std::os::fd::OwnedFd, String> {
     let path = Path::new(raw_path);
     if !path.is_absolute() || !raw_path.starts_with('/') {
         return Err("An absolute private data directory is required".into());
@@ -479,6 +479,12 @@ pub fn private_store(raw_path: &str, timeout_secs: u64) -> Result<Store, String>
         check_directory(&info, idx + 1 == total)?;
     }
 
+    Ok(dir_fd)
+}
+
+pub fn private_store(raw_path: &str, timeout_secs: u64) -> Result<Store, String> {
+    let path = Path::new(raw_path);
+    let dir_fd = private_directory_fd(raw_path)?;
     check_database_files(&dir_fd)?;
     match openat(
         &dir_fd,
@@ -569,6 +575,7 @@ pub fn main_with_args(arguments: &[String]) -> i32 {
         Some("--protection-status") => return self_test::protection_status(&arguments[1..]),
         Some("--registry-url") => return package_proxy::registry_url_main(&arguments[1..]),
         Some("--contain") => return containment::main_args(&arguments[1..]),
+        Some("--skill-protection") => return crate::skill_protection::main(&arguments[1..]),
         Some("--software-remediation") => return software_remediation::main(&arguments[1..]),
         Some("--software-inventory") => return software_inventory::main(&arguments[1..]),
         Some("--host-agent-hook" | "--host-agent-integrations") => {

@@ -8,8 +8,9 @@ public enum LayerID: String, CaseIterable, Codable, Sendable, Identifiable {
     case agentChecks = "agent_checks"
     case machineHealth = "machine_health"
     case smartTriage = "smart_triage"
+    case skillProtection = "skill_protection"
 
-    public static let shipped: [LayerID] = [.installGate, .containment, .outboundControl, .machineHealth]
+    public static let shipped: [LayerID] = [.installGate, .containment, .outboundControl, .skillProtection, .machineHealth]
 
     public var id: String { rawValue }
     public var name: String {
@@ -18,6 +19,7 @@ public enum LayerID: String, CaseIterable, Codable, Sendable, Identifiable {
         case .containment: return "Containment"
         case .outboundControl: return "Outbound control"
         case .agentChecks: return "Agent checks"
+        case .skillProtection: return "Skill protection"
         case .machineHealth: return "Machine health"
         case .smartTriage: return "Smart triage"
         }
@@ -28,6 +30,7 @@ public enum LayerID: String, CaseIterable, Codable, Sendable, Identifiable {
         case .containment: return "Runs npm install scripts in a sandbox with no network unless allowed."
         case .outboundControl: return "Checks new connections from every app and blocks known malware hosts."
         case .agentChecks: return "Stops risky commands and credential access in Claude Code, Codex and Cursor."
+        case .skillProtection: return "Checks installed agent skills and quarantines confirmed malware."
         case .machineHealth: return "Finds outdated and vulnerable software on this Mac."
         case .smartTriage: return "A local AI model explains what was blocked and why. Nothing leaves your Mac."
         }
@@ -189,6 +192,17 @@ public enum LayerRules {
         return .init(.agentChecks, .on, "Checking actions in \(list(connected)).")
     }
 
+    public static func skillProtection(engineAvailable: Bool, wanted: Bool, checked: Bool, needsAttention: Bool,
+                                       checking: Bool = false, paused: Bool = false) -> LayerStatus {
+        guard engineAvailable else { return .init(.skillProtection, .unavailable, engineMissing) }
+        if paused { return .init(.skillProtection, .off, "Paused. Resume to check installed skills.") }
+        guard wanted else { return .init(.skillProtection, .off, "Turn on Skill protection to check installed skills while BoxCop is open.") }
+        if !checked && checking { return .init(.skillProtection, .working, "Checking installed skills.") }
+        guard checked else { return .init(.skillProtection, .needsSetup, "Open BoxCop and check skills again.") }
+        if needsAttention { return .init(.skillProtection, .needsSetup, "Skill protection needs attention. Review coverage in Health.") }
+        return .init(.skillProtection, .on, "Watching skill folders for changes. A new skill can run before the check finishes.")
+    }
+
     public static func machineHealth(engineAvailable: Bool, wanted: Bool, hasReport: Bool, findings: Int? = nil) -> LayerStatus {
         guard engineAvailable else { return .init(.machineHealth, .unavailable, engineMissing) }
         guard wanted else { return .init(.machineHealth, .off, "Turn on machine health in BoxCop.") }
@@ -238,18 +252,20 @@ public struct ProtectionSummary: Equatable, Sendable {
 
     public init(layers: [LayerStatus], paused: Bool) {
         self.layers = layers
-        let enforcing = layers.filter { $0.id.enforces }
+        // Opting out of post-install skill checks must not downgrade an
+        // existing installation that has all three preventive layers on.
+        let enforcing = layers.filter { $0.id.enforces && !($0.id == .skillProtection && $0.state == .off) }
         let enforcingOn = enforcing.filter { $0.state == .on }
         if paused {
             overall = .paused
-            sentence = "Package checks, containment and threat blocking are off until you resume."
+            sentence = "Package checks, containment, skill checks and threat blocking are paused."
         } else if enforcingOn.isEmpty {
             overall = .notProtected
             sentence = layers.contains { $0.state == .working } ? Self.gaps(layers) : "Nothing is enforcing yet. Turn on a layer below."
         } else if enforcingOn.count == enforcing.count && !layers.contains(where: { $0.state == .needsSetup }) {
             // All shipped enforcing layers are active and nothing that was turned on is waiting.
             overall = .protected
-            sentence = "Installs, scripts and connections are being checked."
+            sentence = "All enabled protection layers are running."
         } else {
             overall = .partlyProtected
             sentence = Self.gaps(layers)

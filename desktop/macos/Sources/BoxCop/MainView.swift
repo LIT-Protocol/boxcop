@@ -47,7 +47,7 @@ private struct Sidebar: View {
             item(.overview)
             item(.events)
             item(.protections)
-            item(.health, badge: model.wants(.machineHealth) ? model.activeFindings.count : 0, badgeColor: Palette.accent)
+            item(.health, badge: model.skills.findings.count + (model.wants(.machineHealth) ? model.activeFindings.count : 0), badgeColor: Palette.accent)
             Spacer()
             item(.settings)
             Text("Version \(model.capabilities.version)").font(.system(size: 10.5)).foregroundStyle(Palette.quiet)

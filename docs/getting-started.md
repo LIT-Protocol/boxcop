@@ -23,8 +23,8 @@ BoxCop** in its menu opens the main window.
 
 ## First launch
 
-Setup is one screen. It lists the four main layers with a switch and one sentence
-for each. The install gate, containment and machine health are selected to begin
+Setup is one screen. It lists the four main layers and optional
+**Skill protection**, with a switch and one sentence for each. The install gate, containment and machine health are selected to begin
 with, and outbound control too in a signed release build. Choose the layers you
 want and click **Turn on protection**. Anything macOS still needs from you then
 appears on Overview under "Needs you".
@@ -46,6 +46,7 @@ Some layers need something from you or from macOS:
 | Containment | Routes npm install scripts through BoxCop's sandbox wrapper, with another marked line in `~/.npmrc` | Nothing |
 | Outbound control | Installs a network extension that records new connections and blocks listed hosts | Approve the extension in System Settings, then allow the network filter. Signed builds only. |
 | Credential protection *(experimental, off by default)* | Uses Endpoint Security (`AUTH_OPEN` plus `AUTH_CLONE`/`AUTH_RENAME`/`AUTH_LINK`/`AUTH_COPYFILE`/`AUTH_EXCHANGEDATA`) in the same extension to deny reads and file copies/links/renames of SSH/AWS/gcloud/registry credentials by four recognized signed agents | Enable under **Protections**, grant Full Disk Access to **BoxCop Network Filter**, and restart agents. Signed builds only; see [credential-protection.md](credential-protection.md) for current limits. |
+| Skill protection *(off by default)* | Checks installed skills and moves confirmed malware into a private quarantine | Choose any additional project folders under **Protections**. Home skill folders are included. |
 | Machine health | Scans installed software for reviewed findings | Nothing |
 
 You can change any of this later under Protections.
@@ -67,7 +68,7 @@ You can change any of this later under Protections.
   repair it. Each layer's own controls are here too: the destinations you have
   allowed for install scripts, the threat blocking switch and today's connections
   by app, and the releases you have allowed through the install gate.
-- **Health** lists software findings and, where BoxCop supports it, a guided
+- **Health** shows skill reviews and quarantine when enabled. It lists software findings and, where BoxCop supports it, a guided
   update.
 - **Settings** has start at login, notifications, updates when the build has an
   update feed, pause and resume, and removal of BoxCop's integrations. It also
@@ -88,6 +89,7 @@ The other layers show their own results:
 | Layer | What to look for |
 | --- | --- |
 | Containment | Install an npm package whose install script downloads something. If the host is not on the allowlist, the install finishes, the connection is refused, and Events names the package and host. |
+| Skill protection | **Health → Agent skills** shows the last check and list in use. Choose **Check skills** to run another local check. See [Skill protection](skill-security.md) for a folder list and recovery instructions. |
 | Machine health | Health shows when the last check finished and what it found. |
 
 ## Check from the command line
@@ -101,6 +103,7 @@ BoxCop: Partly protected
 [x] Install gate: on. Feed dated 2026-12-08.
 [x] Containment: on. npm install scripts run sandboxed.
 [ ] Outbound control: needs setup. Approve BoxCop in System Settings, under Login Items & Extensions, Network Extensions.
+[ ] Skill protection: off. Turn on Skill protection to check installed skills while BoxCop is open.
 [x] Machine health: on. No findings need your attention.
 ```
 
@@ -108,11 +111,11 @@ BoxCop: Partly protected
 otherwise. `--status --json` prints the same information as
 `boxcop.status.v1` JSON for scripts. The install gate and containment are "on"
 only while BoxCop is running, because their local listeners live in the app's
-engine.
+engine. Skill protection status requires a running app and a recent local check.
 
 ## What BoxCop keeps on your Mac
 
-Everything is under `~/Library/Application Support/BoxCop/`, readable only by
+Most app data is under `~/Library/Application Support/BoxCop/`, readable only by
 you, except the network extension's history, which is under
 `/Library/Application Support/BoxCopNetwork.noindex/`.
 
@@ -123,16 +126,18 @@ you, except the network extension's history, which is under
 - Connection history from the network extension, encrypted, with process and
   destination details. It can include command-line arguments and URLs.
 - The software inventory result.
+- The signed skill list, local text-check cache and quarantined skills in
+  `skill-protection/`. Project selections and reviewed IDs are in app preferences.
 
 BoxCop sends nothing about you anywhere. Its own network requests are the signed
-malware list, update checks when the build has an update
+malware lists, update checks when the build has an update
 feed, and the package downloads you asked for, which pass through the local
 registry check.
 
 ## Pause
 
 Pause, in the menu bar menu or under **Pause protection** in Settings, turns off
-package checks, containment, threat blocking and credential protection until you
+package checks, containment, skill checks, threat blocking and credential protection until you
 resume. While paused, the app says "Paused".
 
 If you quit BoxCop without pausing, the routing in `~/.npmrc` stays. npm installs
@@ -146,6 +151,8 @@ extension keeps working while BoxCop is closed.
    removes the agent hooks, the package and script routing in `~/.npmrc`, and the
    network filter, so agents and npm go back to how they were. The app tells you
    when it is safe to delete. Your event history and settings stay on the Mac.
+   Skill checks stop. Review **Health → Agent skills** before deleting any data.
+   Quarantined skills stay in the data folder until restored.
 2. Quit BoxCop and move it from Applications to the Trash. macOS removes the
    network extension with the app.
 3. To delete BoxCop's data as well, remove
@@ -165,6 +172,7 @@ BoxCop reduces risk. It does not make an agent safe to trust with everything.
   confirmed or only reported. A new malicious release is allowed until a source
   lists it, and a reported release that is harmless stays blocked until you allow
   it.
+- An agent can use a newly installed skill before BoxCop checks it.
 - Containment is automatic only for npm install scripts.
 - Outbound control blocks by hostname reputation. It does not inspect what is
   sent.

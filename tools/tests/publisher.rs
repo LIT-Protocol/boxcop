@@ -494,6 +494,17 @@ fn publisher_staging_review_promotion_serving_concurrency_and_github_feed() {
         serde_json::from_slice(&fs::read(gh_dir.path().join("pending.json")).unwrap()).unwrap();
     let digest = pending["sha256"].as_str().unwrap();
     assert!(!gh_dir.path().join("policy.json").exists());
+    // Even the first package candidate waiting for approval must not hold
+    // the independently reviewed skill list or churn it on each retry.
+    let first_skills = fs::read(gh_dir.path().join("skills.json")).unwrap();
+    let snapshot =
+        boxcop_engine::skill_feed::verify(&first_skills, &key.verifying_key().to_bytes()).unwrap();
+    assert!(snapshot.issued_at >= chrono::Utc::now().timestamp() - 60);
+    github_feed_update(gh_dir.path(), key.clone(), None, gh_col.as_ref()).unwrap();
+    assert_eq!(
+        fs::read(gh_dir.path().join("skills.json")).unwrap(),
+        first_skills
+    );
     assert!(github_feed_update(
         gh_dir.path(),
         key.clone(),
@@ -521,6 +532,9 @@ fn publisher_staging_review_promotion_serving_concurrency_and_github_feed() {
         .sequence(),
         2
     );
+    let skills = fs::read(gh_dir.path().join("skills.json")).unwrap();
+    assert!(boxcop_engine::skill_feed::verify(&skills, &key.verifying_key().to_bytes()).is_ok());
+    assert!(verify(&skills, &pub_key).is_err());
     let cursors = seen_cursors.lock().unwrap();
     assert!(cursors[0].is_none());
     assert!(cursors[1].as_ref().unwrap()["cursor"].is_string());

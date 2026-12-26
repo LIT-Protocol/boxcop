@@ -60,6 +60,7 @@ extension LayerID {
         case .containment: return "lock.square"
         case .outboundControl: return "network"
         case .agentChecks: return "terminal"
+        case .skillProtection: return "doc.text.magnifyingglass"
         case .machineHealth: return "stethoscope"
         case .smartTriage: return "sparkles"
         }

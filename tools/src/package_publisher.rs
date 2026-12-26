@@ -215,6 +215,10 @@ struct PublisherState {
 }
 
 impl Publisher {
+    pub(crate) fn publish_skills(&self) -> Result<(), String> {
+        boxcop_engine::skill_feed::publish(&self.directory, &self.key)
+    }
+
     pub fn open(directory: impl AsRef<Path>, key: SigningKey) -> Result<Self, String> {
         let dir = directory.as_ref().to_path_buf();
         private_directory(&dir).map_err(|e| e.to_string())?;

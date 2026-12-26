@@ -27,6 +27,7 @@ struct OnboardingView: View {
         if !available(layer) { return layer == .outboundControl ? "Not included in this build." : layer == .smartTriage ? "The local model runtime is not in this build." : "The BoxCop engine is not in this build." }
         switch layer {
         case .outboundControl: return "macOS will ask you to approve a network extension."
+        case .skillProtection: return "Optional. Checks files locally after installation and downloads a signed list."
         case .smartTriage: return "Optional. A 2.7 GB model download on first use."
         default: return nil
         }

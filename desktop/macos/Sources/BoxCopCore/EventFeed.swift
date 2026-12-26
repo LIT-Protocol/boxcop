@@ -209,10 +209,11 @@ public struct EventFilter: Equatable, Sendable {
 public enum EventFeed {
     /// One list from every source, newest first. Duplicate ids keep the first row.
     public static func merge(security: [SecurityEvent], network: [NetworkActivityEvent], findings: [FindingItem],
-                             explanations: [String: String] = [:]) -> [FeedEvent] {
+                             skillEvents: [FeedEvent] = [], explanations: [String: String] = [:]) -> [FeedEvent] {
         var rows = security.map(FeedEvent.init)
         rows += network.compactMap(FeedEvent.init(network:))
         rows += findings.map(FeedEvent.init(finding:))
+        rows += skillEvents
         var seen = Set<String>()
         rows = rows.filter { seen.insert($0.id).inserted }
         for index in rows.indices { rows[index].explanation = explanations[rows[index].id] }

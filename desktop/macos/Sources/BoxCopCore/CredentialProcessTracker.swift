@@ -18,6 +18,7 @@ public struct CredentialProcessTracker {
         _ = scope(token: child, parent: parent, responsible: nil, trustedAgent: false)
     }
     public mutating func exit(token: Data) { scoped.remove(token) }
+    public func contains(_ token: Data) -> Bool { scoped.contains(token) }
     public mutating func lostEvents() { degraded = true }
 }
 

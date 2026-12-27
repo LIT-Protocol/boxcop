@@ -87,6 +87,7 @@ final class CredentialFileOperationTests: XCTestCase {
             ES_EVENT_TYPE_AUTH_LINK,
             ES_EVENT_TYPE_AUTH_COPYFILE,
             ES_EVENT_TYPE_AUTH_EXCHANGEDATA,
+            ES_EVENT_TYPE_AUTH_EXEC,
             ES_EVENT_TYPE_NOTIFY_EXEC,
             ES_EVENT_TYPE_NOTIFY_FORK,
             ES_EVENT_TYPE_NOTIFY_EXIT,
@@ -95,6 +96,10 @@ final class CredentialFileOperationTests: XCTestCase {
             XCTAssertTrue(events.contains(event), "Missing subscribed event \(event.rawValue)")
         }
         XCTAssertEqual(Set(events.map(\.rawValue)).count, events.count, "Duplicate subscribed events")
+        XCTAssertFalse(CredentialSecurityClient.authFileEvents.contains(ES_EVENT_TYPE_AUTH_EXEC))
+        XCTAssertFalse(CredentialSecurityClient.authFileEvents.contains(ES_EVENT_TYPE_NOTIFY_EXEC))
+        XCTAssertFalse(CredentialSecurityClient.authFileEvents.contains(ES_EVENT_TYPE_NOTIFY_FORK))
+        XCTAssertFalse(CredentialSecurityClient.authFileEvents.contains(ES_EVENT_TYPE_NOTIFY_EXIT))
         XCTAssertTrue(CredentialSecurityClient.usesFlagsResponse(ES_EVENT_TYPE_AUTH_OPEN))
         for authResultEvent in [
             ES_EVENT_TYPE_AUTH_CLONE,
@@ -102,6 +107,7 @@ final class CredentialFileOperationTests: XCTestCase {
             ES_EVENT_TYPE_AUTH_LINK,
             ES_EVENT_TYPE_AUTH_COPYFILE,
             ES_EVENT_TYPE_AUTH_EXCHANGEDATA,
+            ES_EVENT_TYPE_AUTH_EXEC,
         ] {
             XCTAssertFalse(CredentialSecurityClient.usesFlagsResponse(authResultEvent))
         }

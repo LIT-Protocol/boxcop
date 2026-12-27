@@ -92,7 +92,7 @@ covered here.
 
 ### Subscribed authorization events and operand semantics
 
-BoxCop requires macOS 14.0 (Sonoma) or later, so all six subscribed `AUTH_*`
+BoxCop requires macOS 14.0 (Sonoma) or later, so all seven subscribed `AUTH_*`
 events are unconditionally available on every supported OS version (checked
 against Apple's `EndpointSecurity/ESTypes.h`):
 
@@ -104,6 +104,41 @@ against Apple's `EndpointSecurity/ESTypes.h`):
 | `AUTH_LINK` | 10.15 | `es_respond_auth_result` | `source` | Blocks creating a new hard link pointing to a protected file (or indexed alias) at an unprotected path. `target_dir`/`target_filename` is a new entry and is not read. |
 | `AUTH_COPYFILE` | 12.0 | `es_respond_auth_result` | `source` | Covers the kernel `copyfile` syscall (distinct from `copyfile(3)` in userspace, which issues `clonefile`/`open` events). `target_file` (nullable) is overwritten rather than read or swapped, so only `source` is checked under this read-protection policy. |
 | `AUTH_EXCHANGEDATA` | 10.15.1 | `es_respond_auth_result` | `file1` and `file2` | Symmetric atomic exchange of two files (deprecated on APFS, still present on HFS+). Either operand can hold the credential, so both are evaluated and an exception must cover each protected operand. |
+| `AUTH_EXEC` | 10.15 | `es_respond_auth_result` | caller PID mute state (always allowed) | Synchronously clears any dynamic kernel file-event mute on a muted PID before `execve(2)` resumes, so an in-place `exec` into a recognized agent cannot inherit a muted file-event state. Never cached (`cache: false`). |
+
+### Kernel-level muting
+
+To avoid passing every system file open (for example Spotlight's `mds_stores` /
+`mdworker_shared`, Time Machine, compilers, or OS framework loads) through the
+serial ES callback, `CredentialEventMuter` configures three layers of kernel
+muting while preserving hard-link, symlink, and agent-lineage enforcement:
+
+1. **Self-muting (`es_mute_process`):** Mutes the extension's own audit token
+   before `es_subscribe` so its own journal and metadata index reads do not
+   re-enter ES.
+2. **Read-only system target-path muting (`es_mute_path_events` with
+   `ES_MUTE_PATH_TYPE_TARGET_PREFIX` on `AUTH_OPEN` only):** Mutes
+   `/System/Library/`, `/System/Cryptexes/`, `/System/DriverKit/`, `/usr/lib/`,
+   `/usr/share/`, and `/dev/` (excluding any prefix overlapping a configured
+   home or resolved credential target, and never matching `/System/Volumes/Data/`
+   or `/usr/local/`). `NOTIFY_EXEC` and the five file-transfer events are left
+   unmuted on those prefixes.
+3. **Dynamic per-process muting (`es_mute_process_events`):** After allowing
+   the first `AUTH_OPEN` / file-transfer event from an unscoped non-agent
+   process, mutes the six `AUTH_*` file events for that process instance in the
+   kernel (up to a bounded cap of 32,768 live muted PIDs, without evicting live
+   entries). `AUTH_EXEC`, `NOTIFY_EXEC`, `NOTIFY_FORK`, and `NOTIFY_EXIT` stay
+   unmuted:
+   - `AUTH_EXEC` synchronously calls `es_unmute_process_events` before allowing
+     `execve(2)` for any dynamically muted PID (`NOTIFY_EXEC` repeats the check
+     as a fallback if `AUTH_EXEC` was default-muted for the caller).
+   - If a pre-existing recognized agent appears after one of its pre-existing
+     children was already dynamically muted, `CredentialEventMuter` unmutes
+     matching muted descendants (by parent and responsible audit tokens) and
+     promotes them into the process tracker.
+   - New dynamic mutes pause whenever tracking or unmuting becomes `degraded`.
+   - Tracked agents and descendants are never muted (including on write-only
+     `AUTH_OPEN` events).
 
 Decisions use path rules and a metadata-only file-identity index.
 Existing hard links and symlink aliases to indexed credentials match by device
@@ -145,11 +180,13 @@ access check.
 ## Limits
 
 This is not a complete credential sandbox. While `AUTH_OPEN`, `AUTH_CLONE`,
-`AUTH_RENAME`, `AUTH_LINK`, `AUTH_COPYFILE`, and `AUTH_EXCHANGEDATA` are now
-subscribed, live signed VM acceptance has verified `open`, `clone`, `link`, and
-`rename` (December 2026); `copyfile`, `exchangedata`, and the newly added Cargo
-credential fixtures are verified by unit tests (`swift test`) and await the next
-signed VM run.
+`AUTH_RENAME`, `AUTH_LINK`, `AUTH_COPYFILE`, `AUTH_EXCHANGEDATA`, and
+`AUTH_EXEC` (for synchronous dynamic-mute clearing) are now subscribed with
+kernel-level target-path and per-process muting, live signed VM acceptance has
+verified `open`, `clone`, `link`, and `rename` (December 2026); `copyfile`,
+`exchangedata`, kernel-level muting / `AUTH_EXEC` unmuting, and the newly added
+Cargo credential fixtures are verified by unit tests (`swift test`) and await
+the next signed VM run.
 Already-open/inherited descriptors, credentials in memory or environment variables,
 Keychain and SSH-agent APIs, custom paths, unrecognized independent tools
 (including npm/Homebrew-installed agent CLIs), and helpers launched through an
@@ -169,10 +206,13 @@ not denied. New accounts require restarting protection.
 
 Operational limits tracked in [security-audit.md](security-audit.md):
 
-- The ES client subscribes globally to `AUTH_OPEN`, `AUTH_CLONE`, `AUTH_RENAME`,
-  `AUTH_LINK`, `AUTH_COPYFILE`, and `AUTH_EXCHANGEDATA` without kernel path/process
-  muting (non-agent events and write-only opens take a zero-lock fast path, but
-  every event still traverses the serial callback).
+- The ES callback remains serial. Kernel-level muting now self-mutes the
+  extension, target-mutes read-only system/device `AUTH_OPEN` prefixes, and
+  dynamically mutes unscoped non-agent processes for the six `AUTH_*` file
+  events (unmuting synchronously on `AUTH_EXEC`), but `AUTH_EXEC`, lifecycle
+  notifications, and the first file event of each new non-agent process still
+  traverse the serial callback, and live signed VM stress acceptance of kernel
+  muting is pending.
 - **Allow for 5 minutes** is keyed to the blocked process's audit token, so a
   retried short-lived command (`git`, `ssh`) starts a new process and blocks
   again.

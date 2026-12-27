@@ -59,6 +59,34 @@ enum CredentialFileIndex {
         return snapshot
     }
 
+    /// Resolves configured homes and any existing symlinked credential files or
+    /// directories so startup target-path muting never overlaps a resolved
+    /// protected location (for example a `~/.ssh` symlinked elsewhere).
+    static func resolvedProtectedPaths(homes: [String]) -> [String] {
+        var resolved: Set<String> = []
+        let relativeCandidates =
+            CredentialProtectionPolicy.protectedSubdirectories.map(\.relativePath)
+            + Array(CredentialProtectionPolicy.files.keys)
+            + CredentialProtectionPolicy.conventionalSSHKeys.map { ".ssh/" + $0 }
+        for home in homes {
+            if let canonicalHome = canonicalPath(home) {
+                resolved.insert(canonicalHome)
+            }
+            for relative in relativeCandidates {
+                if let canonical = canonicalPath(home + "/" + relative) {
+                    resolved.insert(canonical)
+                }
+            }
+        }
+        return Array(resolved)
+    }
+
+    private static func canonicalPath(_ path: String) -> String? {
+        guard let pointer = realpath(path, nil) else { return nil }
+        defer { free(pointer) }
+        return String(cString: pointer)
+    }
+
     /// Up to 1024 entries per folder; oversized folders remain covered by path rules.
     /// A folder that is itself a link (`~/.ssh` kept in a dotfiles checkout) enumerates
     /// as empty unless resolved first. Names stay relative to the logical folder.

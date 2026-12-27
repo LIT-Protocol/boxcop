@@ -87,6 +87,8 @@ pub fn update(
         }
     }
 
+    // The skill list was reviewed in source, independent of package holds.
+    publisher.publish_skills()?;
     let current = publisher.current()?;
     let mut keep = HashSet::new();
     if let Some(ref cur) = current {

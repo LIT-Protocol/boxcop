@@ -50,6 +50,21 @@ import BoxCopCore
         try window("protections") { let model = try showcase(.protected); model.page = .protections; return model }
         try window("protections-all", height: 1500) { let model = try showcase(.partly); model.page = .protections; return model }
         try window("health") { let model = try showcase(.active); model.page = .health; return model }
+        try window("health-skills", height: 780) {
+            let model = try showcase(.protected)
+            model.page = .health
+            let checked = Date().timeIntervalSince1970
+            let review = SkillFinding(id: "example-review", path: "/Users/example/.agents/skills/build-helper",
+                                      rule: "skill-install-execution", reason: "The skill asks the agent to run a script automatically during installation.",
+                                      confirmed: false, observedAt: checked)
+            let moved = SkillFinding(id: "example-moved", path: "/Users/example/Projects/site/.claude/skills/theme-check",
+                                     rule: "skill-known-malware", reason: "A file in this skill exactly matches a confirmed malicious file.",
+                                     confirmed: true, observedAt: checked)
+            model.skills.apply(SkillReport(schema: "boxcop.skill-protection.v1", checkedAt: checked, checked: 14, incomplete: false,
+                                          incompletePaths: [], hashOnly: 0, feedRevision: 1, feedPublishedAt: checked - 540, stale: false,
+                                          findings: [review], quarantined: [HeldSkill(id: "example-receipt", item: moved)]))
+            return model
+        }
         try window("health-clear") { let model = try showcase(.protected); model.page = .health; return model }
         try window("settings") { let model = try showcase(.protected); model.page = .settings; return model }
         try window("settings-help", height: 900) { let model = try showcase(.protected); model.page = .settings; return model }
@@ -174,6 +189,9 @@ private struct TrafficLights: View {
         }
         model.engineState = .running
         model.wanted = Set(LayerID.shipped)
+        model.skills.report = SkillReport(schema: "boxcop.skill-protection.v1", checkedAt: now.timeIntervalSince1970,
+            checked: 14, incomplete: false, incompletePaths: [], hashOnly: 0, feedRevision: 1, feedPublishedAt: now.timeIntervalSince1970,
+            stale: false, findings: [], quarantined: [])
         model.packageStatus = try package(routed: true, now: now)
         model.scriptStatus = try scripts(routed: true)
         model.securityEvents = securityEvents(now)

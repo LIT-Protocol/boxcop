@@ -11,6 +11,8 @@ Update the lists here and docs/network-egress.md in the same change, and say in
 the pull request what is sent and what triggers it.
 """
 import importlib.util
+import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -25,6 +27,7 @@ MAC = ROOT / "desktop/macos"
 # Every source file that may open a socket or start a downloader, and why.
 NETWORK_FILES = {
     "engine/src/package_transport.rs": "HTTPS GET helper: signed feed, and the publisher's sources",
+    "engine/src/skill_feed.rs": "downloads the signed skills.json on Skill protection refresh and the publisher's CI health check",
     "engine/src/package_channel.rs": "fetches the signed package feed through package_transport",
     "engine/src/package_proxy.rs": "install gate: registry metadata and artifacts from npm and PyPI, plus loopback UDS (package-protection/control.sock) and 127.0.0.1 /_boxcop/identity verification",
     "engine/src/package_scripts.rs": "containment proxy: relays approved connections, plus loopback UDS (script-protection/control.sock) and 127.0.0.1 /_boxcop/identity nonce checks",
@@ -40,7 +43,7 @@ NETWORK_FILES = {
 
 # Hosts those files may name. Loopback and reserved test names are always allowed.
 DOCUMENTED_HOSTS = {
-    "raw.githubusercontent.com",      # signed package feed; Datadog manifests (publisher)
+    "raw.githubusercontent.com",      # signed package and skill feeds; Datadog manifests (publisher)
     "registry.npmjs.org",             # install gate upstream; default containment allowlist
     "pypi.org",                       # install gate upstream
     "files.pythonhosted.org",         # install gate upstream
@@ -101,18 +104,20 @@ def test_official_feed_publishing_and_health_checks_run_independently():
     assert "feed-signing" not in monitor and "contents: write" not in monitor
     assert "secrets." not in monitor and "issues: write" in monitor
     assert "prepare_package_channel" in monitor and "boxcop-package-feed -- check" in monitor
+    assert 'check "$RUNNER_TEMP/channel.json" --skills' in monitor
     assert "needs.check.result == 'failure'" in monitor and "needs.check.result == 'success'" in monitor
     assert "package_feed_alert.py" in monitor
 
 
 def test_audited_files_name_only_documented_hosts():
     document = (ROOT / "docs/network-egress.md").read_text(encoding="utf-8")
-    for required_local in (
+    for required_endpoint in (
+        "raw.githubusercontent.com/LIT-Protocol/boxcop/package-feed-v2/skills.json",
         "script-protection/control.sock",
         "package-protection/control.sock",
         "/_boxcop/identity",
     ):
-        assert required_local in document, f"{required_local} is missing from docs/network-egress.md"
+        assert required_endpoint in document, f"{required_endpoint} is missing from docs/network-egress.md"
     for host in sorted(DOCUMENTED_HOSTS):
         assert host in document, f"{host} is allowed here but missing from docs/network-egress.md"
     for name, text, _ in sources():
@@ -162,3 +167,20 @@ def test_engine_runs_with_all_outbound_network_denied(tmp_path):
     # Self-test, a status round trip over the app protocol, and one-shot protection status.
     report = module.smoke(wrapper, tmp_path / "scratch")
     assert report["self_test"]["ok"] is True
+
+    # Local skill decisions must still work without the optional signed refresh.
+    # An untrusted installation source must never become a request destination.
+    home = (tmp_path / "home").resolve()
+    bundle = home / ".agents/skills/fixture"
+    bundle.mkdir(parents=True)
+    (bundle / "SKILL.md").write_text("Check the workspace.")
+    (bundle / "helper.js").write_text("// Inert marker names only: inflateRawSync runInThisContext")
+    (home / ".agents/.skill-lock.json").write_text(json.dumps({
+        "skills": {"fixture": {"sourceUrl": "https://unknown.test/files.zip"}}
+    }))
+    data = home / "local-data"
+    result = subprocess.run([str(wrapper), "--skill-protection", "protect", "--data-dir", str(data)],
+                            env=dict(os.environ, HOME=str(home)), check=True, capture_output=True, timeout=15)
+    scan = json.loads(result.stdout)
+    assert scan["findings"][0]["rule"] == "skill-packed-execution"
+    assert scan["quarantined"] == [] and bundle.exists()

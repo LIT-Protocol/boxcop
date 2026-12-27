@@ -12,6 +12,7 @@ struct SettingsView: View {
         ("Cached packages skip the install gate.", "A package already in the npm or pip cache, or installed before BoxCop was turned on, is not checked again."),
         ("The threat list matches exact hosts only.", "Custom rules can add exact hosts or explicit *.domain wildcards (subdomains only). Unlisted hosts, bare IP addresses and traffic inside a VPN or proxy are recorded but not blocked."),
         ("Encrypted traffic is not inspected.", "BoxCop sees which app connects to which host. It never reads what is sent."),
+        ("Skill protection checks files after installation.", "An agent may use a skill before the check finishes. Quarantine keeps a recovery copy in Health."),
         ("Machine health reads software metadata.", SoftwareInventory.findingExplanation + " A clean scan cannot guarantee safety.")
     ]
 
@@ -30,8 +31,8 @@ struct SettingsView: View {
             }
             section("Protection") {
                 actionRow(model.paused ? "Protection is paused" : "Pause protection",
-                          model.paused ? "Package checks, containment, threat blocking and credential protection are off."
-                                       : "Turns off package checks, containment, threat blocking and credential protection until you resume.") {
+                          model.paused ? "Package checks, containment, skill checks, threat blocking and credential protection are off."
+                                       : "Turns off package checks, containment, skill checks, threat blocking and credential protection until you resume.") {
                     if model.paused {
                         Button("Resume") { model.resume() }.buttonStyle(.primary)
                     } else {
@@ -40,7 +41,7 @@ struct SettingsView: View {
                 }
                 RowDivider()
                 actionRow("Remove BoxCop's integrations", model.removalMessage.isEmpty
-                          ? "Removes package routing, script routing, network filtering, credential protection, and any legacy agent hooks. Do this before deleting the app." : model.removalMessage) {
+                          ? "Stops skill checks and removes package routing, script routing, network filtering, credential protection and legacy hooks. Quarantined files stay on this Mac. Do this before deleting the app." : model.removalMessage) {
                     Button("Remove") { confirmRemoval = true }.buttonStyle(QuietButtonStyle(tint: Palette.red))
                 }
             }

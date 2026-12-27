@@ -139,8 +139,10 @@ the raw 32-byte signing key encoded in base64.
 
 The **Check published package malware feed** workflow runs separately every
 10 minutes, offset by 5 minutes from the publisher. It tries first-time setup
-in a temporary directory using the official URL and verification key. If setup
-fails or the signed `generated_at` time is more than an hour old, the check
+in a temporary directory using the official URL and verification key. It also
+verifies the separately signed [skill list](skill-security.md). If either
+verification fails, the package snapshot is more than an hour old or the
+skill list is more than twelve hours old, the check
 fails and opens one GitHub issue assigned to the maintainer. Further failures
 leave that issue open. A successful check closes it. A publisher run can
 succeed while a change awaits review, so check the signed timestamp even
@@ -151,7 +153,8 @@ upstream reporting, review and caching all affect when clients see a change.
 The one-hour alert leaves the client's 24-hour stale threshold unchanged.
 
 To run the same check locally, pass a trusted build's `channel.json` to
-`cargo run --release --locked --bin boxcop-package-feed -- check /path/to/channel.json`.
+`cargo run --release --locked --bin boxcop-package-feed -- check /path/to/channel.json --skills`.
+Omit `--skills` to check only the package snapshot.
 The command needs only the public key and feed URL in that file. It leaves
 the installed policy and package routing untouched.
 

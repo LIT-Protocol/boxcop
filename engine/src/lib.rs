@@ -37,6 +37,8 @@ pub mod remaining_advisories;
 pub mod remediation_console;
 pub mod security_events;
 pub mod self_test;
+pub mod skill_feed;
+pub mod skill_protection;
 pub mod skill_security;
 pub mod software_findings;
 pub mod software_inventory;

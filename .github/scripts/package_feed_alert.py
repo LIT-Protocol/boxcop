@@ -40,14 +40,15 @@ def sync_incident(result, run_id):
         repo = f"https://github.com/{REPOSITORY}"
         body = (
             f"{MARKER}\n@{MAINTAINER} The [feed check]({repo}/actions/runs/{run_id}) could "
-            "not verify a signed snapshot generated within the past hour.\n\n"
+            "not verify both signed feeds. The package snapshot must be at most one hour old "
+            "and the skill list at most twelve hours old.\n\n"
             f"Check the [publisher runs]({repo}/actions/workflows/package-feed.yml) and "
             f"[feed branch]({repo}/tree/package-feed-v2) for failures or a pending review. "
             f"Follow the [review instructions]({repo}/blob/main/docs/package-registry-firewall.md"
             "#where-the-list-comes-from) before approving any digest.\n\n"
             "The next successful check will close this issue."
         )
-        issue = api(ISSUES, "POST", title="No verified package malware feed from the past hour",
+        issue = api(ISSUES, "POST", title="Published malware feed check failed",
                     body=body, assignees=[MAINTAINER])
         print(f"Opened incident #{issue['number']}.")
 

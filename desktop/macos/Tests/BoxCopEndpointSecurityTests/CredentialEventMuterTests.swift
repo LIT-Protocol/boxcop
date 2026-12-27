@@ -20,8 +20,33 @@ final class CredentialEventMuterTests: XCTestCase {
         ))
     }
 
+    private func makeOps(
+        selfToken: audit_token_t? = nil,
+        defaultAuthExecMutes: CredentialEventMuter.DefaultAuthExecMutes? = .init(),
+        firmlinks: [String]? = [],
+        muteSelf: @escaping (OpaquePointer, audit_token_t) -> es_return_t = { _, _ in ES_RETURN_SUCCESS },
+        muteTarget: @escaping (OpaquePointer, String) -> es_return_t = { _, _ in ES_RETURN_SUCCESS },
+        unmuteTarget: @escaping (OpaquePointer, String) -> es_return_t = { _, _ in ES_RETURN_SUCCESS },
+        muteProcess: @escaping (OpaquePointer, audit_token_t, [es_event_type_t]) -> es_return_t = { _, _, _ in ES_RETURN_SUCCESS },
+        unmuteProcess: @escaping (OpaquePointer, audit_token_t, [es_event_type_t]) -> es_return_t = { _, _, _ in ES_RETURN_SUCCESS },
+        isAlive: @escaping (pid_t, Int32) -> Bool = { _, _ in true }
+    ) -> CredentialEventMuter.Operations {
+        CredentialEventMuter.Operations(
+            selfAuditToken: { selfToken },
+            muteSelfProcess: muteSelf,
+            defaultMutedAuthExecPaths: { _ in defaultAuthExecMutes },
+            readFirmlinks: { firmlinks },
+            muteTargetOpenPrefix: muteTarget,
+            unmuteTargetOpenPrefix: unmuteTarget,
+            muteProcessFileEvents: muteProcess,
+            unmuteProcessFileEvents: unmuteProcess,
+            isProcessIncarnationAlive: isAlive
+        )
+    }
+
     private func withESFile<T>(
         path: String,
+        truncated: Bool = false,
         info: stat = stat(),
         _ body: (UnsafeMutablePointer<es_file_t>) throws -> T
     ) rethrows -> T {
@@ -29,7 +54,7 @@ final class CredentialEventMuterTests: XCTestCase {
         return try utf8.withUnsafeBufferPointer { buffer in
             var file = es_file_t(
                 path: es_string_token_t(length: max(0, utf8.count - 1), data: buffer.baseAddress),
-                path_truncated: false,
+                path_truncated: truncated,
                 stat: info
             )
             return try body(&file)
@@ -38,6 +63,7 @@ final class CredentialEventMuterTests: XCTestCase {
 
     private func withESProcess<T>(
         executable: String = "/usr/bin/true",
+        executableTruncated: Bool = false,
         auditToken: audit_token_t,
         parentToken: audit_token_t = audit_token_t(),
         responsibleToken: audit_token_t = audit_token_t(),
@@ -48,7 +74,7 @@ final class CredentialEventMuterTests: XCTestCase {
     ) rethrows -> T {
         let teamUTF8 = Array(teamID.utf8CString)
         let signingUTF8 = Array(signingID.utf8CString)
-        return try withESFile(path: executable) { execFile in
+        return try withESFile(path: executable, truncated: executableTruncated) { execFile in
             try teamUTF8.withUnsafeBufferPointer { teamBuf in
                 try signingUTF8.withUnsafeBufferPointer { signingBuf in
                     let raw = UnsafeMutableRawPointer.allocate(
@@ -111,83 +137,154 @@ final class CredentialEventMuterTests: XCTestCase {
         return try configureAndRun(msgPtr)
     }
 
-    func testCurrentProcessAuditTokenMatchesLivePID() throws {
+    func testCurrentProcessAuditTokenAndIncarnationLivenessUseLibbsm() throws {
         let token = try XCTUnwrap(CredentialEventMuter.currentProcessAuditToken())
-        XCTAssertEqual(CredentialEventMuter.pid(of: token), getpid())
+        let pid = CredentialEventMuter.pid(of: token)
+        let version = CredentialEventMuter.pidVersion(of: token)
+        XCTAssertEqual(pid, getpid())
+        XCTAssertTrue(CredentialEventMuter.isProcessIncarnationAlive(pid: pid, pidVersion: version))
+        // Different pidversion distinguishes a reused PID from the original incarnation.
+        XCTAssertFalse(CredentialEventMuter.isProcessIncarnationAlive(pid: pid, pidVersion: version &+ 1))
     }
 
-    func testStartupMutesSelfAndSafeSystemTargetPrefixesWithoutCoveringUserData() {
+    func testStartupAndRefreshTargetMutesExcludeFirmlinksAndEnumeratedCredentials() {
         var selfMuted: [pid_t] = []
-        var targetPrefixes: [String] = []
+        var targetMuted: [String] = []
+        var targetUnmuted: [String] = []
         let selfToken = makeAuditToken(pid: 4242)
-        let ops = CredentialEventMuter.Operations(
-            selfAuditToken: { selfToken },
-            muteSelfProcess: { _, token in
+        let firmlinks = CredentialEventMuter.parseFirmlinks("""
+        # synthetic firmlinks
+        /System/Library/Caches\tSystem/Library/Caches
+        /System/Library/Speech\tSystem/Library/Speech
+        /usr/share/snmp\tusr/share/snmp
+        /System/Library/Extensions\tSystem/Library/Extensions
+        """)
+        let ops = makeOps(
+            selfToken: selfToken,
+            firmlinks: firmlinks,
+            muteSelf: { _, token in
                 selfMuted.append(CredentialEventMuter.pid(of: token))
                 return ES_RETURN_SUCCESS
             },
-            muteTargetOpenPrefix: { _, prefix in
-                targetPrefixes.append(prefix)
+            muteTarget: { _, prefix in
+                targetMuted.append(prefix)
                 return ES_RETURN_SUCCESS
             },
-            muteProcessFileEvents: { _, _, _ in ES_RETURN_SUCCESS },
-            unmuteProcessFileEvents: { _, _, _ in ES_RETURN_SUCCESS },
-            isProcessAlive: { _ in true }
+            unmuteTarget: { _, prefix in
+                targetUnmuted.append(prefix)
+                return ES_RETURN_SUCCESS
+            }
         )
-        let muter = CredentialEventMuter(operations: ops)
+        var muter = CredentialEventMuter(operations: ops)
         muter.configureStartupMutes(
             client: fakeClient,
             homeDirectories: ["/Users/alice", "/System/Volumes/Data/Users/alice", "/var/root", "/private/var/root"]
         )
 
         XCTAssertEqual(selfMuted, [4242])
-        XCTAssertEqual(targetPrefixes, CredentialEventMuter.candidateTargetOpenMutePrefixes)
-        // None of the muted target prefixes may cover user homes, /System/Volumes/Data, /usr/local, or /private/tmp.
+        XCTAssertTrue(muter.isDynamicProcessMutingEnabled)
+        // Firmlinked /System/Library/Extensions was automatically excluded; firmlinked Caches/Speech/snmp are never covered.
+        XCTAssertFalse(targetMuted.contains("/System/Library/Extensions/"))
         for sensitive in [
             "/Users/alice/.aws/credentials",
             "/System/Volumes/Data/Users/alice/.ssh/id_ed25519",
+            "/System/Library/Caches/foo",
+            "/System/Library/Speech/foo",
+            "/usr/share/snmp/foo",
             "/usr/local/share/key",
             "/private/tmp/hard-link",
             "/private/var/folders/x/cred",
         ] {
-            XCTAssertFalse(targetPrefixes.contains { sensitive.hasPrefix($0) }, "Prefix must not cover \(sensitive)")
+            XCTAssertFalse(targetMuted.contains { sensitive.hasPrefix($0) }, "Prefix must not cover \(sensitive)")
         }
 
-        // Overlapping home or symlinked credential target (including APFS case variants) excludes only that prefix.
-        let filtered = CredentialEventMuter.safeTargetOpenMutePrefixes(
-            homeDirectories: ["/Users/alice", "/DEV/custom-home"],
-            additionalProtectedPaths: ["/system/library/custom-ssh", "/usr"]
+        // Unreadable firmlinks file falls back conservatively to /dev/ only.
+        XCTAssertEqual(
+            CredentialEventMuter.safeTargetOpenMutePrefixes(homeDirectories: ["/Users/alice"], firmlinks: nil),
+            ["/dev/"]
         )
-        XCTAssertFalse(filtered.contains("/dev/"))
-        XCTAssertFalse(filtered.contains("/System/Library/"))
-        XCTAssertFalse(filtered.contains("/usr/lib/"))
-        XCTAssertFalse(filtered.contains("/usr/share/"))
-        XCTAssertTrue(filtered.contains("/System/Cryptexes/"))
-        XCTAssertTrue(filtered.contains("/System/DriverKit/"))
+
+        // Refresh reconciliation unmutes an active target prefix when a new resolved credential overlaps it (case-insensitively).
+        XCTAssertTrue(muter.activeTargetPrefixes.contains("/usr/lib/"))
+        XCTAssertTrue(muter.reconcileTargetOpenMutes(
+            client: fakeClient,
+            homeDirectories: ["/Users/alice"],
+            additionalProtectedPaths: ["/USR/LIB/custom-key"]
+        ))
+        XCTAssertEqual(targetUnmuted, ["/usr/lib/"])
+        XCTAssertFalse(muter.activeTargetPrefixes.contains("/usr/lib/"))
+    }
+
+    func testDefaultMutedAuthExecPathsAreNeverDynamicallyMutedAndQueryFailureDisablesDynamicMuting() {
+        var mutedPIDs: [pid_t] = []
+        let defaultMutes = CredentialEventMuter.DefaultAuthExecMutes(
+            literals: ["/System/Library/CoreServices/watchdogd"],
+            prefixes: ["/System/Library/PrivateFrameworks/Watchdog/"]
+        )
+        var muter = CredentialEventMuter(operations: makeOps(
+            defaultAuthExecMutes: defaultMutes,
+            muteProcess: { _, token, _ in
+                mutedPIDs.append(CredentialEventMuter.pid(of: token))
+                return ES_RETURN_SUCCESS
+            }
+        ))
+        muter.configureStartupMutes(client: fakeClient, homeDirectories: ["/Users/alice"])
+        XCTAssertTrue(muter.isDynamicProcessMutingEnabled)
+
+        // Literal default-muted AUTH_EXEC binary -> refused.
+        withESProcess(executable: "/System/Library/CoreServices/watchdogd", auditToken: makeAuditToken(pid: 100)) { proc in
+            XCTAssertFalse(muter.muteUnscopedProcessIfEligible(client: fakeClient, process: proc.pointee, version: 7, lineageOrMuteUncertain: false))
+        }
+        // Prefix default-muted AUTH_EXEC binary -> refused.
+        withESProcess(executable: "/System/Library/PrivateFrameworks/Watchdog/helper", auditToken: makeAuditToken(pid: 101)) { proc in
+            XCTAssertFalse(muter.muteUnscopedProcessIfEligible(client: fakeClient, process: proc.pointee, version: 7, lineageOrMuteUncertain: false))
+        }
+        // Truncated executable path -> refused.
+        withESProcess(executable: "/usr/bin/cat", executableTruncated: true, auditToken: makeAuditToken(pid: 102)) { proc in
+            XCTAssertFalse(muter.muteUnscopedProcessIfEligible(client: fakeClient, process: proc.pointee, version: 7, lineageOrMuteUncertain: false))
+        }
+        // Ordinary binary (e.g. mds_stores) -> allowed to mute.
+        withESProcess(
+            executable: "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/Metadata.framework/Versions/A/Support/mds_stores",
+            auditToken: makeAuditToken(pid: 103)
+        ) { proc in
+            XCTAssertTrue(muter.muteUnscopedProcessIfEligible(client: fakeClient, process: proc.pointee, version: 7, lineageOrMuteUncertain: false))
+        }
+        XCTAssertEqual(mutedPIDs, [103])
+
+        // If querying es_muted_paths_events fails at startup (nil), dynamic muting stays disabled.
+        var failSafeMuter = CredentialEventMuter(operations: makeOps(
+            defaultAuthExecMutes: nil,
+            muteProcess: { _, _, _ in
+                XCTFail("Dynamic muting must stay disabled when default mute set could not be read")
+                return ES_RETURN_SUCCESS
+            }
+        ))
+        failSafeMuter.configureStartupMutes(client: fakeClient, homeDirectories: ["/Users/alice"])
+        XCTAssertFalse(failSafeMuter.isDynamicProcessMutingEnabled)
+        withESProcess(executable: "/usr/bin/true", auditToken: makeAuditToken(pid: 104)) { proc in
+            XCTAssertFalse(failSafeMuter.muteUnscopedProcessIfEligible(client: fakeClient, process: proc.pointee, version: 7, lineageOrMuteUncertain: false))
+        }
     }
 
     func testUnscopedFileEventsRespondBeforeMutingOnceAndCleanUpOnExit() {
         var trace: [String] = []
         var mutedEventTypes: [[es_event_type_t]] = []
-        let ops = CredentialEventMuter.Operations(
-            selfAuditToken: { nil },
-            muteSelfProcess: { _, _ in ES_RETURN_SUCCESS },
-            muteTargetOpenPrefix: { _, _ in ES_RETURN_SUCCESS },
-            muteProcessFileEvents: { _, token, events in
+        let ops = makeOps(
+            muteProcess: { _, token, events in
                 trace.append("mute:\(CredentialEventMuter.pid(of: token))")
                 mutedEventTypes.append(events)
                 return ES_RETURN_SUCCESS
             },
-            unmuteProcessFileEvents: { _, token, _ in
+            unmuteProcess: { _, token, _ in
                 trace.append("unmute:\(CredentialEventMuter.pid(of: token))")
                 return ES_RETURN_SUCCESS
-            },
-            isProcessAlive: { _ in true }
+            }
         )
         let client = CredentialSecurityClient(
             forTestingHomeDirectories: ["/Users/alice"],
             index: .init(),
-            muter: CredentialEventMuter(operations: ops),
+            muter: CredentialEventMuter(dynamicProcessMutingEnabled: true, operations: ops),
             respondFlags: { _, _, flags, cache in
                 XCTAssertEqual(flags, UInt32.max)
                 XCTAssertFalse(cache)
@@ -210,7 +307,6 @@ final class CredentialEventMuterTests: XCTestCase {
                     msg.pointee.event.open.file = file
                     client.handle(fakeClient, msg)
                 }
-                // Second queued AUTH_OPEN from the same audit token must not trigger a duplicate mute IPC.
                 withESMessage(type: ES_EVENT_TYPE_AUTH_OPEN, process: mdsProc, seq: 2) { msg in
                     msg.pointee.event.open.fflag = Int32(FREAD)
                     msg.pointee.event.open.file = file
@@ -223,21 +319,20 @@ final class CredentialEventMuterTests: XCTestCase {
         XCTAssertEqual(mutedEventTypes[0].map(\.rawValue), CredentialSecurityClient.authFileEvents.map(\.rawValue))
 
         // Stale exit (wrong pidversion) must not remove the current entry; matching (pid, pidversion) even after seteuid does.
-        let staleExit = makeAuditToken(pid: 500, version: 2, euid: 0)
-        withESProcess(auditToken: staleExit) { staleProc in
+        withESProcess(auditToken: makeAuditToken(pid: 500, version: 2, euid: 0)) { staleProc in
             withESMessage(type: ES_EVENT_TYPE_NOTIFY_EXIT, action: ES_ACTION_TYPE_NOTIFY, process: staleProc, seq: 3) { msg in
                 client.handle(fakeClient, msg)
             }
         }
-        let matchingExitAfterSeteuid = makeAuditToken(pid: 500, version: 3, euid: 501)
-        withESProcess(auditToken: matchingExitAfterSeteuid) { exitProc in
+        XCTAssertEqual(client.mutedProcessCountForTesting, 1)
+        withESProcess(auditToken: makeAuditToken(pid: 500, version: 3, euid: 501)) { exitProc in
             withESMessage(type: ES_EVENT_TYPE_NOTIFY_EXIT, action: ES_ACTION_TYPE_NOTIFY, process: exitProc, seq: 4) { msg in
                 client.handle(fakeClient, msg)
             }
         }
-        // Reused PID 500 (new pidversion) can now be muted fresh on an unscoped clone event.
-        let reusedToken = makeAuditToken(pid: 500, version: 4)
-        withESProcess(auditToken: reusedToken) { reusedProc in
+        XCTAssertEqual(client.mutedProcessCountForTesting, 0)
+
+        withESProcess(auditToken: makeAuditToken(pid: 500, version: 4)) { reusedProc in
             withESFile(path: "/Users/alice/project/file.txt") { file in
                 withESMessage(type: ES_EVENT_TYPE_AUTH_CLONE, process: reusedProc, seq: 5) { msg in
                     msg.pointee.event.clone.source = file
@@ -252,21 +347,12 @@ final class CredentialEventMuterTests: XCTestCase {
     func testScopedAgentWriteOnlyAndReadOpensAreNeverMuted() {
         var muteCalls = 0
         var openFlags: [UInt32] = []
-        let ops = CredentialEventMuter.Operations(
-            selfAuditToken: { nil },
-            muteSelfProcess: { _, _ in ES_RETURN_SUCCESS },
-            muteTargetOpenPrefix: { _, _ in ES_RETURN_SUCCESS },
-            muteProcessFileEvents: { _, _, _ in
-                muteCalls += 1
-                return ES_RETURN_SUCCESS
-            },
-            unmuteProcessFileEvents: { _, _, _ in ES_RETURN_SUCCESS },
-            isProcessAlive: { _ in true }
-        )
         let client = CredentialSecurityClient(
             forTestingHomeDirectories: ["/Users/alice"],
             index: .init(),
-            muter: CredentialEventMuter(operations: ops),
+            muter: CredentialEventMuter(dynamicProcessMutingEnabled: true, operations: makeOps(
+                muteProcess: { _, _, _ in muteCalls += 1; return ES_RETURN_SUCCESS }
+            )),
             respondFlags: { _, _, flags, cache in
                 XCTAssertFalse(cache)
                 openFlags.append(flags)
@@ -284,13 +370,11 @@ final class CredentialEventMuterTests: XCTestCase {
             codesigningFlags: 0x1
         ) { cursorProc in
             withESFile(path: "/Users/alice/.aws/credentials") { credFile in
-                // Write-only open on a tracked agent must be allowed WITHOUT muting the agent.
                 withESMessage(type: ES_EVENT_TYPE_AUTH_OPEN, process: cursorProc, seq: 1) { msg in
                     msg.pointee.event.open.fflag = Int32(FWRITE)
                     msg.pointee.event.open.file = credFile
                     client.handle(fakeClient, msg)
                 }
-                // Subsequent read open on the same agent must still be denied.
                 withESMessage(type: ES_EVENT_TYPE_AUTH_OPEN, process: cursorProc, seq: 2) { msg in
                     msg.pointee.event.open.fflag = Int32(FREAD)
                     msg.pointee.event.open.file = credFile
@@ -303,120 +387,23 @@ final class CredentialEventMuterTests: XCTestCase {
         XCTAssertEqual(client.status().blocked, 1)
     }
 
-    func testInPlaceExecFromMutedProcessUnmutesBeforeAllowingExecAndBlocksAgentRead() {
-        var trace: [String] = []
-        var unmutedEUIDs: [UInt32] = []
-        let ops = CredentialEventMuter.Operations(
-            selfAuditToken: { nil },
-            muteSelfProcess: { _, _ in ES_RETURN_SUCCESS },
-            muteTargetOpenPrefix: { _, _ in ES_RETURN_SUCCESS },
-            muteProcessFileEvents: { _, token, _ in
-                trace.append("mute:\(CredentialEventMuter.pid(of: token))")
-                return ES_RETURN_SUCCESS
-            },
-            unmuteProcessFileEvents: { _, token, _ in
-                trace.append("unmute:\(CredentialEventMuter.pid(of: token))")
-                unmutedEUIDs.append(token.val.1)
-                return ES_RETURN_SUCCESS
-            },
-            isProcessAlive: { _ in true }
-        )
-        let client = CredentialSecurityClient(
-            forTestingHomeDirectories: ["/Users/alice"],
-            index: .init(),
-            muter: CredentialEventMuter(operations: ops),
-            respondFlags: { _, _, flags, cache in
-                XCTAssertFalse(cache)
-                trace.append(flags == 0 ? "deny-open" : "allow-open")
-                return ES_RESPOND_RESULT_SUCCESS
-            },
-            respondAuth: { _, _, auth, cache in
-                XCTAssertFalse(cache)
-                trace.append(auth == ES_AUTH_RESULT_DENY ? "deny-auth" : "allow-auth")
-                return ES_RESPOND_RESULT_SUCCESS
-            }
-        )
-
-        let zshOriginal = makeAuditToken(pid: 800, version: 1, euid: 501)
-        let zshAfterSeteuid = makeAuditToken(pid: 800, version: 1, euid: 0)
-        let codexTarget = makeAuditToken(pid: 800, version: 2, euid: 501)
-
-        withESProcess(executable: "/bin/zsh", auditToken: zshOriginal) { zshProc in
-            withESFile(path: "/Users/alice/.zshrc") { rcFile in
-                withESMessage(type: ES_EVENT_TYPE_AUTH_OPEN, process: zshProc, seq: 1) { msg in
-                    msg.pointee.event.open.fflag = Int32(FREAD)
-                    msg.pointee.event.open.file = rcFile
-                    client.handle(fakeClient, msg)
-                }
-            }
-        }
-        // In-place exec from muted PID 800 (after seteuid) into recognized Codex CLI.
-        withESProcess(executable: "/bin/zsh", auditToken: zshAfterSeteuid) { zshProc in
-            withESProcess(
-                executable: "/usr/local/bin/codex",
-                auditToken: codexTarget,
-                teamID: "2DC432GLL2",
-                signingID: "codex",
-                codesigningFlags: 0x1
-            ) { codexProc in
-                withESMessage(type: ES_EVENT_TYPE_AUTH_EXEC, process: zshProc, seq: 2) { msg in
-                    msg.pointee.event.exec.target = codexProc
-                    client.handle(fakeClient, msg)
-                }
-                withESMessage(type: ES_EVENT_TYPE_NOTIFY_EXEC, action: ES_ACTION_TYPE_NOTIFY, process: zshProc, seq: 3) { msg in
-                    msg.pointee.event.exec.target = codexProc
-                    client.handle(fakeClient, msg)
-                }
-                withESFile(path: "/Users/alice/.aws/credentials") { credFile in
-                    withESMessage(type: ES_EVENT_TYPE_AUTH_OPEN, process: codexProc, seq: 4) { msg in
-                        msg.pointee.event.open.fflag = Int32(FREAD)
-                        msg.pointee.event.open.file = credFile
-                        client.handle(fakeClient, msg)
-                    }
-                }
-            }
-        }
-        // Unmuted process calling AUTH_EXEC must not trigger any unmute IPC.
-        let unmutedPID = makeAuditToken(pid: 801, version: 1)
-        let unmutedTarget = makeAuditToken(pid: 801, version: 2)
-        withESProcess(executable: "/bin/sh", auditToken: unmutedPID) { shProc in
-            withESProcess(executable: "/bin/echo", auditToken: unmutedTarget) { echoProc in
-                withESMessage(type: ES_EVENT_TYPE_AUTH_EXEC, process: shProc, seq: 5) { msg in
-                    msg.pointee.event.exec.target = echoProc
-                    client.handle(fakeClient, msg)
-                }
-            }
-        }
-
-        XCTAssertEqual(trace, [
-            "allow-open", "mute:800",
-            "unmute:800", "unmute:800", "allow-auth",
-            "deny-open",
-            "allow-auth",
-        ])
-        XCTAssertEqual(unmutedEUIDs, [0, 501])
-        XCTAssertEqual(client.status().state, "active")
-        XCTAssertEqual(client.status().blocked, 1)
-    }
-
-    func testAuthExecUnmuteFailureMarksDegradedAndStopsFurtherDynamicMuting() {
-        var muteCalls = 0
+    /// Regression for H1: transient unmute failure on AUTH_EXEC retains the recovery
+    /// record and retries on NOTIFY_EXEC; secondary token failure after seteuid is
+    /// also retained rather than silently discarded.
+    func testTransientAuthExecUnmuteFailureRetainsRecordAndRetriesOnNotifyExec() {
+        var failUnmute = true
+        var unmuteAttempts = 0
         var authResponses: [es_auth_result_t] = []
-        let ops = CredentialEventMuter.Operations(
-            selfAuditToken: { nil },
-            muteSelfProcess: { _, _ in ES_RETURN_SUCCESS },
-            muteTargetOpenPrefix: { _, _ in ES_RETURN_SUCCESS },
-            muteProcessFileEvents: { _, _, _ in
-                muteCalls += 1
-                return ES_RETURN_SUCCESS
-            },
-            unmuteProcessFileEvents: { _, _, _ in ES_RETURN_ERROR },
-            isProcessAlive: { _ in true }
+        let ops = makeOps(
+            unmuteProcess: { _, _, _ in
+                unmuteAttempts += 1
+                return failUnmute ? ES_RETURN_ERROR : ES_RETURN_SUCCESS
+            }
         )
         let client = CredentialSecurityClient(
             forTestingHomeDirectories: ["/Users/alice"],
             index: .init(),
-            muter: CredentialEventMuter(operations: ops),
+            muter: CredentialEventMuter(dynamicProcessMutingEnabled: true, operations: ops),
             respondFlags: { _, _, _, _ in ES_RESPOND_RESULT_SUCCESS },
             respondAuth: { _, _, auth, _ in
                 authResponses.append(auth)
@@ -424,64 +411,9 @@ final class CredentialEventMuterTests: XCTestCase {
             }
         )
 
-        let proc1 = makeAuditToken(pid: 900, version: 1)
-        let proc1Target = makeAuditToken(pid: 900, version: 2)
-        let proc2 = makeAuditToken(pid: 901, version: 1)
-        withESProcess(auditToken: proc1) { p1 in
-            withESFile(path: "/Users/alice/file.txt") { file in
-                withESMessage(type: ES_EVENT_TYPE_AUTH_OPEN, process: p1, seq: 1) { msg in
-                    msg.pointee.event.open.fflag = Int32(FREAD)
-                    msg.pointee.event.open.file = file
-                    client.handle(fakeClient, msg)
-                }
-            }
-            withESProcess(auditToken: proc1Target) { t1 in
-                withESMessage(type: ES_EVENT_TYPE_AUTH_EXEC, process: p1, seq: 2) { msg in
-                    msg.pointee.event.exec.target = t1
-                    client.handle(fakeClient, msg)
-                }
-            }
-        }
-        // After degradation, new unscoped processes must NOT be dynamically muted.
-        withESProcess(auditToken: proc2) { p2 in
-            withESFile(path: "/Users/alice/file.txt") { file in
-                withESMessage(type: ES_EVENT_TYPE_AUTH_OPEN, process: p2, seq: 3) { msg in
-                    msg.pointee.event.open.fflag = Int32(FREAD)
-                    msg.pointee.event.open.file = file
-                    client.handle(fakeClient, msg)
-                }
-            }
-        }
-
-        XCTAssertEqual(authResponses, [ES_AUTH_RESULT_ALLOW])
-        XCTAssertEqual(client.status().state, "degraded")
-        XCTAssertEqual(muteCalls, 1)
-    }
-
-    func testNotifyExecFallbackUnmutesWhenAuthExecWasNotDelivered() {
-        var unmutedPIDs: [pid_t] = []
-        let ops = CredentialEventMuter.Operations(
-            selfAuditToken: { nil },
-            muteSelfProcess: { _, _ in ES_RETURN_SUCCESS },
-            muteTargetOpenPrefix: { _, _ in ES_RETURN_SUCCESS },
-            muteProcessFileEvents: { _, _, _ in ES_RETURN_SUCCESS },
-            unmuteProcessFileEvents: { _, token, _ in
-                unmutedPIDs.append(CredentialEventMuter.pid(of: token))
-                return ES_RETURN_SUCCESS
-            },
-            isProcessAlive: { _ in true }
-        )
-        let client = CredentialSecurityClient(
-            forTestingHomeDirectories: ["/Users/alice"],
-            index: .init(),
-            muter: CredentialEventMuter(operations: ops),
-            respondFlags: { _, _, _, _ in ES_RESPOND_RESULT_SUCCESS },
-            respondAuth: { _, _, _, _ in ES_RESPOND_RESULT_SUCCESS }
-        )
-
-        let callerToken = makeAuditToken(pid: 950, version: 1)
-        let targetToken = makeAuditToken(pid: 950, version: 2)
-        withESProcess(auditToken: callerToken) { caller in
+        let callerV1 = makeAuditToken(pid: 900, version: 1)
+        let targetV2 = makeAuditToken(pid: 900, version: 2)
+        withESProcess(executable: "/bin/zsh", auditToken: callerV1) { caller in
             withESFile(path: "/Users/alice/file.txt") { file in
                 withESMessage(type: ES_EVENT_TYPE_AUTH_OPEN, process: caller, seq: 1) { msg in
                     msg.pointee.event.open.fflag = Int32(FREAD)
@@ -490,74 +422,193 @@ final class CredentialEventMuterTests: XCTestCase {
                 }
             }
             withESProcess(
-                executable: "/usr/local/bin/claude",
-                auditToken: targetToken,
-                teamID: "Q6L2SF6YDW",
-                signingID: "com.anthropic.claude-code",
+                executable: "/usr/local/bin/codex",
+                auditToken: targetV2,
+                teamID: "2DC432GLL2",
+                signingID: "codex",
                 codesigningFlags: 0x1
             ) { target in
-                // Simulate AUTH_EXEC suppressed by default mute set; NOTIFY_EXEC still arrives.
-                withESMessage(type: ES_EVENT_TYPE_NOTIFY_EXEC, action: ES_ACTION_TYPE_NOTIFY, process: caller, seq: 2) { msg in
+                withESMessage(type: ES_EVENT_TYPE_AUTH_EXEC, process: caller, seq: 2) { msg in
                     msg.pointee.event.exec.target = target
+                    client.handle(fakeClient, msg)
+                }
+                // Record MUST still be retained after failed AUTH_EXEC unmute (and not hammered twice in the same callback).
+                XCTAssertEqual(unmuteAttempts, 1)
+                XCTAssertEqual(authResponses, [ES_AUTH_RESULT_ALLOW])
+                XCTAssertEqual(client.status().state, "degraded")
+                XCTAssertEqual(client.mutedProcessCountForTesting, 1)
+                XCTAssertEqual(client.pendingUnmuteCountForTesting, 1)
+
+                // Once the transient kernel error clears, NOTIFY_EXEC retries and clears the retained record.
+                failUnmute = false
+                withESMessage(type: ES_EVENT_TYPE_NOTIFY_EXEC, action: ES_ACTION_TYPE_NOTIFY, process: caller, seq: 3) { msg in
+                    msg.pointee.event.exec.target = target
+                    client.handle(fakeClient, msg)
+                }
+                XCTAssertGreaterThanOrEqual(unmuteAttempts, 2)
+                XCTAssertEqual(client.mutedProcessCountForTesting, 0)
+                XCTAssertEqual(client.pendingUnmuteCountForTesting, 0)
+            }
+        }
+
+        // Secondary token failure after seteuid must NOT be ignored.
+        var failPreSeteuid = true
+        var muter = CredentialEventMuter(dynamicProcessMutingEnabled: true, operations: makeOps(
+            unmuteProcess: { _, token, _ in
+                if token.val.1 == 501 && failPreSeteuid { return ES_RETURN_ERROR }
+                return ES_RETURN_SUCCESS
+            }
+        ))
+        let zsh501 = makeAuditToken(pid: 905, version: 1, euid: 501)
+        let zsh0 = makeAuditToken(pid: 905, version: 1, euid: 0)
+        withESProcess(executable: "/bin/zsh", auditToken: zsh501) { p in
+            XCTAssertTrue(muter.muteUnscopedProcessIfEligible(client: fakeClient, process: p.pointee, version: 7, lineageOrMuteUncertain: false))
+        }
+        withESProcess(executable: "/bin/zsh", auditToken: zsh0) { p in
+            XCTAssertFalse(muter.unmuteBeforeExec(client: fakeClient, process: p.pointee))
+            XCTAssertTrue(muter.isMuted(pid: 905))
+            XCTAssertEqual(muter.pendingUnmuteCount, 1)
+            // Once transient failure clears, drain succeeds and removes the retained entry.
+            failPreSeteuid = false
+            let drained = muter.drainPendingWork(client: fakeClient)
+            XCTAssertFalse(drained.hadFailure)
+            XCTAssertEqual(drained.remainingPendingCount, 0)
+            XCTAssertFalse(muter.isMuted(pid: 905))
+        }
+    }
+
+    /// Regression for H2: (a) child C muted under parent P's pre-exec token is
+    /// unmuted when P execs a recognized agent; (b) even if C becomes scoped via an
+    /// independent responsible/parent token change on a later event, C itself is
+    /// immediately unmuted rather than remaining tracked-and-muted while active.
+    func testNewlyScopedProcessAndPreExecParentChildrenAreBothUnmuted() {
+        var unmutedPIDs: [pid_t] = []
+        let client = CredentialSecurityClient(
+            forTestingHomeDirectories: ["/Users/alice"],
+            index: .init(),
+            muter: CredentialEventMuter(dynamicProcessMutingEnabled: true, operations: makeOps(
+                unmuteProcess: { _, token, _ in
+                    unmutedPIDs.append(CredentialEventMuter.pid(of: token))
+                    return ES_RETURN_SUCCESS
+                }
+            )),
+            respondFlags: { _, _, _, _ in ES_RESPOND_RESULT_SUCCESS },
+            respondAuth: { _, _, _, _ in ES_RESPOND_RESULT_SUCCESS }
+        )
+
+        let parentV1 = makeAuditToken(pid: 1000, version: 1)
+        let parentV2 = makeAuditToken(pid: 1000, version: 2)
+        let childCToken = makeAuditToken(pid: 1001, version: 1)
+        let independentDToken = makeAuditToken(pid: 1002, version: 1)
+        let unrelatedParent = makeAuditToken(pid: 9999, version: 1)
+
+        // 1. Child C opens ordinary file while P (v1) is unrecognized -> C muted under parentV1.
+        withESProcess(executable: "/bin/zsh", auditToken: childCToken, parentToken: parentV1, responsibleToken: parentV1) { cProc in
+            withESFile(path: "/Users/alice/readme.md") { file in
+                withESMessage(type: ES_EVENT_TYPE_AUTH_OPEN, process: cProc, seq: 1) { msg in
+                    msg.pointee.event.open.fflag = Int32(FREAD)
+                    msg.pointee.event.open.file = file
                     client.handle(fakeClient, msg)
                 }
             }
         }
-        XCTAssertEqual(unmutedPIDs, [950, 950])
+        // 2. Process D opens ordinary file while linked to unrelatedParent -> D muted.
+        withESProcess(executable: "/bin/zsh", auditToken: independentDToken, parentToken: unrelatedParent, responsibleToken: unrelatedParent) { dProc in
+            withESFile(path: "/Users/alice/readme.md") { file in
+                withESMessage(type: ES_EVENT_TYPE_AUTH_OPEN, process: dProc, seq: 2) { msg in
+                    msg.pointee.event.open.fflag = Int32(FREAD)
+                    msg.pointee.event.open.file = file
+                    client.handle(fakeClient, msg)
+                }
+            }
+        }
+        XCTAssertEqual(client.mutedProcessCountForTesting, 2)
+
+        // 3. P (v1) execs into recognized Claude Code (v2) -> C (indexed under parentV1!) is unmuted immediately.
+        withESProcess(executable: "/bin/zsh", auditToken: parentV1) { pOld in
+            withESProcess(
+                executable: "/usr/local/bin/claude",
+                auditToken: parentV2,
+                teamID: "Q6L2SF6YDW",
+                signingID: "com.anthropic.claude-code",
+                codesigningFlags: 0x1
+            ) { pNew in
+                withESMessage(type: ES_EVENT_TYPE_NOTIFY_EXEC, action: ES_ACTION_TYPE_NOTIFY, process: pOld, seq: 3) { msg in
+                    msg.pointee.event.exec.target = pNew
+                    client.handle(fakeClient, msg)
+                }
+            }
+        }
+        XCTAssertEqual(unmutedPIDs, [1001])
+        XCTAssertEqual(client.mutedProcessCountForTesting, 1) // Only D remains muted.
+
+        // 4. D later emits NOTIFY_FORK carrying responsibleToken = parentV2 (newly scoped via responsible linkage).
+        // Becoming scoped MUST unmute D itself!
+        let dChild = makeAuditToken(pid: 1003, version: 1)
+        withESProcess(executable: "/bin/zsh", auditToken: independentDToken, parentToken: unrelatedParent, responsibleToken: parentV2) { dProc in
+            withESProcess(executable: "/bin/zsh", auditToken: dChild, parentToken: independentDToken, responsibleToken: parentV2) { childProc in
+                withESMessage(type: ES_EVENT_TYPE_NOTIFY_FORK, action: ES_ACTION_TYPE_NOTIFY, process: dProc, seq: 4) { msg in
+                    msg.pointee.event.fork.child = childProc
+                    client.handle(fakeClient, msg)
+                }
+            }
+        }
+        XCTAssertEqual(unmutedPIDs, [1001, 1002])
+        XCTAssertEqual(client.mutedProcessCountForTesting, 0)
         XCTAssertEqual(client.status().state, "active")
     }
 
-    func testPreExistingMutedChildrenAndGrandchildrenAreUnmutedAndBlockedWhenAgentAppears() {
-        var unmutedPIDs: Set<pid_t> = []
-        var openFlags: [UInt32] = []
-        let ops = CredentialEventMuter.Operations(
-            selfAuditToken: { nil },
-            muteSelfProcess: { _, _ in ES_RETURN_SUCCESS },
-            muteTargetOpenPrefix: { _, _ in ES_RETURN_SUCCESS },
-            muteProcessFileEvents: { _, _, _ in ES_RETURN_SUCCESS },
-            unmuteProcessFileEvents: { _, token, _ in
-                unmutedPIDs.insert(CredentialEventMuter.pid(of: token))
+    /// Regression for H3: (a) AUTH_OPEN response is sent BEFORE descendant fan-out
+    /// unmuting; (b) per-callback unmuting is bounded and drains fairly; (c) 4,000
+    /// muted siblings under one parent drain in linear time (zero quadratic CoW).
+    func testLargeSiblingFanOutRespondsBeforeDrainingBoundedInLinearTime() {
+        let siblingCount = 4000
+        let batchLimit = 64
+        var firstResponseBeforeAnyUnmute = false
+        var sawResponse = false
+        var unmuteCount = 0
+        let ops = makeOps(
+            unmuteProcess: { _, _, _ in
+                if unmuteCount == 0 {
+                    firstResponseBeforeAnyUnmute = sawResponse
+                }
+                unmuteCount += 1
                 return ES_RETURN_SUCCESS
-            },
-            isProcessAlive: { _ in true }
+            }
         )
+        let muter = CredentialEventMuter(capacity: 8192, maxUnmutesPerCallback: batchLimit, dynamicProcessMutingEnabled: true, operations: ops)
         let client = CredentialSecurityClient(
             forTestingHomeDirectories: ["/Users/alice"],
             index: .init(),
-            muter: CredentialEventMuter(operations: ops),
-            respondFlags: { _, _, flags, _ in
-                openFlags.append(flags)
+            trackerCapacity: 8192,
+            muter: muter,
+            respondFlags: { _, _, _, _ in
+                sawResponse = true
                 return ES_RESPOND_RESULT_SUCCESS
             },
             respondAuth: { _, _, _, _ in ES_RESPOND_RESULT_SUCCESS }
         )
 
-        let agentToken = makeAuditToken(pid: 1000, version: 1)
-        let childToken = makeAuditToken(pid: 1001, version: 1)
-        let grandchildToken = makeAuditToken(pid: 1002, version: 1)
-
-        // Child and grandchild open ordinary files before the pre-existing agent is seen.
-        withESProcess(executable: "/bin/zsh", auditToken: childToken, parentToken: agentToken, responsibleToken: agentToken) { child in
-            withESFile(path: "/Users/alice/project/readme.md") { file in
-                withESMessage(type: ES_EVENT_TYPE_AUTH_OPEN, process: child, seq: 1) { msg in
-                    msg.pointee.event.open.fflag = Int32(FREAD)
-                    msg.pointee.event.open.file = file
-                    client.handle(fakeClient, msg)
+        let agentToken = makeAuditToken(pid: 50000, version: 1)
+        var seq: UInt64 = 1
+        withESFile(path: "/Users/alice/readme.md") { file in
+            for i in 0..<siblingCount {
+                let childToken = makeAuditToken(pid: pid_t(10000 + i), version: 1)
+                withESProcess(executable: "/bin/cat", auditToken: childToken, parentToken: agentToken, responsibleToken: agentToken) { proc in
+                    withESMessage(type: ES_EVENT_TYPE_AUTH_OPEN, process: proc, seq: seq) { msg in
+                        msg.pointee.event.open.fflag = Int32(FREAD)
+                        msg.pointee.event.open.file = file
+                        client.handle(fakeClient, msg)
+                    }
                 }
+                seq += 1
             }
         }
-        withESProcess(executable: "/bin/cat", auditToken: grandchildToken, parentToken: childToken, responsibleToken: childToken) { grand in
-            withESFile(path: "/Users/alice/project/readme.md") { file in
-                withESMessage(type: ES_EVENT_TYPE_AUTH_OPEN, process: grand, seq: 2) { msg in
-                    msg.pointee.event.open.fflag = Int32(FREAD)
-                    msg.pointee.event.open.file = file
-                    client.handle(fakeClient, msg)
-                }
-            }
-        }
-        XCTAssertTrue(unmutedPIDs.isEmpty)
+        XCTAssertEqual(client.mutedProcessCountForTesting, siblingCount)
 
-        // Now the pre-existing Claude Code agent emits an event -> both child and grandchild must be unmuted & promoted.
+        // Agent appears on AUTH_OPEN: response MUST fire before descendant unmuting, and unmuting MUST be capped at batchLimit.
+        sawResponse = false
+        let start = CFAbsoluteTimeGetCurrent()
         withESProcess(
             executable: "/usr/local/bin/claude",
             auditToken: agentToken,
@@ -565,83 +616,120 @@ final class CredentialEventMuterTests: XCTestCase {
             signingID: "com.anthropic.claude-code",
             codesigningFlags: 0x1
         ) { agent in
-            withESFile(path: "/Users/alice/project/readme.md") { file in
-                withESMessage(type: ES_EVENT_TYPE_AUTH_OPEN, process: agent, seq: 3) { msg in
+            withESFile(path: "/Users/alice/readme.md") { file in
+                withESMessage(type: ES_EVENT_TYPE_AUTH_OPEN, process: agent, seq: seq) { msg in
                     msg.pointee.event.open.fflag = Int32(FREAD)
                     msg.pointee.event.open.file = file
                     client.handle(fakeClient, msg)
                 }
+                seq += 1
             }
         }
-        XCTAssertEqual(unmutedPIDs, [1001, 1002])
+        XCTAssertTrue(firstResponseBeforeAnyUnmute, "AUTH response must precede descendant unmute fan-out")
+        XCTAssertEqual(unmuteCount, batchLimit)
+        XCTAssertEqual(client.pendingUnmuteCountForTesting, siblingCount - batchLimit)
+        XCTAssertEqual(client.status().state, "degraded")
 
-        // Grandchild reading ~/.aws/credentials is now tracked and denied even without parent/responsible pointing at agent.
-        withESProcess(executable: "/bin/cat", auditToken: grandchildToken) { grand in
-            withESFile(path: "/Users/alice/.aws/credentials") { cred in
-                withESMessage(type: ES_EVENT_TYPE_AUTH_OPEN, process: grand, seq: 4) { msg in
-                    msg.pointee.event.open.fflag = Int32(FREAD)
-                    msg.pointee.event.open.file = cred
+        // Drain the rest in bounded batches via subsequent events and verify linear time (< 1.5s even in debug builds).
+        withESProcess(auditToken: makeAuditToken(pid: 60000, version: 1)) { noopProc in
+            while client.pendingUnmuteCountForTesting > 0 {
+                withESMessage(type: ES_EVENT_TYPE_NOTIFY_EXIT, action: ES_ACTION_TYPE_NOTIFY, process: noopProc, seq: seq) { msg in
                     client.handle(fakeClient, msg)
                 }
+                seq += 1
             }
         }
-        XCTAssertEqual(openFlags, [UInt32.max, UInt32.max, UInt32.max, 0])
-        XCTAssertEqual(client.status().blocked, 1)
-        XCTAssertEqual(client.status().state, "active")
+        let elapsed = CFAbsoluteTimeGetCurrent() - start
+        XCTAssertEqual(unmuteCount, siblingCount)
+        XCTAssertEqual(client.mutedProcessCountForTesting, 0)
+        XCTAssertLessThan(elapsed, 1.5, "4,000 sibling unmutes took \(elapsed)s — expected linear O(n)")
     }
 
-    func testSequenceGapDisablesDynamicMutesAndCapacityNeverEvictsLiveMutes() {
-        var mutedPIDs: [pid_t] = []
-        var unmutedPIDs: [pid_t] = []
-        let ops = CredentialEventMuter.Operations(
-            selfAuditToken: { nil },
-            muteSelfProcess: { _, _ in ES_RETURN_SUCCESS },
-            muteTargetOpenPrefix: { _, _ in ES_RETURN_SUCCESS },
-            muteProcessFileEvents: { _, token, _ in
-                mutedPIDs.append(CredentialEventMuter.pid(of: token))
-                return ES_RETURN_SUCCESS
-            },
-            unmuteProcessFileEvents: { _, token, _ in
-                unmutedPIDs.append(CredentialEventMuter.pid(of: token))
-                return ES_RETURN_SUCCESS
-            },
-            isProcessAlive: { _ in true }
-        )
-
-        // Capacity bound: 2 live muted PIDs max; 3rd is skipped rather than evicting PID 10.
-        var muter = CredentialEventMuter(capacity: 2, operations: ops)
-        for pid: pid_t in [10, 11, 12] {
-            withESProcess(auditToken: makeAuditToken(pid: pid)) { proc in
-                _ = muter.muteUnscopedProcessIfEligible(client: fakeClient, process: proc.pointee, version: 7, trackerDegraded: false)
-            }
-        }
-        XCTAssertEqual(mutedPIDs, [10, 11])
-        XCTAssertTrue(muter.isMuted(pid: 10))
-        XCTAssertTrue(muter.isMuted(pid: 11))
-        XCTAssertFalse(muter.isMuted(pid: 12))
-
-        // PID 10 was never evicted, so AUTH_EXEC still unmutes it.
-        withESProcess(auditToken: makeAuditToken(pid: 10)) { proc in
-            XCTAssertTrue(muter.unmuteBeforeExec(client: fakeClient, process: proc.pointee))
-        }
-        XCTAssertEqual(unmutedPIDs, [10])
-        XCTAssertFalse(muter.isMuted(pid: 10))
-
-        // Fork clears any stale entry for a reused child PID.
-        withESProcess(auditToken: makeAuditToken(pid: 11, version: 9)) { child in
-            muter.clearOnFork(child: child.pointee)
-        }
-        XCTAssertFalse(muter.isMuted(pid: 11))
-
-        // Sequence gap in CredentialSecurityClient degrades and prevents subsequent dynamic mutes.
-        mutedPIDs.removeAll()
+    /// Regression for M1: repeated agent fork -> exec -> exit cycles do not leak
+    /// tracker capacity or prematurely degrade dynamic muting.
+    func testRepeatedAgentForkExecExitDoesNotLeakTrackerCapacity() {
         let client = CredentialSecurityClient(
             forTestingHomeDirectories: ["/Users/alice"],
             index: .init(),
-            muter: CredentialEventMuter(operations: ops),
+            trackerCapacity: 3,
+            muter: CredentialEventMuter(dynamicProcessMutingEnabled: true, operations: makeOps()),
             respondFlags: { _, _, _, _ in ES_RESPOND_RESULT_SUCCESS },
             respondAuth: { _, _, _, _ in ES_RESPOND_RESULT_SUCCESS }
         )
+
+        let agentToken = makeAuditToken(pid: 2000, version: 1)
+        var seq: UInt64 = 1
+        withESProcess(
+            executable: "/Applications/Cursor.app/Contents/MacOS/Cursor",
+            auditToken: agentToken,
+            teamID: "VDXQ22DGB9",
+            signingID: "com.todesktop.230313mzl4w4u92",
+            codesigningFlags: 0x1
+        ) { agent in
+            withESFile(path: "/Users/alice/file.txt") { file in
+                withESMessage(type: ES_EVENT_TYPE_AUTH_OPEN, process: agent, seq: seq) { msg in
+                    msg.pointee.event.open.fflag = Int32(FREAD)
+                    msg.pointee.event.open.file = file
+                    client.handle(fakeClient, msg)
+                }
+                seq += 1
+            }
+            for i in 1...10 {
+                let childFork = makeAuditToken(pid: pid_t(2000 + i), version: 1)
+                let childExec = makeAuditToken(pid: pid_t(2000 + i), version: 2)
+                withESProcess(executable: "/bin/sh", auditToken: childFork, parentToken: agentToken, responsibleToken: agentToken) { forked in
+                    withESMessage(type: ES_EVENT_TYPE_NOTIFY_FORK, action: ES_ACTION_TYPE_NOTIFY, process: agent, seq: seq) { msg in
+                        msg.pointee.event.fork.child = forked
+                        client.handle(fakeClient, msg)
+                    }
+                    seq += 1
+                    withESProcess(executable: "/bin/cat", auditToken: childExec, parentToken: agentToken, responsibleToken: agentToken) { execd in
+                        withESMessage(type: ES_EVENT_TYPE_AUTH_EXEC, process: forked, seq: seq) { msg in
+                            msg.pointee.event.exec.target = execd
+                            client.handle(fakeClient, msg)
+                        }
+                        seq += 1
+                        withESMessage(type: ES_EVENT_TYPE_NOTIFY_EXEC, action: ES_ACTION_TYPE_NOTIFY, process: forked, seq: seq) { msg in
+                            msg.pointee.event.exec.target = execd
+                            client.handle(fakeClient, msg)
+                        }
+                        seq += 1
+                        withESMessage(type: ES_EVENT_TYPE_NOTIFY_EXIT, action: ES_ACTION_TYPE_NOTIFY, process: execd, seq: seq) { msg in
+                            client.handle(fakeClient, msg)
+                        }
+                        seq += 1
+                    }
+                }
+            }
+        }
+        XCTAssertEqual(client.trackedProcessCountForTesting, 1)
+        XCTAssertEqual(client.status().state, "active")
+    }
+
+    /// Regression for M4: a scoped unresolved path does NOT disable dynamic muting,
+    /// whereas a sequence gap reconciles (unmutes) all existing dynamic mutes
+    /// without falsely promoting unrelated non-agent processes into the tracker.
+    func testSequenceGapReconcilesExistingMutesWhileUnresolvedPathKeepsDynamicMutingActive() {
+        var mutedPIDs: [pid_t] = []
+        var unmutedPIDs: Set<pid_t> = []
+        let client = CredentialSecurityClient(
+            forTestingHomeDirectories: ["/Users/alice"],
+            index: .init(),
+            muter: CredentialEventMuter(dynamicProcessMutingEnabled: true, operations: makeOps(
+                muteProcess: { _, token, _ in
+                    mutedPIDs.append(CredentialEventMuter.pid(of: token))
+                    return ES_RETURN_SUCCESS
+                },
+                unmuteProcess: { _, token, _ in
+                    unmutedPIDs.insert(CredentialEventMuter.pid(of: token))
+                    return ES_RETURN_SUCCESS
+                }
+            )),
+            respondFlags: { _, _, _, _ in ES_RESPOND_RESULT_SUCCESS },
+            respondAuth: { _, _, _, _ in ES_RESPOND_RESULT_SUCCESS }
+        )
+
+        // 1. Mute unscoped PID 20.
         withESProcess(auditToken: makeAuditToken(pid: 20)) { p20 in
             withESFile(path: "/Users/alice/a.txt") { file in
                 withESMessage(type: ES_EVENT_TYPE_AUTH_OPEN, process: p20, seq: 1) { msg in
@@ -651,40 +739,71 @@ final class CredentialEventMuterTests: XCTestCase {
                 }
             }
         }
-        // Jump from seq 1 -> seq 5 triggers lostEvents().
+        // 2. Scoped agent opens a truncated (unresolved) path -> status becomes degraded,
+        //    but lineage/mutes are NOT uncertain so new unscoped PID 21 is still dynamically muted.
+        let agentToken = makeAuditToken(pid: 30, version: 1)
+        withESProcess(
+            executable: "/usr/local/bin/codex",
+            auditToken: agentToken,
+            teamID: "2DC432GLL2",
+            signingID: "codex",
+            codesigningFlags: 0x1
+        ) { agent in
+            withESFile(path: "/Users/alice/truncated", truncated: true) { truncFile in
+                withESMessage(type: ES_EVENT_TYPE_AUTH_OPEN, process: agent, seq: 2) { msg in
+                    msg.pointee.event.open.fflag = Int32(FREAD)
+                    msg.pointee.event.open.file = truncFile
+                    client.handle(fakeClient, msg)
+                }
+            }
+        }
+        XCTAssertEqual(client.status().unresolved, 1)
+        XCTAssertEqual(client.status().state, "degraded")
+
         withESProcess(auditToken: makeAuditToken(pid: 21)) { p21 in
             withESFile(path: "/Users/alice/a.txt") { file in
-                withESMessage(type: ES_EVENT_TYPE_AUTH_OPEN, process: p21, seq: 5) { msg in
+                withESMessage(type: ES_EVENT_TYPE_AUTH_OPEN, process: p21, seq: 3) { msg in
                     msg.pointee.event.open.fflag = Int32(FREAD)
                     msg.pointee.event.open.file = file
                     client.handle(fakeClient, msg)
                 }
             }
         }
-        XCTAssertEqual(mutedPIDs, [20])
-        XCTAssertEqual(client.status().state, "degraded")
+        XCTAssertEqual(mutedPIDs, [20, 21])
+
+        // 3. Sequence gap (seq 3 -> 9): existing muted PIDs 20 & 21 MUST be reconciled/unmuted
+        //    without being falsely added to tracker, and PID 22 must NOT be dynamically muted.
+        withESProcess(auditToken: makeAuditToken(pid: 22)) { p22 in
+            withESFile(path: "/Users/alice/a.txt") { file in
+                withESMessage(type: ES_EVENT_TYPE_AUTH_OPEN, process: p22, seq: 9) { msg in
+                    msg.pointee.event.open.fflag = Int32(FREAD)
+                    msg.pointee.event.open.file = file
+                    client.handle(fakeClient, msg)
+                }
+            }
+        }
+        XCTAssertEqual(mutedPIDs, [20, 21])
+        XCTAssertEqual(unmutedPIDs, [20, 21])
+        XCTAssertEqual(client.mutedProcessCountForTesting, 0)
+        // Only the recognized agent (PID 30) is tracked — PIDs 20 & 21 were NOT promoted!
+        XCTAssertEqual(client.trackedProcessCountForTesting, 1)
     }
 
     func testFailedExecDoesNotTrackTargetAndMultiHopExecIntoAgentStillBlocks() {
         var trace: [String] = []
-        let ops = CredentialEventMuter.Operations(
-            selfAuditToken: { nil },
-            muteSelfProcess: { _, _ in ES_RETURN_SUCCESS },
-            muteTargetOpenPrefix: { _, _ in ES_RETURN_SUCCESS },
-            muteProcessFileEvents: { _, token, _ in
-                trace.append("mute:\(CredentialEventMuter.pid(of: token)):\(CredentialEventMuter.pidVersion(of: token))")
-                return ES_RETURN_SUCCESS
-            },
-            unmuteProcessFileEvents: { _, token, _ in
-                trace.append("unmute:\(CredentialEventMuter.pid(of: token)):\(CredentialEventMuter.pidVersion(of: token))")
-                return ES_RETURN_SUCCESS
-            },
-            isProcessAlive: { _ in true }
-        )
         let client = CredentialSecurityClient(
             forTestingHomeDirectories: ["/Users/alice"],
             index: .init(),
-            muter: CredentialEventMuter(operations: ops),
+            muter: CredentialEventMuter(dynamicProcessMutingEnabled: true, operations: makeOps(
+                muteProcess: { _, token, _ in
+                    trace.append("mute:\(CredentialEventMuter.pid(of: token)):\(CredentialEventMuter.pidVersion(of: token))")
+                    return ES_RETURN_SUCCESS
+                },
+                unmuteProcess: { _, token, _ in
+                    trace.append("unmute:\(CredentialEventMuter.pid(of: token)):\(CredentialEventMuter.pidVersion(of: token))")
+                    return ES_RETURN_SUCCESS
+                }
+            )),
             respondFlags: { _, _, flags, _ in
                 trace.append(flags == 0 ? "deny-open" : "allow-open")
                 return ES_RESPOND_RESULT_SUCCESS
@@ -700,7 +819,6 @@ final class CredentialEventMuterTests: XCTestCase {
         let shV2 = makeAuditToken(pid: 1200, version: 2)
         let codexV3 = makeAuditToken(pid: 1200, version: 3)
 
-        // 1. zsh opens a file -> muted.
         withESProcess(executable: "/bin/zsh", auditToken: zshV1) { zshProc in
             withESFile(path: "/Users/alice/.zshrc") { file in
                 withESMessage(type: ES_EVENT_TYPE_AUTH_OPEN, process: zshProc, seq: 1) { msg in
@@ -709,7 +827,6 @@ final class CredentialEventMuterTests: XCTestCase {
                     client.handle(fakeClient, msg)
                 }
             }
-            // 2. Failed execve into codex: AUTH_EXEC fires and unmutes, but NOTIFY_EXEC never arrives.
             withESProcess(
                 executable: "/usr/local/bin/codex",
                 auditToken: failedCodexV2,
@@ -722,7 +839,6 @@ final class CredentialEventMuterTests: XCTestCase {
                     client.handle(fakeClient, msg)
                 }
             }
-            // 3. zsh continues running unscoped; next AUTH_OPEN cleanly re-mutes it.
             withESFile(path: "/Users/alice/.zshrc") { file in
                 withESMessage(type: ES_EVENT_TYPE_AUTH_OPEN, process: zshProc, seq: 3) { msg in
                     msg.pointee.event.open.fflag = Int32(FREAD)
@@ -730,7 +846,6 @@ final class CredentialEventMuterTests: XCTestCase {
                     client.handle(fakeClient, msg)
                 }
             }
-            // 4. Multi-hop in-place exec: zsh -> /bin/sh -> codex.
             withESProcess(executable: "/bin/sh", auditToken: shV2) { shProc in
                 withESMessage(type: ES_EVENT_TYPE_AUTH_EXEC, process: zshProc, seq: 4) { msg in
                     msg.pointee.event.exec.target = shProc
@@ -786,18 +901,46 @@ final class CredentialEventMuterTests: XCTestCase {
         XCTAssertEqual(client.status().state, "active")
     }
 
-    func testResolvedProtectedPathsResolvesSymlinkedCredentialFolders() throws {
+    func testCapacityBoundNeverEvictsLiveMutesAndResolvedProtectedPathsEnumeratesCustomSSHKeys() throws {
+        var mutedPIDs: [pid_t] = []
+        var unmutedPIDs: [pid_t] = []
+        var muter = CredentialEventMuter(capacity: 2, dynamicProcessMutingEnabled: true, operations: makeOps(
+            muteProcess: { _, token, _ in mutedPIDs.append(CredentialEventMuter.pid(of: token)); return ES_RETURN_SUCCESS },
+            unmuteProcess: { _, token, _ in unmutedPIDs.append(CredentialEventMuter.pid(of: token)); return ES_RETURN_SUCCESS }
+        ))
+        for pid: pid_t in [10, 11, 12] {
+            withESProcess(auditToken: makeAuditToken(pid: pid)) { proc in
+                _ = muter.muteUnscopedProcessIfEligible(client: fakeClient, process: proc.pointee, version: 7, lineageOrMuteUncertain: false)
+            }
+        }
+        XCTAssertEqual(mutedPIDs, [10, 11])
+        XCTAssertTrue(muter.isMuted(pid: 10))
+        XCTAssertTrue(muter.isMuted(pid: 11))
+        XCTAssertFalse(muter.isMuted(pid: 12))
+        withESProcess(auditToken: makeAuditToken(pid: 10)) { proc in
+            XCTAssertTrue(muter.unmuteBeforeExec(client: fakeClient, process: proc.pointee))
+        }
+        XCTAssertEqual(unmutedPIDs, [10])
+        withESProcess(auditToken: makeAuditToken(pid: 11, version: 9)) { child in
+            muter.clearOnFork(child: child.pointee)
+        }
+        XCTAssertFalse(muter.isMuted(pid: 11))
+
+        // Verify resolvedProtectedPaths enumerates unconventional symlinked SSH keys just like CredentialFileIndex.
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("boxcop-mute-paths-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }
-        let realSSH = root.appendingPathComponent("dotfiles/ssh")
-        try FileManager.default.createDirectory(at: realSSH, withIntermediateDirectories: true)
-        try FileManager.default.createSymbolicLink(at: root.appendingPathComponent(".ssh"), withDestinationURL: realSSH)
+        let sshDir = root.appendingPathComponent(".ssh")
+        let externalKey = root.appendingPathComponent("external/custom_work_key")
+        try FileManager.default.createDirectory(at: sshDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: externalKey.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("synthetic fixture".utf8).write(to: externalKey)
+        try FileManager.default.createSymbolicLink(at: sshDir.appendingPathComponent("custom_work_key"), withDestinationURL: externalKey)
 
-        let resolvedPtr = try XCTUnwrap(realpath(realSSH.path, nil))
-        let canonicalSSH = String(cString: resolvedPtr)
+        let resolvedPtr = try XCTUnwrap(realpath(externalKey.path, nil))
+        let canonicalKey = String(cString: resolvedPtr)
         free(resolvedPtr)
 
-        let protectedPaths = CredentialFileIndex.resolvedProtectedPaths(homes: [root.path])
-        XCTAssertTrue(protectedPaths.contains(canonicalSSH))
+        let snapshot = CredentialFileIndex.loadSnapshot(homes: [root.path])
+        XCTAssertTrue(snapshot.resolvedProtectedPaths.contains(canonicalKey))
     }
 }

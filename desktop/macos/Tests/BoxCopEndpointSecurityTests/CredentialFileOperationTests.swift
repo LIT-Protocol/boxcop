@@ -153,8 +153,45 @@ final class CredentialFileOperationTests: XCTestCase {
         XCTAssertEqual(lock.withLock { destroyCount }, 1)
         // New callbacks after stop are rejected without calling es_* APIs, and repeat stop is a no-op.
         XCTAssertFalse(lifecycle.beginCallback())
+        XCTAssertFalse(lifecycle.withClient { _ in XCTFail("withClient must not run after stop") })
         lifecycle.stop()
         XCTAssertEqual(lock.withLock { destroyCount }, 1)
+    }
+
+    func testClientLifecycleWithClientAndAsyncStopWaitForInFlightWork() {
+        let destroyed = expectation(description: "async destroyed")
+        let lock = NSLock()
+        var workFinished = false
+        var destroySawWorkFinished = false
+
+        let lifecycle = ClientLifecycle(
+            unsubscribe: { _ in },
+            destroy: { _ in
+                lock.withLock { destroySawWorkFinished = workFinished }
+                destroyed.fulfill()
+            }
+        )
+        let handle = OpaquePointer(bitPattern: 0x1008)!
+        lifecycle.attach(handle)
+
+        let entered = expectation(description: "withClient entered")
+        let release = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            let ran = lifecycle.withClient { passed in
+                XCTAssertEqual(passed, handle)
+                entered.fulfill()
+                release.wait()
+                lock.withLock { workFinished = true }
+            }
+            XCTAssertTrue(ran)
+        }
+        wait(for: [entered], timeout: 2)
+        lifecycle.stopAsyncIfNeeded()
+        XCTAssertFalse(lifecycle.beginCallback())
+        XCTAssertFalse(lifecycle.withClient { _ in XCTFail("withClient must not run once stopping") })
+        release.signal()
+        wait(for: [destroyed], timeout: 2)
+        XCTAssertTrue(lock.withLock { destroySawWorkFinished })
     }
 
     func testSyntheticFixturesAcrossCloneRenameLinkCopyfileAndExchangedata() throws {

@@ -32,7 +32,8 @@ public final class CredentialSecurityClient {
     private var report = CredentialProtectionStatus(state: "active", detail: "Protecting recognized signed agents and tracked descendants. Restart agents after enabling protection.")
     private var tracker = CredentialProcessTracker()
     private var muter: CredentialEventMuter
-    private var muterDegraded = false
+    private var targetOpenMuter: CredentialEventMuter
+    private var lineageOrMuteUncertain = false
     private var sequence: UInt64?
     private var degradedRecorded = false
     private var exceptions = CredentialExceptions()
@@ -44,9 +45,11 @@ public final class CredentialSecurityClient {
 
     public init(homeDirectories: [String]) throws {
         homes = homeDirectories
-        index = CredentialFileIndex.loadSnapshot(homes: homeDirectories)
+        let initialSnapshot = CredentialFileIndex.loadSnapshot(homes: homeDirectories)
+        index = initialSnapshot
         policy = CredentialProtectionPolicy(homeDirectories: homeDirectories)
         muter = CredentialEventMuter()
+        targetOpenMuter = CredentialEventMuter()
         respondFlags = { es_respond_flags_result($0, $1, $2, $3) }
         respondAuth = { es_respond_auth_result($0, $1, $2, $3) }
         let lifecycle = self.lifecycle
@@ -54,7 +57,7 @@ public final class CredentialSecurityClient {
         let result = es_new_client(&created) { [weak self, lifecycle] client, message in
             guard lifecycle.beginCallback() else { return }
             // Keep `owner` alive until after `endCallback()` so releasing the last
-            // reference here cannot run `deinit` while `inFlight` is still true.
+            // reference here cannot run `deinit` while `inFlightCount > 0`.
             let owner = self
             do {
                 defer { lifecycle.endCallback() }
@@ -73,8 +76,11 @@ public final class CredentialSecurityClient {
         muter.configureStartupMutes(
             client: created,
             homeDirectories: homeDirectories,
-            additionalProtectedPaths: CredentialFileIndex.resolvedProtectedPaths(homes: homeDirectories)
+            additionalProtectedPaths: Array(initialSnapshot.resolvedProtectedPaths)
         )
+        // Mirror active target-path mute state onto `targetOpenMuter` (guarded by `lock`)
+        // so `refreshFileIndex()` can reconcile target-path mutes off the ES callback thread.
+        targetOpenMuter = muter
         var events = Self.subscribedEvents
         let subscribed = es_subscribe(created, &events, UInt32(events.count))
         guard subscribed == ES_RETURN_SUCCESS else {
@@ -89,7 +95,7 @@ public final class CredentialSecurityClient {
         forTestingHomeDirectories homeDirectories: [String],
         index: CredentialFileIndex.Snapshot? = nil,
         trackerCapacity: Int = 32768,
-        muter: CredentialEventMuter = CredentialEventMuter(),
+        muter: CredentialEventMuter = CredentialEventMuter(dynamicProcessMutingEnabled: true),
         respondFlags: @escaping FlagsResponder,
         respondAuth: @escaping AuthResponder
     ) {
@@ -98,13 +104,39 @@ public final class CredentialSecurityClient {
         policy = CredentialProtectionPolicy(homeDirectories: homeDirectories)
         tracker = CredentialProcessTracker(capacity: trackerCapacity)
         self.muter = muter
+        self.targetOpenMuter = muter
         self.respondFlags = respondFlags
         self.respondAuth = respondAuth
     }
 
     public func refreshFileIndex() {
         let updated = CredentialFileIndex.loadSnapshot(homes: homes)
-        lock.withLock { index = updated }
+        var unmutedPrefixes: [String] = []
+        var reconcileFailed = false
+        lifecycle.withClient { handle in
+            let (overlapping, snapshotMuter) = lock.withLock {
+                (
+                    targetOpenMuter.overlappingActiveTargetOpenPrefixes(
+                        homeDirectories: homes,
+                        additionalProtectedPaths: Array(updated.resolvedProtectedPaths)
+                    ),
+                    targetOpenMuter
+                )
+            }
+            guard !overlapping.isEmpty else { return }
+            let outcome = snapshotMuter.unmuteTargetOpenPrefixes(client: handle, prefixes: overlapping)
+            unmutedPrefixes = outcome.unmuted
+            reconcileFailed = !outcome.allSucceeded
+        }
+        lock.withLock {
+            if !unmutedPrefixes.isEmpty {
+                targetOpenMuter.recordTargetOpenPrefixesUnmuted(unmutedPrefixes)
+            }
+            index = updated
+            if reconcileFailed {
+                markDegradedLocked()
+            }
+        }
     }
 
     public func status() -> CredentialProtectionStatus {
@@ -125,74 +157,107 @@ public final class CredentialSecurityClient {
     private func text(_ value: es_string_token_t) -> String {
         EndpointSecurityText.decode(value)
     }
-    private func resolveScope(
-        client: OpaquePointer,
-        process: es_process_t,
-        version: UInt32,
-        alreadyTracked: Bool? = nil
-    ) -> CredentialProtectionPolicy.Scope {
+    private func isTrustedAgent(_ process: es_process_t) -> Bool {
         // These pairs were verified from installed Developer ID apps. A name/path
         // alone never establishes identity. ES supplies kernel-validated signing data.
         // Skip decoding team/signing strings when CS_VALID is unset or CS_ADHOC is set.
-        let processToken = token(process.audit_token)
-        let wasTracked = alreadyTracked ?? tracker.contains(processToken)
         let flags = process.codesigning_flags
-        let trusted = (flags & 0x1 != 0 && flags & 0x2 == 0)
-            && CredentialAgentIdentity.recognized(team: text(process.team_id), identifier: text(process.signing_id), flags: flags)
-        let resolved = tracker.scope(
-            token: processToken,
+        return (flags & 0x1 != 0 && flags & 0x2 == 0)
+            && CredentialAgentIdentity.recognized(
+                team: text(process.team_id),
+                identifier: text(process.signing_id),
+                flags: flags
+            )
+    }
+
+    private func evaluateScope(process: es_process_t, version: UInt32) -> CredentialProtectionPolicy.Scope {
+        tracker.scope(
+            token: token(process.audit_token),
             parent: version >= 4 ? token(process.parent_audit_token) : nil,
             responsible: version >= 4 ? token(process.responsible_audit_token) : nil,
-            trustedAgent: trusted
+            trustedAgent: isTrustedAgent(process)
         )
-        if !wasTracked && (resolved == .agent || resolved == .installer) {
-            let unmuted = muter.unmuteDescendants(client: client, newlyScopedTokens: [processToken])
-            for promoted in unmuted.promotedTokens {
-                _ = tracker.scope(token: promoted, parent: nil, responsible: nil, trustedAgent: true)
-            }
-            if unmuted.unmuteFailed {
-                muterDegraded = true
-            }
-        }
-        return resolved
     }
+
     func handle(_ client: OpaquePointer, _ pointer: UnsafePointer<es_message_t>) {
         let message = pointer.pointee
+        var lostEventsNow = false
         if message.version >= 4 {
-            if let previous = sequence, message.global_seq_num != previous &+ 1 { tracker.lostEvents() }
+            if let previous = sequence, message.global_seq_num != previous &+ 1 {
+                tracker.lostEvents()
+                lostEventsNow = true
+            }
             sequence = message.global_seq_num
-        } else { tracker.lostEvents() }
-        let current = resolveScope(client: client, process: message.process.pointee, version: message.version)
+        } else {
+            tracker.lostEvents()
+            lostEventsNow = true
+        }
+        if lostEventsNow {
+            lineageOrMuteUncertain = true
+            muter.markAllMutedForReconciliation()
+        }
+
+        let caller = message.process.pointee
+        let callerToken = token(caller.audit_token)
+        let callerWasTracked = tracker.contains(callerToken)
+        let current = evaluateScope(process: caller, version: message.version)
+        var newlyScopedTokens: [Data] = []
+        var failedUnmutePIDs: Set<pid_t> = []
+        if !callerWasTracked && (current == .agent || current == .installer) {
+            newlyScopedTokens.append(callerToken)
+        }
+
         switch message.event_type {
         case ES_EVENT_TYPE_AUTH_EXEC:
-            // Unmute any dynamically muted PID synchronously BEFORE allowing execve(2)
-            // to resume, so an in-place exec into a recognized agent can never inherit
-            // a muted file-event state. Never cache AUTH_EXEC.
-            let unmuted = muter.unmuteBeforeExec(client: client, process: message.process.pointee)
+            // Synchronously unmute any dynamically muted PID BEFORE allowing
+            // execve(2) to resume. Never cache AUTH_EXEC.
+            let unmuted = muter.unmuteBeforeExec(client: client, process: caller)
             let result = respondAuth(client, pointer, ES_AUTH_RESULT_ALLOW, false)
             recordResponseFailureIfNeeded(result)
             if !unmuted {
-                muterDegraded = true
+                failedUnmutePIDs.insert(CredentialEventMuter.pid(of: caller.audit_token))
+            }
+            if !unmuted || result != ES_RESPOND_RESULT_SUCCESS {
+                lineageOrMuteUncertain = true
             }
         case ES_EVENT_TYPE_NOTIFY_EXEC:
-            let caller = message.process.pointee
             let target = message.event.exec.target.pointee
             if !muter.unmuteAfterNotifyExecIfNeeded(client: client, caller: caller, target: target) {
-                muterDegraded = true
+                failedUnmutePIDs.insert(CredentialEventMuter.pid(of: target.audit_token))
+                failedUnmutePIDs.insert(CredentialEventMuter.pid(of: caller.audit_token))
+                lineageOrMuteUncertain = true
             }
             let targetToken = token(target.audit_token)
-            let wasTracked = tracker.contains(targetToken)
-            // Preserve scope across exec even when audit-token credentials change.
-            _ = tracker.scope(token: targetToken, parent: token(caller.audit_token), responsible: nil, trustedAgent: false)
-            _ = resolveScope(client: client, process: target, version: message.version, alreadyTracked: wasTracked)
+            let targetWasTracked = tracker.contains(targetToken)
+            // Transfer scope across successful exec and retire the replaced pre-exec token.
+            let targetScope = tracker.exec(
+                oldToken: callerToken,
+                newToken: targetToken,
+                parent: message.version >= 4 ? token(target.parent_audit_token) : nil,
+                responsible: message.version >= 4 ? token(target.responsible_audit_token) : nil,
+                trustedAgent: isTrustedAgent(target)
+            )
+            if targetScope == .agent || targetScope == .installer {
+                let targetPID = CredentialEventMuter.pid(of: target.audit_token)
+                if !failedUnmutePIDs.contains(targetPID),
+                   !muter.unmuteScopedProcessIfMuted(client: client, process: target) {
+                    failedUnmutePIDs.insert(targetPID)
+                    lineageOrMuteUncertain = true
+                }
+                if !targetWasTracked || !callerWasTracked {
+                    // Seed both pre- and post-exec tokens so muted children indexed
+                    // under caller's pre-exec audit token are also unmuted.
+                    newlyScopedTokens.append(callerToken)
+                    newlyScopedTokens.append(targetToken)
+                }
+            }
         case ES_EVENT_TYPE_NOTIFY_FORK:
             let child = message.event.fork.child.pointee
             muter.clearOnFork(child: child)
-            tracker.fork(parent: token(message.process.pointee.audit_token), child: token(child.audit_token))
+            tracker.fork(parent: callerToken, child: token(child.audit_token))
         case ES_EVENT_TYPE_NOTIFY_EXIT:
-            let proc = message.process.pointee
-            tracker.exit(token: token(proc.audit_token))
-            muter.exit(process: proc)
+            tracker.exit(token: callerToken)
+            muter.exit(process: caller)
         case ES_EVENT_TYPE_AUTH_OPEN:
             let event = message.event.open
             let scoped = current == .agent || current == .installer
@@ -201,12 +266,12 @@ public final class CredentialSecurityClient {
             if !scoped || !reads {
                 let result = respondFlags(client, pointer, UInt32.max, false)
                 recordResponseFailureIfNeeded(result)
-                if !scoped {
+                if !scoped && result == ES_RESPOND_RESULT_SUCCESS {
                     _ = muter.muteUnscopedProcessIfEligible(
                         client: client,
-                        process: message.process.pointee,
+                        process: caller,
                         version: message.version,
-                        trackerDegraded: tracker.degraded || muterDegraded || degradedRecorded
+                        lineageOrMuteUncertain: tracker.degraded || lineageOrMuteUncertain
                     )
                 }
                 break
@@ -231,12 +296,14 @@ public final class CredentialSecurityClient {
             if !scoped {
                 let result = respondAuth(client, pointer, ES_AUTH_RESULT_ALLOW, false)
                 recordResponseFailureIfNeeded(result)
-                _ = muter.muteUnscopedProcessIfEligible(
-                    client: client,
-                    process: message.process.pointee,
-                    version: message.version,
-                    trackerDegraded: tracker.degraded || muterDegraded || degradedRecorded
-                )
+                if result == ES_RESPOND_RESULT_SUCCESS {
+                    _ = muter.muteUnscopedProcessIfEligible(
+                        client: client,
+                        process: caller,
+                        version: message.version,
+                        lineageOrMuteUncertain: tracker.degraded || lineageOrMuteUncertain
+                    )
+                }
                 break
             }
             guard let request = Self.fileAuthRequest(for: message) else {
@@ -250,10 +317,37 @@ public final class CredentialSecurityClient {
         default:
             Self.respondAllowForUnhandledAuth(client, pointer)
         }
-        if (tracker.degraded || muterDegraded) && !degradedRecorded {
+
+        // Post-response reconciliation: runs AFTER any AUTH_* response has been
+        // sent so descendant fan-out or retries never delay the current deadline.
+        if current == .agent || current == .installer {
+            let callerPID = CredentialEventMuter.pid(of: caller.audit_token)
+            if !failedUnmutePIDs.contains(callerPID),
+               !muter.unmuteScopedProcessIfMuted(client: client, process: caller) {
+                failedUnmutePIDs.insert(callerPID)
+                lineageOrMuteUncertain = true
+            }
+        }
+        if !newlyScopedTokens.isEmpty {
+            muter.enqueueDescendants(newlyScopedTokens: newlyScopedTokens)
+        }
+        if muter.hasPendingWork {
+            let drained = muter.drainPendingWork(client: client, skipPIDs: failedUnmutePIDs)
+            for promoted in drained.promotedTokens {
+                _ = tracker.scope(token: promoted, parent: nil, responsible: nil, trustedAgent: true)
+            }
+            if drained.hadFailure || drained.remainingPendingCount > 0 {
+                lineageOrMuteUncertain = true
+            }
+        }
+        if (tracker.degraded || lineageOrMuteUncertain) && !degradedRecorded {
             markDegraded()
         }
     }
+
+    var trackedProcessCountForTesting: Int { tracker.trackedCount }
+    var mutedProcessCountForTesting: Int { muter.mutedProcessCount }
+    var pendingUnmuteCountForTesting: Int { muter.pendingUnmuteCount }
 
     private func markDegraded() {
         lock.withLock { markDegradedLocked() }
@@ -527,7 +621,7 @@ final class ClientLifecycle: @unchecked Sendable {
     private let condition = NSCondition()
     private var client: OpaquePointer?
     private var stopping = false
-    private var inFlight = false
+    private var inFlightCount = 0
     private let unsubscribe: (OpaquePointer) -> Void
     private let destroy: (OpaquePointer) -> Void
 
@@ -548,28 +642,44 @@ final class ClientLifecycle: @unchecked Sendable {
     func beginCallback() -> Bool {
         condition.lock()
         defer { condition.unlock() }
-        guard !stopping else { return false }
-        inFlight = true
+        guard !stopping, client != nil else { return false }
+        inFlightCount += 1
         return true
     }
 
     func endCallback() {
         condition.lock()
-        inFlight = false
-        condition.broadcast()
+        inFlightCount = max(0, inFlightCount - 1)
+        if inFlightCount == 0 {
+            condition.broadcast()
+        }
         condition.unlock()
+    }
+
+    @discardableResult
+    func withClient(_ body: (OpaquePointer) -> Void) -> Bool {
+        condition.lock()
+        guard !stopping, let handle = client else {
+            condition.unlock()
+            return false
+        }
+        inFlightCount += 1
+        condition.unlock()
+        defer { endCallback() }
+        body(handle)
+        return true
     }
 
     func stop() {
         condition.lock()
         let handle = client
         client = nil
+        stopping = true
         condition.unlock()
         guard let handle else { return }
         unsubscribe(handle)
         condition.lock()
-        stopping = true
-        while inFlight { condition.wait() }
+        while inFlightCount > 0 { condition.wait() }
         condition.unlock()
         destroy(handle)
     }
@@ -583,7 +693,7 @@ final class ClientLifecycle: @unchecked Sendable {
         guard let handle else { return }
         DispatchQueue.global(qos: .utility).async { [self] in
             self.condition.lock()
-            while self.inFlight { self.condition.wait() }
+            while self.inFlightCount > 0 { self.condition.wait() }
             self.condition.unlock()
             self.destroy(handle)
         }

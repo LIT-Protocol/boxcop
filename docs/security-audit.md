@@ -155,14 +155,18 @@ These are not fixed. Most are design limits that need more than a patch.
   affect counters, logs, and slots). See
   [local-service-discovery.md](local-service-discovery.md).
 - **The Endpoint Security handler is serial and its kernel muting awaits live VM validation.**
-  The ES client now self-mutes the extension, target-mutes read-only Sealed
-  System Volume and `/dev/` prefixes for `AUTH_OPEN`, and dynamically mutes
-  unscoped non-agent processes for the six `AUTH_*` file events (synchronously
-  unmuting muted PIDs in `AUTH_EXEC`, with a `NOTIFY_EXEC` fallback and
-  descendant unmuting if a pre-existing agent appears later). `AUTH_EXEC`,
-  lifecycle events, and each new non-agent process's first file event still pass
-  through the serial callback; unit tests verify the state machine, and signed
-  VM stress/acceptance testing is still pending.
+  The ES client now self-mutes the extension, target-mutes audited
+  firmlink-free Sealed System Volume subtrees and `/dev/` for `AUTH_OPEN`
+  (filtering `/usr/share/firmlinks` and reconciling against refreshed indexed
+  paths), inspects macOS's default `AUTH_EXEC` mute set, and dynamically mutes
+  eligible unscoped non-agent processes for the six `AUTH_*` file events
+  (synchronously unmuting muted PIDs in `AUTH_EXEC`, retaining failed unmutes
+  for retry, draining pre-existing descendants and sequence-gap reconciliations
+  in bounded post-response batches, and retiring replaced pre-exec tracker
+  tokens). `AUTH_EXEC`, lifecycle events, and each new non-agent process's
+  first file event still pass through the serial callback; unit tests verify
+  the state machine, and signed VM validation across exec/setuid/default-muted
+  callers and deadline stress is still pending.
 
 ### Low
 

@@ -47,6 +47,23 @@ final class CredentialProcessTrackerTests: XCTestCase {
         XCTAssertFalse(exceptions.allows(.init(process: Data([1]), device: 2, inode: 2), now: now))
     }
 
+    func testExecRetiresReplacedTokenSoRepeatedForkExecExitNeverExhaustsCapacity() {
+        var tracker = CredentialProcessTracker(capacity: 3)
+        let agent = Data([1])
+        XCTAssertEqual(tracker.scope(token: agent, parent: nil, responsible: nil, trustedAgent: true), .agent)
+        for i in 1...50 {
+            let forkToken = Data([2, UInt8(i & 0xff), 0])
+            let execToken = Data([2, UInt8(i & 0xff), 1])
+            tracker.fork(parent: agent, child: forkToken)
+            XCTAssertEqual(tracker.exec(oldToken: forkToken, newToken: execToken, parent: agent, responsible: agent, trustedAgent: false), .agent)
+            XCTAssertFalse(tracker.contains(forkToken))
+            XCTAssertTrue(tracker.contains(execToken))
+            tracker.exit(token: execToken)
+        }
+        XCTAssertFalse(tracker.degraded)
+        XCTAssertEqual(tracker.trackedCount, 1)
+    }
+
     func testOnlyTheOldestBlockIsForgottenWhenTheStoreIsFull() {
         var exceptions = CredentialExceptions()
         let ids = (0..<51).map { _ in UUID() }

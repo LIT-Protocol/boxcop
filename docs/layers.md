@@ -228,7 +228,9 @@ Events, or `BoxCop --status`); requires the signed release build, Full Disk
 Access for **BoxCop Network Filter**, and an agent restart. Does not intercept
 environment variables, Keychain or `ssh-agent` APIs, or inherited file
 descriptors. Uses
-an unmuted serial ES callback across system file opens, temporary 5-minute
+a serial ES callback (kernel-level self-muting, read-only system `AUTH_OPEN`
+target-path muting, and dynamic non-agent file-event muting with `AUTH_EXEC`
+unmuting are unit-tested and awaiting signed VM acceptance), temporary 5-minute
 exceptions do not carry across retried short-lived commands (`git`, `ssh`),
 `~/.npmrc` is left readable so agent-run npm keeps BoxCop's routing, and signed VM
 acceptance has only been run against a synthetic Cursor probe (most recently in

@@ -21,6 +21,10 @@ enum CredentialFileIndex {
         /// `exchangedata`) so case aliases or symlinked directories cannot be moved
         /// or cloned without blocking directory opens on `AUTH_OPEN`.
         var directories: [CredentialFileID: String] = [:]
+        /// Canonical paths of all homes, protected subdirectories, and enumerated
+        /// credential files discovered during the index pass, shared with startup
+        /// and refresh target-path mute reconciliation.
+        var resolvedProtectedPaths: Set<String> = []
     }
 
     static func load(homes: [String]) -> [CredentialFileID: String] {
@@ -31,6 +35,9 @@ enum CredentialFileIndex {
         let policy = CredentialProtectionPolicy(homeDirectories: homes)
         var snapshot = Snapshot()
         for home in homes {
+            if let canonicalHome = canonicalPath(home) {
+                snapshot.resolvedProtectedPaths.insert(canonicalHome)
+            }
             var names = Array(CredentialProtectionPolicy.files.keys)
             names += CredentialProtectionPolicy.conventionalSSHKeys.map { ".ssh/" + $0 }
             // Every entry is put through the same policy as ES events below, so the index
@@ -45,6 +52,9 @@ enum CredentialFileIndex {
                 if stat(path, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
                    case let .deny(category) = policy.evaluate(path: path, reads: true, scope: .agent) {
                     snapshot.files[CredentialFileID(info)] = category
+                    if let canonical = canonicalPath(path) {
+                        snapshot.resolvedProtectedPaths.insert(canonical)
+                    }
                 }
             }
             for (relative, category) in CredentialProtectionPolicy.protectedSubdirectories {
@@ -53,10 +63,25 @@ enum CredentialFileIndex {
                 if stat(path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR,
                    case .deny = policy.evaluate(path: path, reads: true, scope: .agent, includeAncestors: true) {
                     snapshot.directories[CredentialFileID(info)] = category
+                    if let canonical = canonicalPath(path) {
+                        snapshot.resolvedProtectedPaths.insert(canonical)
+                    }
                 }
             }
         }
         return snapshot
+    }
+
+    /// Resolves configured homes and every enumerated credential file/directory
+    /// using the same discovery pass as `loadSnapshot(homes:)`.
+    static func resolvedProtectedPaths(homes: [String]) -> [String] {
+        Array(loadSnapshot(homes: homes).resolvedProtectedPaths)
+    }
+
+    private static func canonicalPath(_ path: String) -> String? {
+        guard let pointer = realpath(path, nil) else { return nil }
+        defer { free(pointer) }
+        return String(cString: pointer)
     }
 
     /// Up to 1024 entries per folder; oversized folders remain covered by path rules.

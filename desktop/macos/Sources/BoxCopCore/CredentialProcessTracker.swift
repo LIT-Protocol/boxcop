@@ -17,7 +17,27 @@ public struct CredentialProcessTracker {
     public mutating func fork(parent: Data, child: Data) {
         _ = scope(token: child, parent: parent, responsible: nil, trustedAgent: false)
     }
+    /// Transfers scope across a successful `execve(2)` and retires the replaced
+    /// pre-exec token so repeated fork/exec/exit cycles do not exhaust capacity.
+    public mutating func exec(
+        oldToken: Data,
+        newToken: Data,
+        parent: Data?,
+        responsible: Data?,
+        trustedAgent: Bool
+    ) -> CredentialProtectionPolicy.Scope {
+        let callerWasScoped = scoped.remove(oldToken) != nil
+        let inherited = callerWasScoped
+            || parent.map { scoped.contains($0) } == true
+            || responsible.map { scoped.contains($0) } == true
+        guard trustedAgent || inherited || scoped.contains(newToken) else { return .unknown }
+        if scoped.count < capacity || scoped.contains(newToken) { scoped.insert(newToken) }
+        else { degraded = true }
+        return .agent
+    }
     public mutating func exit(token: Data) { scoped.remove(token) }
+    public func contains(_ token: Data) -> Bool { scoped.contains(token) }
+    public var trackedCount: Int { scoped.count }
     public mutating func lostEvents() { degraded = true }
 }
 

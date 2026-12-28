@@ -92,7 +92,7 @@ covered here.
 
 ### Subscribed authorization events and operand semantics
 
-BoxCop requires macOS 14.0 (Sonoma) or later, so all six subscribed `AUTH_*`
+BoxCop requires macOS 14.0 (Sonoma) or later, so all seven subscribed `AUTH_*`
 events are unconditionally available on every supported OS version (checked
 against Apple's `EndpointSecurity/ESTypes.h`):
 
@@ -104,6 +104,61 @@ against Apple's `EndpointSecurity/ESTypes.h`):
 | `AUTH_LINK` | 10.15 | `es_respond_auth_result` | `source` | Blocks creating a new hard link pointing to a protected file (or indexed alias) at an unprotected path. `target_dir`/`target_filename` is a new entry and is not read. |
 | `AUTH_COPYFILE` | 12.0 | `es_respond_auth_result` | `source` | Covers the kernel `copyfile` syscall (distinct from `copyfile(3)` in userspace, which issues `clonefile`/`open` events). `target_file` (nullable) is overwritten rather than read or swapped, so only `source` is checked under this read-protection policy. |
 | `AUTH_EXCHANGEDATA` | 10.15.1 | `es_respond_auth_result` | `file1` and `file2` | Symmetric atomic exchange of two files (deprecated on APFS, still present on HFS+). Either operand can hold the credential, so both are evaluated and an exception must cover each protected operand. |
+| `AUTH_EXEC` | 10.15 | `es_respond_auth_result` | caller PID mute state (always allowed) | Synchronously attempts to clear any dynamic kernel file-event mute on a muted PID before `execve(2)` resumes (retaining the record to retry on `NOTIFY_EXEC` and later events if an unmute fails). Never cached (`cache: false`). |
+
+### Kernel-level muting
+
+To reduce serial ES callback volume from non-agent system churn (for example
+Spotlight's `mds_stores` / `mdworker_shared`, Time Machine, compilers, or OS
+framework loads) while preserving hard-link, symlink, and agent-lineage
+enforcement, `CredentialEventMuter` configures three kernel-muting layers:
+
+1. **Self-muting (`es_mute_process`):** Mutes the extension's own audit token
+   before `es_subscribe` so its own journal and metadata index reads do not
+   re-enter ES.
+2. **Audited firmlink-free system target-path muting (`es_mute_path_events` with
+   `ES_MUTE_PATH_TYPE_TARGET_PREFIX` on `AUTH_OPEN` only):** Mutes only audited
+   immutable Sealed System Volume subtrees (`/System/Library/Frameworks/`,
+   `/System/Library/PrivateFrameworks/`, `/System/Library/Dyld/`,
+   `/System/Library/Extensions/`, `/System/Cryptexes/`, `/System/DriverKit/`,
+   `/usr/lib/`) plus `/dev/`, deliberately excluding broad prefixes containing
+   Data-volume firmlinks (`/System/Library/`, `/usr/share/`). At startup it
+   parses `/usr/share/firmlinks` (falling back to `/dev/` only if unreadable)
+   and excludes any prefix overlapping a firmlink, a configured home, or any
+   resolved path discovered by `CredentialFileIndex.loadSnapshot`. On index
+   refresh, `refreshFileIndex()` reconciles active target-path mutes via
+   `es_unmute_path_events` if a newly enumerated credential path overlaps one.
+   (Path-based target muting cannot enumerate unknown arbitrary hard links
+   outside indexed paths; under SIP, ordinary users cannot create links under
+   the immutable SSV subtrees or `/dev/`.)
+3. **Dynamic per-process muting (`es_mute_process_events`):** At startup
+   (before `es_subscribe`), queries macOS's default mute set via
+   `es_muted_paths_events`; if the query fails, dynamic per-process muting stays
+   disabled. Otherwise, after allowing the first `AUTH_OPEN` or file-transfer
+   event from an eligible unscoped non-agent process whose executable path is
+   not truncated and does not match a default `AUTH_EXEC`-muted literal/prefix,
+   BoxCop mutes the six `AUTH_*` file events for that process in the kernel (up
+   to 32,768 live muted PIDs, without evicting live entries). `AUTH_EXEC`,
+   `NOTIFY_EXEC`, `NOTIFY_FORK`, and `NOTIFY_EXIT` stay unmuted:
+   - `AUTH_EXEC` synchronously calls `es_unmute_process_events` before allowing
+     `execve(2)` for any dynamically muted PID. Failed unmutes retain their
+     pending record until confirmed cleared or the exact `(pid, pidversion)`
+     incarnation exits, retrying on `NOTIFY_EXEC` and subsequent events.
+   - Any process that becomes scoped reconciles its own mute first; pre-existing
+     muted descendants (matched by pre-exec/post-exec parent or responsible
+     audit tokens) are unmuted and promoted in bounded batches (up to 64 per
+     callback) **after** the current `AUTH_*` response is sent.
+   - Successful `NOTIFY_EXEC` transfers tracker membership and retires the
+     replaced pre-exec token so repeated fork/exec/exit cycles do not exhaust
+     tracker capacity.
+   - Sequence gaps / lost events mark lineage uncertain and trigger bounded
+     unmute reconciliation of all existing dynamic mutes (without promoting
+     unrelated processes into the tracker), while unrelated scoped unresolved
+     pathnames leave dynamic muting active.
+   - Tracked agents and descendants are never muted (including on write-only
+     `AUTH_OPEN` events). Live signed VM validation across supported macOS
+     releases is still pending to verify kernel mute persistence across exec,
+     credential changes, default-muted callers, and deadline headroom under load.
 
 Decisions use path rules and a metadata-only file-identity index.
 Existing hard links and symlink aliases to indexed credentials match by device
@@ -120,12 +175,16 @@ No secret contents, file I/O, model inference or IPC enter the authorization pat
 Responses are not cached (`cache: false` is always passed; Apple's
 `EndpointSecurity/ESMessage.h` also notes that the five non-open events do not
 support ES caching).
-Shutdown (`stop()`) calls `es_unsubscribe_all`, waits for any in-flight callback
-to finish calling `es_*` APIs without holding the lock across `es_delete_client`,
-and then deletes the client with exclusive access. If `CredentialSecurityClient`
-has already been dropped while a callback is still finishing, the callback answers
-`ES_ACTION_TYPE_AUTH` with allow (flags for `AUTH_OPEN`, auth result for the
-others) and teardown dispatches `es_delete_client` off the callback thread.
+Shutdown (`stop()`) marks the lifecycle stopping, calls `es_unsubscribe_all`,
+waits for any already-admitted in-flight callbacks or `refreshFileIndex()`
+client operations to finish without holding the lock across `es_delete_client`,
+and then deletes the client with exclusive access. Callbacks admitted before
+`stopping` is set still respond with allow if `CredentialSecurityClient` has
+already been dropped; callbacks arriving after `stopping` is set return early
+without calling `es_*` APIs so they cannot race with `es_delete_client` (the
+kernel releases any remaining queued events when the client disconnects), and
+teardown dispatches `es_delete_client` off the callback thread. `es_unsubscribe_all`
+and `es_delete_client` return codes during teardown are best-effort.
 Unknown scope and unresolved paths fail open; unresolved paths for scoped reads
 or file operations (unless another operand or the inode index already triggers a
 deny), ES response failures and sequence gaps are surfaced as `degraded`.
@@ -145,11 +204,13 @@ access check.
 ## Limits
 
 This is not a complete credential sandbox. While `AUTH_OPEN`, `AUTH_CLONE`,
-`AUTH_RENAME`, `AUTH_LINK`, `AUTH_COPYFILE`, and `AUTH_EXCHANGEDATA` are now
-subscribed, live signed VM acceptance has verified `open`, `clone`, `link`, and
-`rename` (December 2026); `copyfile`, `exchangedata`, and the newly added Cargo
-credential fixtures are verified by unit tests (`swift test`) and await the next
-signed VM run.
+`AUTH_RENAME`, `AUTH_LINK`, `AUTH_COPYFILE`, `AUTH_EXCHANGEDATA`, and
+`AUTH_EXEC` (for synchronous dynamic-mute clearing) are now subscribed with
+kernel-level target-path and per-process muting, live signed VM acceptance has
+verified `open`, `clone`, `link`, and `rename` (December 2026); `copyfile`,
+`exchangedata`, kernel-level muting / `AUTH_EXEC` unmuting, and the newly added
+Cargo credential fixtures are verified by unit tests (`swift test`) and await
+the next signed VM run.
 Already-open/inherited descriptors, credentials in memory or environment variables,
 Keychain and SSH-agent APIs, custom paths, unrecognized independent tools
 (including npm/Homebrew-installed agent CLIs), and helpers launched through an
@@ -169,10 +230,17 @@ not denied. New accounts require restarting protection.
 
 Operational limits tracked in [security-audit.md](security-audit.md):
 
-- The ES client subscribes globally to `AUTH_OPEN`, `AUTH_CLONE`, `AUTH_RENAME`,
-  `AUTH_LINK`, `AUTH_COPYFILE`, and `AUTH_EXCHANGEDATA` without kernel path/process
-  muting (non-agent events and write-only opens take a zero-lock fast path, but
-  every event still traverses the serial callback).
+- The ES callback remains serial. Kernel-level muting now self-mutes the
+  extension, target-mutes audited firmlink-free SSV subtrees and `/dev/` for
+  `AUTH_OPEN`, and dynamically mutes eligible unscoped non-agent processes for
+  the six `AUTH_*` file events (skipping default `AUTH_EXEC`-muted callers,
+  synchronously unmuting muted PIDs on `AUTH_EXEC`, retrying retained failures,
+  and draining descendant/sequence-gap reconciliation in bounded post-response
+  batches). `AUTH_EXEC`, lifecycle notifications, and each new non-agent
+  process's first file event still traverse the serial callback, and live signed
+  VM validation across macOS releases (exec/setuid/fork/exit/PID reuse,
+  default-muted callers, immediate post-exec reads, and deadline headroom under
+  load) is still pending.
 - **Allow for 5 minutes** is keyed to the blocked process's audit token, so a
   retried short-lived command (`git`, `ssh`) starts a new process and blocks
   again.
